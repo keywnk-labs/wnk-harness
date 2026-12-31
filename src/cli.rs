@@ -12,9 +12,10 @@
 
 mod hooks;
 mod sessions;
+mod usage;
 
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 use crate::llm::models::{self, ModelsStore};
@@ -118,16 +119,25 @@ pub enum What {
 pub use crate::turn::commands::Local;
 
 impl Local {
-    fn run(self, engine: &Engine, id: Option<&str>, options: &Options) -> anyhow::Result<String> {
+    fn run(
+        self,
+        engine: &Engine,
+        id: Option<&str>,
+        options: &Options,
+        notes: &mut dyn Write,
+    ) -> anyhow::Result<String> {
         let id = id.ok_or_else(|| anyhow::anyhow!("Select a conversation with --resume <id>"))?;
-        self.execute(
-            engine,
+        let (meter, engine) = usage::Meter::begin(engine);
+        let result = self.execute(
+            &engine,
             id,
             options.model.as_deref(),
             options.cwd.as_deref().unwrap_or_else(|| std::path::Path::new(".")),
             None,
             &mut |_| {},
-        )
+        );
+        meter.finish(id, Some(&options.home()), notes)?;
+        result
     }
 }
 
@@ -196,8 +206,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     Ok(Command { options, what })
 }
 
+impl Options {
+    fn home(&self) -> PathBuf {
+        self.home.clone().unwrap_or_else(default_home)
+    }
+}
+
 pub fn engine(options: &Options) -> Engine {
-    let home = options.home.clone().unwrap_or_else(default_home);
+    let home = options.home();
     let models = options.models.clone().unwrap_or_else(|| home.join(models::FILE));
     let threads = options.threads.clone().unwrap_or_else(|| home.join("threads"));
     Engine::new(ModelsStore::at(models), ThreadStore::at(threads)).with_subagent_edits(options.allow_subagent_edits)
@@ -235,99 +251,118 @@ pub fn turn(
     engine: &Engine,
     request: Request,
     thinking: bool,
-    mut asking: Asking<'_>,
+    asking: Asking<'_>,
     out: &mut dyn Write,
     notes: &mut dyn Write,
 ) -> std::io::Result<Ended> {
-    let (sender, received) = mpsc::channel();
-    let running = engine.start(request, Box::new(move |event| drop(sender.send(event))));
-    let (mut session, mut failed, mut said) = (None, false, false);
-    // The line of what the model says is ended before anything about the turn.
-    let end_line = |said: &mut bool, out: &mut dyn Write| -> std::io::Result<()> {
-        if std::mem::take(said) {
-            writeln!(out)?;
-            out.flush()?;
-        }
-        Ok(())
-    };
-    for event in received {
-        match event {
-            Event::Started { session: thread, model } => {
-                writeln!(notes, "[{thread} · {model}]")?;
-                session = Some(thread);
+    Turn { engine, request, thinking, home: None }.run(asking, out, notes)
+}
+
+struct Turn<'a> {
+    engine: &'a Engine,
+    request: Request,
+    thinking: bool,
+    home: Option<&'a Path>,
+}
+
+impl Turn<'_> {
+    fn run(self, mut asking: Asking<'_>, out: &mut dyn Write, notes: &mut dyn Write) -> std::io::Result<Ended> {
+        let Self { engine, request, thinking, home } = self;
+        let (mut meter, engine) = usage::Meter::begin(engine);
+        let (sender, received) = mpsc::channel();
+        let running = engine.start(request, Box::new(move |event| drop(sender.send(event))));
+        let (mut session, mut failed, mut said) = (None, false, false);
+        // The line of what the model says is ended before anything about the turn.
+        let end_line = |said: &mut bool, out: &mut dyn Write| -> std::io::Result<()> {
+            if std::mem::take(said) {
+                writeln!(out)?;
+                out.flush()?;
             }
-            Event::Thinking(piece) => {
-                if thinking {
-                    write!(notes, "{piece}")?;
-                    notes.flush()?;
+            Ok(())
+        };
+        for event in received {
+            match event {
+                Event::Started { session: thread, model } => {
+                    writeln!(notes, "[{thread} · {model}]")?;
+                    session = Some(thread);
                 }
-            }
-            Event::Text(piece) => {
-                // Models like to start with empty lines: a terminal has no use for them.
-                let piece = if said { piece.as_str() } else { piece.trim_start_matches(['\n', '\r']) };
-                if !piece.is_empty() {
-                    write!(out, "{piece}")?;
-                    out.flush()?;
-                    said = true;
-                }
-            }
-            Event::Steered(_)
-            | Event::Usage { .. }
-            | Event::Context { .. }
-            | Event::PlanUpdated(_)
-            | Event::ToolImage { .. } => {}
-            Event::NeedsApproval(ask) if ask.is_plan_update() => running.answer(&ask.id, true),
-            Event::NeedsApproval(ask) => {
-                end_line(&mut said, out)?;
-                let allow = match &mut asking {
-                    Asking::Yes => true,
-                    Asking::Nobody => {
-                        writeln!(notes, "? {} (refused: nobody to ask; pass --yes to run tools)", ask.summary)?;
-                        false
+                Event::Thinking(piece) => {
+                    if thinking {
+                        write!(notes, "{piece}")?;
+                        notes.flush()?;
                     }
-                    Asking::Read(input) => {
-                        writeln!(notes, "? {}", ask.summary)?;
-                        for line in ask.detail.lines() {
+                }
+                Event::Text(piece) => {
+                    // Models like to start with empty lines: a terminal has no use for them.
+                    let piece = if said { piece.as_str() } else { piece.trim_start_matches(['\n', '\r']) };
+                    if !piece.is_empty() {
+                        write!(out, "{piece}")?;
+                        out.flush()?;
+                        said = true;
+                    }
+                }
+                Event::Steered(_)
+                | Event::Usage { .. }
+                | Event::Context { .. }
+                | Event::PlanUpdated(_)
+                | Event::ToolImage { .. } => {}
+                Event::NeedsApproval(ask) if ask.is_plan_update() => running.answer(&ask.id, true),
+                Event::NeedsApproval(ask) => {
+                    end_line(&mut said, out)?;
+                    let allow = match &mut asking {
+                        Asking::Yes => true,
+                        Asking::Nobody => {
+                            writeln!(notes, "? {} (refused: nobody to ask; pass --yes to run tools)", ask.summary)?;
+                            false
+                        }
+                        Asking::Read(input) => {
+                            writeln!(notes, "? {}", ask.summary)?;
+                            for line in ask.detail.lines() {
+                                writeln!(notes, "    {line}")?;
+                            }
+                            write!(notes, "  allow? [y/N] ")?;
+                            notes.flush()?;
+                            let mut answer = String::new();
+                            input.read_line(&mut answer)?;
+                            matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                        }
+                    };
+                    // A turn that is over does not take an answer: nothing to do about it.
+                    running.answer(&ask.id, allow);
+                }
+                Event::ToolCall { summary, .. } => {
+                    meter.tools += 1;
+                    end_line(&mut said, out)?;
+                    writeln!(notes, "* {summary}")?;
+                }
+                Event::ToolResult { output, failed, warning, .. } => {
+                    if let Some(warning) = warning {
+                        writeln!(notes, "[{warning}]")?;
+                    }
+                    if failed {
+                        for line in cut(output.trim(), FAILED_OUTPUT_MAX).lines() {
                             writeln!(notes, "    {line}")?;
                         }
-                        write!(notes, "  allow? [y/N] ")?;
-                        notes.flush()?;
-                        let mut answer = String::new();
-                        input.read_line(&mut answer)?;
-                        matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-                    }
-                };
-                // A turn that is over does not take an answer: nothing to do about it.
-                running.answer(&ask.id, allow);
-            }
-            Event::ToolCall { summary, .. } => {
-                end_line(&mut said, out)?;
-                writeln!(notes, "* {summary}")?;
-            }
-            Event::ToolResult { output, failed, warning, .. } => {
-                if let Some(warning) = warning {
-                    writeln!(notes, "[{warning}]")?;
-                }
-                if failed {
-                    for line in cut(output.trim(), FAILED_OUTPUT_MAX).lines() {
-                        writeln!(notes, "    {line}")?;
                     }
                 }
-            }
-            Event::Done { note } => {
-                end_line(&mut said, out)?;
-                writeln!(notes, "[{note}]")?;
-                break;
-            }
-            Event::Failed(why) => {
-                end_line(&mut said, out)?;
-                writeln!(notes, "error: {why}")?;
-                failed = true;
-                break;
+                Event::Done { note } => {
+                    end_line(&mut said, out)?;
+                    writeln!(notes, "[{note}]")?;
+                    break;
+                }
+                Event::Failed(why) => {
+                    end_line(&mut said, out)?;
+                    writeln!(notes, "error: {why}")?;
+                    failed = true;
+                    break;
+                }
             }
         }
+        if let Some(id) = session.as_deref() {
+            meter.finish(id, home, notes)?;
+        }
+        Ok(Ended { session, failed })
     }
-    Ok(Ended { session, failed })
 }
 
 fn resume_plan(store: &ThreadStore, id: Option<&str>) -> anyhow::Result<String> {
@@ -381,7 +416,7 @@ pub fn run(
             Ok(0)
         }
         What::RepoMap(query) => print_local(repo_map(&options, &query), out, notes),
-        What::Local(action) => print_local(action.run(&engine, options.resume.as_deref(), &options), out, notes),
+        What::Local(action) => print_local(action.run(&engine, options.resume.as_deref(), &options, notes), out, notes),
         What::Tree => print_local(sessions::tree(engine.threads(), options.resume.as_deref()), out, notes),
         What::Fork(turn) => print_local(sessions::fork(engine.threads(), options.resume.as_deref(), turn), out, notes),
         What::Check => match engine.check_model(options.model.as_deref()) {
@@ -451,13 +486,19 @@ pub fn run(
                 engine
             };
             let workspace = options.cwd.clone().or_else(|| std::env::current_dir().ok());
-            let request = |prompt: String, resume: Option<String>| Request {
-                prompt,
-                project_rules: workspace.is_some(),
-                model: options.model.clone(),
-                workspace: workspace.clone(),
-                resume,
-                ..Request::default()
+            let home = options.home();
+            let turn = |prompt: String, resume: Option<String>| Turn {
+                engine: &engine,
+                thinking: options.thinking,
+                home: Some(&home),
+                request: Request {
+                    prompt,
+                    project_rules: workspace.is_some(),
+                    model: options.model.clone(),
+                    workspace: workspace.clone(),
+                    resume,
+                    ..Request::default()
+                },
             };
             // One turn: the prompt of the command line, or all a pipe holds.
             if !options.prompt.is_empty() || !terminal {
@@ -472,8 +513,7 @@ pub fn run(
                 // Its prompt came from the pipe: nobody is there to answer.
                 let piped = options.prompt.is_empty();
                 let asking = asking(options.yes, terminal && !piped, input);
-                let ended =
-                    turn(&engine, request(prompt, options.resume.clone()), options.thinking, asking, out, notes)?;
+                let ended = turn(prompt, options.resume.clone()).run(asking, out, notes)?;
                 return Ok(i32::from(ended.failed));
             }
             // A conversation: a turn a line, until the input ends.
@@ -498,7 +538,7 @@ pub fn run(
                     (Some(_), _) | (None, "/continue") if !args.trim().is_empty() => {
                         Err(anyhow::anyhow!("unexpected argument"))
                     }
-                    (Some(local), _) => local.run(&engine, resume.as_deref(), &options).map(Some),
+                    (Some(local), _) => local.run(&engine, resume.as_deref(), &options, notes).map(Some),
                     (None, "/repo-map") => repo_map(&options, args).map(Some),
                     _ => sessions::interactive(engine.threads(), &mut resume, prompt),
                 };
@@ -524,14 +564,7 @@ pub fn run(
                 } else {
                     prompt.to_owned()
                 };
-                let ended = turn(
-                    &engine,
-                    request(prompt, resume.clone()),
-                    options.thinking,
-                    asking(options.yes, true, input),
-                    out,
-                    notes,
-                )?;
+                let ended = turn(prompt, resume.clone()).run(asking(options.yes, true, input), out, notes)?;
                 // A turn that failed before its thread was there goes on with the one before.
                 resume = ended.session.or(resume);
             }
