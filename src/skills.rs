@@ -1,6 +1,8 @@
 //! Trusted directories of Agent Skills. Hosts select the roots for each turn.
 //! Discovery reads YAML metadata. Instructions and supporting text are loaded on demand.
 
+mod tools;
+
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
