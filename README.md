@@ -222,6 +222,39 @@ If you implement `ShellRunner`, apply `ctx.shell_env()?` to the child command an
 
 ## Development
 
+### Run from PowerShell
+
+Run the debug build directly from this checkout. Cargo rebuilds changed code on each launch.
+Use `/exit` to end a conversation, then run the script again to try your changes.
+
+```powershell
+.\scripts\dev.ps1 --repo-map ThreadStore
+.\scripts\dev.ps1 --list-models
+.\scripts\dev.ps1 --check
+.\scripts\dev.ps1
+.\scripts\dev.ps1 -C C:\work\project "Explain the entry point"
+```
+
+The script accepts the same arguments as the CLI. Its default home is `.wnk-harness-dev/`
+at the root of this checkout, even when you use `-C` to work in another project.
+Git ignores this directory. Conversations, summaries, branches and file checkpoints
+live in `.wnk-harness-dev/threads/`.
+
+Run `.\scripts\dev.ps1 --init` to create `.wnk-harness-dev/models.toml` if you have no
+model configuration. To share an existing file, pass `--models PATH` or save its
+absolute path for this checkout once.
+
+```powershell
+git config --local wnk-harness.models "C:\path\to\models.toml"
+```
+
+`--models` overrides the Git setting, which takes precedence over the development
+home's `models.toml`. Use `--threads PATH` to change just the conversation directory.
+Passing `--home` or setting `WNK_HARNESS_HOME` uses the CLI's normal path rules
+for both configuration and conversations.
+
+### Run tests
+
 The tests use local fixtures and scripted model responses. You can run them without a model server or API key.
 
 ```sh

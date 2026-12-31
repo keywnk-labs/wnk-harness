@@ -8,6 +8,7 @@
 /models.toml
 /threads/
 /.wnk-harness/
+/.wnk-harness-dev/
 *.log
 
 .DS_Store
