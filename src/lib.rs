@@ -32,6 +32,7 @@ pub mod llm;
 mod test_temp;
 pub mod tools;
 pub mod turn;
+pub mod usage;
 pub mod util;
 
 use std::path::PathBuf;
@@ -114,7 +115,8 @@ pub struct Approval {
     pub action: Action,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum UsageKind {
     Conversation,
     Compaction,

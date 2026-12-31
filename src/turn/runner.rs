@@ -146,7 +146,8 @@ pub(super) fn run_turn(
 ) -> anyhow::Result<()> {
     let started = Instant::now();
     let threads = engine.threads();
-    let mut model = engine.resolve_model(request.model.as_deref())?;
+    let (mut model, price) = engine.resolve_model(request.model.as_deref())?;
+    let kind = if parent.is_some() { crate::UsageKind::Subagent } else { crate::UsageKind::Conversation };
     // Validation must precede creating or repairing the transcript and announcing Started.
     let mut images = images::Images::default();
     let user_msg = images.prompt(&request.prompt, &request.images, model.vision)?;
@@ -229,6 +230,7 @@ pub(super) fn run_turn(
         engine,
         thread_id: &thread_id,
         model: &model,
+        price,
         turn_start: messages.len() - 1,
         cancel: &shared.cancel,
         tools_weight: threads::estimate_tokens(std::slice::from_ref(&tool_schemas)),
@@ -275,6 +277,7 @@ pub(super) fn run_turn(
                         events(Event::Text(if begins { apart(&piece, said_text_earlier) } else { piece }));
                     }
                 });
+            engine.record_attempt(&model, price, kind, &answered);
             let error = match answered {
                 Ok(response) => break response,
                 Err(error) if client::window_exceeded(&error) && !shared.is_stopped() => error,
@@ -303,11 +306,7 @@ pub(super) fn run_turn(
         }
         said_text_earlier |= step_said_text;
 
-        if let Some(total_toks) = report_usage(
-            &response,
-            events,
-            if parent.is_some() { crate::UsageKind::Subagent } else { crate::UsageKind::Conversation },
-        ) {
+        if let Some(total_toks) = report_usage(&response, events, kind) {
             // The answer is counted in it: so is everything up to it.
             (window.server_total, window.counted) = (total_toks, messages.len() + 1);
             events(Event::Context { tokens: total_toks });
@@ -720,6 +719,7 @@ struct Window<'a> {
     engine: &'a Engine,
     thread_id: &'a str,
     model: &'a ResolvedModel,
+    price: Option<crate::llm::models::Price>,
     /// The active turn may include images that only exist in memory.
     turn_start: usize,
     cancel: &'a Cancel,
@@ -774,7 +774,7 @@ impl Window<'_> {
             None
         } else {
             self.tried_summary = true;
-            self.engine.summarize(self.thread_id, self.model, self.cancel, events)?.map(|(view, _)| view)
+            self.engine.summarize(self.thread_id, self.model, self.price, self.cancel, events)?.map(|(view, _)| view)
         };
         let shorter = match summary {
             Some(mut summarized) => {

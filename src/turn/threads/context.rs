@@ -111,8 +111,8 @@ impl Engine {
         events: &mut (dyn FnMut(Event) + Send),
     ) -> anyhow::Result<Option<Compacted>> {
         let _writer = self.threads().writer(id)?;
-        let model = self.resolve_model(model)?;
-        Ok(self.summarize(id, &model, cancel, events)?.map(|(view, by_model)| Compacted {
+        let (model, price) = self.resolve_model(model)?;
+        Ok(self.summarize(id, &model, price, cancel, events)?.map(|(view, by_model)| Compacted {
             notes: format!("{}\n{}", tree::text(&view[1]), tree::text(&view[2])),
             by_model,
         }))
@@ -123,6 +123,7 @@ impl Engine {
         &self,
         id: &str,
         model: &ResolvedModel,
+        price: Option<crate::llm::models::Price>,
         cancel: &Cancel,
         events: &mut (dyn FnMut(Event) + Send),
     ) -> anyhow::Result<Option<(Vec<Value>, bool)>> {
@@ -155,6 +156,7 @@ impl Engine {
         body.fields.insert("max_tokens".into(), json!(limit));
         ensure!(!cancel.is_cancelled(), "Stopped");
         let response = self.transport.stream_chat(model, &body, 0, cancel, &mut |_| {});
+        self.record_attempt(model, price, crate::UsageKind::Compaction, &response);
         ensure!(!cancel.is_cancelled(), "Stopped");
         // Even a discarded summary costs tokens. Its separate request does not
         // measure the conversation's current context.

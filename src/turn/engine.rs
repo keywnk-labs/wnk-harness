@@ -24,6 +24,7 @@ pub struct Engine {
     native: bool,
     pub(super) subagent_edits: bool,
     pub(crate) transport: Arc<dyn Transport>,
+    pub(crate) observe: Option<Arc<dyn Fn(crate::usage::Attempt) + Send + Sync>>,
     pub(super) hook: Option<Arc<dyn super::hooks::ToolHook>>,
 }
 
@@ -43,6 +44,7 @@ impl Engine {
             threads,
             tools: Arc::new(core_tools(Arc::new(StdShell))),
             transport: Arc::new(HttpTransport),
+            observe: None,
             hook: None,
             native: true,
             subagent_edits: false,
@@ -252,9 +254,10 @@ impl Engine {
     }
 
     /// `models.toml` is read for each turn, so a change counts at once.
-    pub(crate) fn resolve_model(&self, wanted: Option<&str>) -> anyhow::Result<ResolvedModel> {
+    pub(crate) fn resolve_model(&self, wanted: Option<&str>) -> anyhow::Result<(ResolvedModel, Option<models::Price>)> {
         let book = self.discovered(wanted, true).map_err(anyhow::Error::msg)?;
-        book.resolve(wanted, &|name| std::env::var(name).ok())
+        let model = book.resolve(wanted, &|name| std::env::var(name).ok())?;
+        Ok((model, book.find_spec(wanted).and_then(|(_, _, spec)| spec.price)))
     }
 
     /// `models.toml` with what the providers said of their deployments laid over it. `fetch`: the
@@ -385,7 +388,7 @@ pub(crate) mod tests {
         std::fs::write(dir.join("models.toml"), config).unwrap();
         let server = Arc::new(Away(AtomicUsize::new(0)));
         let engine = Engine::in_folder(&dir).with_transport(server.clone());
-        let window = || engine.resolve_model(None).unwrap().context_window;
+        let window = || engine.resolve_model(None).unwrap().0.context_window;
         // One turn asks more than once: a provider that is away is waited for once.
         assert_eq!((window(), window()), (models::DEFAULT_CONTEXT_WINDOW, models::DEFAULT_CONTEXT_WINDOW));
         assert_eq!(server.0.load(Ordering::SeqCst), 1);
@@ -441,6 +444,40 @@ pub(crate) mod tests {
             json!({"index":index,"id":format!("read-{index}"),"function":{"name":"read","arguments":args.to_string()}})
         }).collect();
         answer(json!({"tool_calls":calls}), "tool_calls")
+    }
+
+    #[test]
+    fn meter_observes_retry_child_and_manual_summary_once_each() {
+        use crate::UsageKind::{Compaction, Conversation, Subagent};
+        let reply = answer(json!({"content":"done"}), "stop").replace(
+            "data: [DONE]",
+            "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3}}\n\ndata: [DONE]",
+        );
+        let (engine, _, mut request) = scripted(vec![
+            "REFUSED maximum context length".into(),
+            tool("subagent", json!({"task":"inspect"})),
+            reply.clone(),
+            reply.clone(),
+            reply,
+        ]);
+        let path = engine.models_store().path();
+        let mut config = std::fs::read_to_string(path).unwrap();
+        config.push_str("max_tokens = 4096\nprice = { input = 10, output = 20 }\n");
+        std::fs::write(path, config).unwrap();
+        request.project_rules = true;
+        let (tx, rx) = mpsc::channel();
+        let engine = engine.with_usage_observer(move |attempt| tx.send(attempt).unwrap());
+        let events = run(&engine, request, true);
+        let Event::Started { session, .. } = &events[0] else { panic!("{events:?}") };
+        engine.compact(session, None, &crate::Cancel::new()).unwrap();
+        let records: Vec<_> = rx.try_iter().collect();
+        assert_eq!(
+            records.iter().map(|r| r.kind).collect::<Vec<_>>(),
+            [Conversation, Conversation, Subagent, Conversation, Compaction]
+        );
+        assert!(records[0].failed);
+        assert_eq!(records[1].tokens.total, None);
+        assert_eq!(records[2].tokens.cost(records[2].price.unwrap()), Some(160));
     }
 
     #[test]
