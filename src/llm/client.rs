@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read};
 use std::time::Duration;
 
+use crate::usage::Tokens;
 use crate::util::{Cancel, cut};
 use anyhow::{Context, bail, ensure};
 use serde_json::{Value, json};
@@ -277,7 +278,7 @@ pub fn stream_chat(
     if !(200..300).contains(&status) {
         let mut raw = String::new();
         let _ = response.body_mut().as_reader().take(16 * 1024).read_to_string(&mut raw);
-        bail!("{}", format_http_error(&url, status, &raw));
+        return Err(completion_error(&url, status, &raw));
     }
 
     let reader = BufReader::new(response.into_body().into_reader());
@@ -321,20 +322,14 @@ fn read_stream(
             }
             check_running(cancel)
         })
-        .map_err(|error| {
-            if result.total_tokens.is_some() {
-                anyhow::Error::new(InterruptedUsage { tokens: (&result).into(), error })
-            } else {
-                error
-            }
-        })?;
+        .map_err(|error| with_usage(error, (&result).into()))?;
     Ok(result)
 }
 
 /// Preserve the last counters when a stream fails after reporting usage.
 #[derive(Debug)]
 pub(crate) struct InterruptedUsage {
-    pub tokens: crate::usage::Tokens,
+    pub tokens: Tokens,
     error: anyhow::Error,
 }
 
@@ -345,6 +340,27 @@ impl std::fmt::Display for InterruptedUsage {
 }
 
 impl std::error::Error for InterruptedUsage {}
+
+fn with_usage(error: anyhow::Error, tokens: Tokens) -> anyhow::Error {
+    if tokens == Tokens::default() { error } else { anyhow::Error::new(InterruptedUsage { tokens, error }) }
+}
+
+fn completion_error(url: &str, status: u16, raw: &str) -> anyhow::Error {
+    let error = anyhow::anyhow!("{}", format_http_error(url, status, raw));
+    let tokens = serde_json::from_str::<Value>(raw).ok().map(|reply| usage(&reply["usage"])).unwrap_or_default();
+    with_usage(error, tokens)
+}
+
+fn usage(value: &Value) -> Tokens {
+    let input = value["prompt_tokens"].as_u64();
+    let output = value["completion_tokens"].as_u64();
+    Tokens {
+        total: value["total_tokens"].as_u64().or_else(|| input.map(|p| p.saturating_add(output.unwrap_or_default()))),
+        input,
+        output,
+        cached: value["prompt_tokens_details"]["cached_tokens"].as_u64(),
+    }
+}
 
 fn receive(
     mut reader: impl BufRead,
@@ -393,6 +409,7 @@ fn receive(
     if !parser.saw_data {
         // No stream: a server that answers with one object, or says what is wrong with status 200.
         let said: Value = serde_json::from_slice(&plain).unwrap_or(Value::Null);
+        parser.tokens = usage(&said["usage"]);
         if let Some(error) = said.get("error") {
             bail!("{url}: {}", error["message"].as_str().map_or_else(|| error.to_string(), str::to_string));
         }
@@ -401,7 +418,6 @@ fn receive(
         };
         let whole = json!({
             "choices": [{"delta": choice["message"], "finish_reason": choice["finish_reason"]}],
-            "usage": said["usage"],
         });
         let mut deltas = Vec::new();
         parser.feed_line(&format!("data: {whole}"), &mut deltas)?;
@@ -556,10 +572,7 @@ pub struct StreamParser {
     text: String,
     splitter: ThinkSplitter,
     tools: BTreeMap<usize, PartialToolCall>,
-    total_tokens: Option<u64>,
-    prompt_tokens: Option<u64>,
-    completion_tokens: Option<u64>,
-    cached_tokens: Option<u64>,
+    tokens: Tokens,
     cut_off: bool,
     /// An event was read: it is a stream.
     saw_data: bool,
@@ -575,10 +588,7 @@ impl StreamParser {
             text: String::new(),
             splitter: ThinkSplitter::default(),
             tools: BTreeMap::new(),
-            total_tokens: None,
-            prompt_tokens: None,
-            completion_tokens: None,
-            cached_tokens: None,
+            tokens: Tokens::default(),
             cut_off: false,
             saw_data: false,
             finished: false,
@@ -620,17 +630,10 @@ impl StreamParser {
         };
         let chunk: Value = parsed.context(malformed)?;
         ensure!(chunk.is_object(), malformed);
-        if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
-            let prompt = usage["prompt_tokens"].as_u64();
-            let completion = usage["completion_tokens"].as_u64();
-            let total = usage["total_tokens"]
-                .as_u64()
-                .or_else(|| prompt.map(|p| p.saturating_add(completion.unwrap_or_default())));
-            if total.is_some() {
-                self.total_tokens = total;
-                self.prompt_tokens = prompt;
-                self.completion_tokens = completion;
-                self.cached_tokens = usage["prompt_tokens_details"]["cached_tokens"].as_u64();
+        if let Some(value) = chunk.get("usage").filter(|u| u.is_object()) {
+            let tokens = usage(value);
+            if tokens != Tokens::default() {
+                self.tokens = tokens;
             }
         }
         if let Some(err) = chunk.get("error") {
@@ -717,10 +720,10 @@ impl StreamParser {
         StepResponse {
             text: self.text,
             tool_calls,
-            total_tokens: self.total_tokens,
-            prompt_tokens: self.prompt_tokens,
-            completion_tokens: self.completion_tokens,
-            cached_tokens: self.cached_tokens,
+            total_tokens: self.tokens.total,
+            prompt_tokens: self.tokens.input,
+            completion_tokens: self.tokens.output,
+            cached_tokens: self.tokens.cached,
             cut_off: self.cut_off,
         }
     }
@@ -729,6 +732,20 @@ impl StreamParser {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_errors_keep_reported_usage_and_the_context_retry_signal() {
+        let raw =
+            r#"{"error":{"message":"context_length_exceeded"},"usage":{"prompt_tokens":17,"completion_tokens":2}}"#;
+        for err in [stream(raw).unwrap_err(), completion_error("http://x", 400, raw)] {
+            assert!(window_exceeded(&err));
+            let tokens = err.downcast_ref::<InterruptedUsage>().unwrap().tokens;
+            assert_eq!((tokens.total, tokens.input, tokens.output), (Some(19), Some(17), Some(2)));
+        }
+        let partial = stream("data: {\"usage\":{\"completion_tokens\":2}}\n").unwrap_err();
+        assert_eq!(partial.downcast_ref::<InterruptedUsage>().unwrap().tokens.output, Some(2));
+        assert!(completion_error("http://x", 500, "down").downcast_ref::<InterruptedUsage>().is_none());
+    }
 
     #[test]
     fn a_failed_stream_retains_only_its_latest_usage_report() {
