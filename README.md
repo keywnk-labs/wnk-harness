@@ -56,6 +56,19 @@ The CLI reads `models.toml` and stores conversations in `threads/` under the sam
 Use `--home` or `WNK_HARNESS_HOME` to select this directory. The default is `~/.wnk-harness`.
 Use `--models` or `--threads` to select either path separately.
 
+### Add instructions while a turn runs
+
+In a terminal, type another line or use `/steer Explain first and skip file changes`. The CLI prints
+`Queued` when the engine accepts it and `Applied` after it is saved in the current conversation. Instructions
+arrive in order at the next model step. The current stream or running tool can finish. Pending tool calls
+are skipped. Even a final reply can be followed by another step in that turn.
+
+Use `/status` to check elapsed time and pending instructions. `/stop` cancels the turn and returns to the prompt.
+At an approval, use `y` or `yes` to allow, `n` or Enter to deny, or `/steer` to change the task. An early
+`y` cannot approve a later call. Use `/steer` for literal instructions like `yes` or a line beginning with `/`.
+In a conversation a late instruction starts the next turn. If a turn stops before confirming an instruction,
+the CLI shows the unconfirmed text for review. A pipe is still read as one prompt.
+
 ## Configure models
 
 Harness reads deployment limits from the configured OpenAI-compatible model list.

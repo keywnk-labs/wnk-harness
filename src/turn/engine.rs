@@ -618,6 +618,35 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn steering_replaces_a_whole_batch_without_blacklisting_a_later_proposal() {
+        let action = json!({"name":"write","arguments":json!({"path":"a","content":"old"}).to_string()});
+        let calls: Vec<_> = (0..4).map(|i| json!({"index":i,"id":format!("w{i}"),"function":action})).collect();
+        let (engine, server, request) = scripted(vec![
+            answer(json!({"tool_calls":calls}), "tool_calls"),
+            tool("write", json!({"path":"a","content":"old"})),
+            answer(json!({"content":"updated"}), "stop"),
+        ]);
+        let path = request.workspace.as_ref().unwrap().join("a");
+        let (tx, rx) = mpsc::channel();
+        let handle = engine.start(request, Box::new(move |event| tx.send(event).unwrap()));
+        let mut approvals = 0;
+        while let Ok(event) = rx.recv_timeout(Duration::from_secs(5)) {
+            if let Event::NeedsApproval(ask) = event {
+                approvals += 1;
+                assert!(!path.exists());
+                if approvals == 1 {
+                    assert!(handle.steer("change", "Ask me again for just one write"));
+                }
+                handle.answer(&ask.id, approvals == 2);
+            }
+        }
+        assert_eq!(approvals, 2);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "old");
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests[1]["messages"].to_string().matches(threads::SUPERSEDED).count(), 4);
+    }
+
+    #[test]
     fn steering_during_the_final_stream_runs_another_step_before_done() {
         let (engine, server, request) =
             scripted(vec![answer(json!({"content":"original"}), "stop"), answer(json!({"content":"revised"}), "stop")]);

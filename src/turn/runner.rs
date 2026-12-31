@@ -254,7 +254,9 @@ pub(super) fn run_turn(
         let compared = continuation.as_ref().is_some_and(|said| !said.trim().is_empty());
         // So is an answer that may claim a save which failed. The model gets one chance to correct it first.
         let correctable = !finishing && !reminded && calls.unsaved.is_some_and(|unsaved| unsaved.repairable);
-        if shared.is_stopped() {
+        // A child cannot consume the parent's input. Yield to the parent
+        // instead of starting more requests on behalf of the old task.
+        if shared.is_stopped() || (parent.is_some() && shared.interrupted()) {
             return Ok(());
         }
         let mut held = window.fit(&mut messages, finishing, batch_size, events)?;
@@ -608,7 +610,7 @@ impl Calls<'_> {
             && self.guides.as_ref().is_some_and(|project| project.text.len() != known);
         use super::threads::{DENIED, OUTSIDE, SUPERSEDED, UNSEEN_RULES};
         // Pair every proposed call with a result, even when new input supersedes it.
-        let refusal = if parent.is_none() && self.shared.interrupted() {
+        let refusal = if self.shared.interrupted() {
             Some(SUPERSEDED)
         } else if outside {
             Some(OUTSIDE)
@@ -625,7 +627,12 @@ impl Calls<'_> {
                 detail: plan.detail,
                 action: plan.action.clone(),
             }));
-            if self.shared.wait_approval(&id)? {
+            let allow = self.shared.wait_approval(&id)?;
+            if self.shared.interrupted() {
+                // The CLI releases a pending approval when new input arrives.
+                // Skipping this proposal must not blacklist a later one.
+                Some(SUPERSEDED)
+            } else if allow {
                 None
             } else {
                 self.denied.insert(key.clone());
@@ -639,7 +646,7 @@ impl Calls<'_> {
         if let Some(why) = refusal {
             return Some((tools::ToolOutcome::failed(why), None));
         }
-        if parent.is_none() && self.shared.interrupted() {
+        if self.shared.interrupted() {
             return Some((tools::ToolOutcome::failed(SUPERSEDED), None));
         }
         let threads = engine.threads();
@@ -817,7 +824,7 @@ struct Failures {
 
 impl Failures {
     fn record(&mut self, key: CallKey, outcome: &mut tools::ToolOutcome) -> bool {
-        if !outcome.failed {
+        if !outcome.failed || outcome.output == threads::SUPERSEDED {
             *self = Self::default();
             return false;
         }

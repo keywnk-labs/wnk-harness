@@ -286,7 +286,8 @@ mod tests {
     #[test]
     fn approval_replies_cannot_be_reused_or_typed_in_advance() {
         let (engine, req, _) = fixture();
-        let handle = engine.start(req, Box::new(|_| {}));
+        let (events, wait) = mpsc::channel();
+        let handle = engine.start(req, Box::new(move |event| events.send(event).unwrap()));
         let (tx, lines) = mpsc::channel();
         let mut keyboard = Keyboard { lines, visible: Default::default(), serial: 0, next: None, exit: false };
         let ask = Approval {
@@ -309,6 +310,7 @@ mod tests {
         assert_eq!(notes.matches("Reply ignored").count(), 2);
         assert!(notes.contains("Running"));
         handle.stop();
+        for _ in wait {}
     }
 
     #[test]
