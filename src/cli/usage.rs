@@ -327,7 +327,7 @@ mod tests {
             crate::Request { prompt: "secret-question".into(), workspace: Some(home.clone()), ..Default::default() };
         let mut out = Vec::new();
         let mut notes = Vec::new();
-        let turn = Turn { engine: &engine, request, thinking: false, home: Some(&home) };
+        let turn = Turn { engine: &engine, request, thinking: false, home: Some(&home), skills: None };
         let ended = turn.run(Asking::Nobody, &mut out, &mut notes).unwrap();
         assert!(!ended.failed);
         assert_eq!(out, b"secret-answer\n");

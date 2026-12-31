@@ -13,6 +13,7 @@
 mod hooks;
 mod input;
 mod sessions;
+mod skills;
 mod usage;
 
 use std::io::{BufRead, Write};
@@ -49,10 +50,14 @@ A turn:
   -y, --yes              run every tool without asking
       --allow-subagent-edits  allow explicit edit-mode delegation in this run
       --hooks <file>     run trusted before/after commands from this TOML file
+      --skill <name>     load this skill for each turn (repeatable)
+      --trust-project-skills  include .agents/skills under -C or the current directory
+      --shared-skills    include ~/.agents/skills
       --thinking         show what the model thinks
       --lang <en|zh-TW>  the language of its errors and notes
 
 Instead of a turn:
+      --skills           list available skills offline
       --usage [scope]    show usage offline (all, today, week, month, models; --resume filters)
       --repo-map [query] list project files and symbols under -C (default: here)
       --compact          summarize old turns in --resume using the model
@@ -69,6 +74,8 @@ Instead of a turn:
   -V, --version
 
 In a conversation:
+  /skills               list enabled skills and their sources
+  /skill <name> <task>  use a skill for this task
   /usage, /cost         show this thread's usage and estimated cost
   /usage <scope>        across threads: today, week, month, models, all
   /context              last reported conversation size and window
@@ -101,6 +108,9 @@ pub struct Options {
     pub thinking: bool,
     pub hooks: Option<PathBuf>,
     pub allow_subagent_edits: bool,
+    pub skills: Vec<String>,
+    pub trust_project_skills: bool,
+    pub shared_skills: bool,
     pub lang: Option<Lang>,
     /// Empty: prompts are read.
     pub prompt: String,
@@ -121,6 +131,7 @@ pub enum What {
     Init,
     RepoMap(String),
     Usage(String),
+    Skills,
     Local(Local),
     Continue,
     Tree,
@@ -163,13 +174,17 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "-h" | "--help" => return Ok(Command { options: Options::default(), what: What::Help }),
             "-V" | "--version" => return Ok(Command { options: Options::default(), what: What::Version }),
             "--check" | "--list-models" | "--init" | "--tree" | "--fork" | "--repo-map" | "--checkpoints"
-            | "--rollback" | "--plan" | "--continue" | "--compact" | "--usage"
+            | "--rollback" | "--plan" | "--continue" | "--compact" | "--usage" | "--skills"
                 if what != What::Run =>
             {
                 return Err("choose one command at a time".into());
             }
             "--repo-map" => what = What::RepoMap(String::new()),
             "--usage" => what = What::Usage(String::new()),
+            "--skills" => what = What::Skills,
+            "--skill" => options.skills.push(value("--skill")?),
+            "--trust-project-skills" => options.trust_project_skills = true,
+            "--shared-skills" => options.shared_skills = true,
             "--compact" => what = What::Local(Local::Compact),
             "--plan" => what = What::Local(Local::Plan),
             "--continue" => what = What::Continue,
@@ -210,7 +225,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     match &mut what {
         What::Run => options.prompt = words.join(" "),
         What::RepoMap(query) | What::Usage(query) => *query = words.join(" "),
-        What::Tree | What::Fork(_) | What::Local(_) | What::Continue if !words.is_empty() => {
+        What::Tree | What::Fork(_) | What::Local(_) | What::Continue | What::Skills if !words.is_empty() => {
             return Err("this command does not take a prompt".into());
         }
         What::Fork(_) if options.resume.is_none() => return Err("--fork needs --resume <id>".into()),
@@ -268,7 +283,7 @@ pub fn turn(
     out: &mut dyn Write,
     notes: &mut dyn Write,
 ) -> std::io::Result<Ended> {
-    Turn { engine, request, thinking, home: None }.run(asking, out, notes)
+    Turn { engine, request, thinking, home: None, skills: None }.run(asking, out, notes)
 }
 
 struct Turn<'a> {
@@ -276,6 +291,7 @@ struct Turn<'a> {
     request: Request,
     thinking: bool,
     home: Option<&'a Path>,
+    skills: Option<skills::Selection<'a>>,
 }
 
 impl Turn<'_> {
@@ -285,10 +301,17 @@ impl Turn<'_> {
         out: &mut dyn Write,
         notes: &mut dyn Write,
     ) -> std::io::Result<Ended> {
-        let Self { engine, request, thinking, home } = self;
+        let Self { engine, mut request, thinking, home, skills } = self;
+        let tools = match skills.map(|s| s.prepare(&mut request, notes)).transpose() {
+            Ok(tools) => tools.unwrap_or_default(),
+            Err(error) => {
+                writeln!(notes, "error: {error:#}")?;
+                return Ok(Ended { session: None, failed: true });
+            }
+        };
         let (mut meter, engine) = usage::Meter::begin(engine);
         let (sender, received) = mpsc::channel();
-        let running = engine.start(request, Box::new(move |event| drop(sender.send(event))));
+        let running = engine.start_with(request, tools, Box::new(move |event| drop(sender.send(event))));
         let mut steering = Steering::new(controls.into(), running.clone());
         let (mut session, mut failed, mut said) = (None, false, false);
         // The line of what the model says is ended before anything about the turn.
@@ -438,6 +461,7 @@ fn run_with(
             Ok(0)
         }
         What::RepoMap(query) => print_local(repo_map(&options, &query), out, notes),
+        What::Skills => print_local(skills::list(&options, notes), out, notes),
         What::Usage(scope) => {
             print_local(usage::report(&options.home(), options.resume.as_deref(), &scope), out, notes)
         }
@@ -512,8 +536,9 @@ fn run_with(
             };
             let workspace = options.cwd.clone().or_else(|| std::env::current_dir().ok());
             let home = options.home();
-            let turn = |prompt: String, resume: Option<String>| Turn {
+            let turn = |prompt: String, resume: Option<String>, extra| Turn {
                 engine: &engine,
+                skills: Some(skills::Selection { options: &options, extra }),
                 thinking: options.thinking,
                 home: Some(&home),
                 request: Request {
@@ -540,7 +565,7 @@ fn run_with(
                 // Its prompt came from the pipe: nobody is there to answer.
                 let piped = options.prompt.is_empty();
                 let asking = input.controls(options.yes, terminal && !piped);
-                let ended = turn(prompt, options.resume.clone()).run(asking, out, notes)?;
+                let ended = turn(prompt, options.resume.clone(), None).run(asking, out, notes)?;
                 return Ok(i32::from(ended.failed));
             }
             // A conversation: a turn a line, until the input ends.
@@ -561,6 +586,9 @@ fn run_with(
                 }
                 let (command, args) = prompt.split_once(char::is_whitespace).unwrap_or((prompt, ""));
                 let local = match (Local::parse(command), command) {
+                    (None, "/skills") if args.trim().is_empty() => skills::list(&options, notes).map(Some),
+                    (None, "/skills") => Err(anyhow::anyhow!("usage: /skills")),
+                    (None, "/skill") => Ok(None),
                     (None, "/steer") if !args.trim().is_empty() => Ok(None),
                     (None, "/stop" | "/status" | "/steer") => {
                         Ok(Some(tr!("No active turn.", "目前沒有執行中的回合。").into()))
@@ -586,7 +614,19 @@ fn run_with(
                     }
                     Ok(None) => {}
                 }
-                let prompt = if command == "/steer" {
+                let mut extra = None;
+                let prompt = if command == "/skill" {
+                    match skills::invocation(args) {
+                        Ok((name, task)) => {
+                            extra = Some(name.to_owned());
+                            task.to_owned()
+                        }
+                        Err(error) => {
+                            writeln!(notes, "error: {error:#}")?;
+                            continue;
+                        }
+                    }
+                } else if command == "/steer" {
                     writeln!(notes, "{}", tr!("Starting a new turn.", "正在開始新回合。"))?;
                     args.trim().to_owned()
                 } else if command == "/continue" {
@@ -600,7 +640,7 @@ fn run_with(
                 } else {
                     prompt.to_owned()
                 };
-                let ended = turn(prompt, resume.clone()).run(input.controls(options.yes, true), out, notes)?;
+                let ended = turn(prompt, resume.clone(), extra).run(input.controls(options.yes, true), out, notes)?;
                 // A turn that failed before its thread was there goes on with the one before.
                 resume = ended.session.or(resume);
             }

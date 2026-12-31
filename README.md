@@ -100,6 +100,49 @@ retries, summaries and delegated work. They exclude prompts, replies and credent
 thread cleanup. Forks start at zero. Earlier transcripts have no usage records. Rust hosts can collect the same
 measurements with `Engine::with_usage_observer` on a clone for each turn.
 
+## Use Agent Skills
+
+Create `skills/review/SKILL.md` under the harness home. With `scripts/dev.ps1` the default path is
+`.wnk-harness-dev/skills/review/SKILL.md`. A minimal example follows.
+
+```markdown
+---
+name: review
+description: Review a code change for regressions and missing tests.
+---
+Read the changed code and its tests. Report findings with file names and line numbers.
+Ask before making edits.
+```
+
+Use a directory name of 1–64 lowercase ASCII letters, digits and single internal hyphens.
+The YAML `name` must match. The description can have up to 1,024 characters. Restarting the CLI is unnecessary
+after editing a skill. The CLI discovers skills at the start of every turn.
+
+```sh
+wnk-harness --skills
+wnk-harness --skill review "Review the changes to src/cli.rs"
+wnk-harness -C ./project --trust-project-skills --skills
+```
+
+In a conversation, use `/skills` to list skills and `/skill review Check my changes` to select one for a single task.
+Repeat `--skill NAME` to select multiple skills for each turn in that CLI process.
+Only the harness home is enabled by default. Use `--trust-project-skills` for `.agents/skills` in the working
+directory and `--shared-skills` for `~/.agents/skills`. Trust only sources you have reviewed. Duplicate names
+use the first source in this order, with a warning for each conflict.
+
+1. Harness home
+2. Project
+3. Shared user directory
+
+The model sees an index and the instructions you selected. It can request `list_skills`, `read_skill` and
+`read_skill_file` through the normal tool approval flow. Files under `references/`, `assets/` and `scripts/`
+are read as UTF-8 text up to 64 KiB. The reader does not execute scripts. Shell calls still follow the
+usual approval policy, including `--yes`. Explicit selection uses the current turn's context. Approved tool
+results are part of the conversation history.
+
+Rust hosts can load trusted roots into `skills::Skills`, call `prepare(&mut request, &names)` and pass
+the returned tools to `Engine::start_with`. The engine itself never discovers skills for a host.
+
 ## Send images from a host
 
 Set `vision = true` for a model that accepts images. `Engine::choices()` exposes the setting and the resolved default.
