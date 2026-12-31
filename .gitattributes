@@ -1,0 +1,4 @@
+* text=auto eol=lf
+*.rs text eol=lf diff=rust
+*.md text eol=lf diff=markdown
+Cargo.lock linguist-generated=true

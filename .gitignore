@@ -1,0 +1,14 @@
+/target/
+**/*.rs.bk
+
+# Local model credentials and conversation history
+.env
+.env.*
+!.env.example
+/models.toml
+/threads/
+/.wnk-harness/
+*.log
+
+.DS_Store
+Thumbs.db

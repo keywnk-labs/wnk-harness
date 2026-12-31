@@ -1,0 +1,236 @@
+# Wnk Harness
+
+Wnk Harness is a coding agent you can run in a terminal or embed in a Rust application.
+It connects to an OpenAI-compatible model server such as vLLM. The agent can search a project,
+edit files and run shell commands with your approval. Each conversation has a local JSONL transcript.
+
+## Get started
+
+Install stable Rust and run these commands from the repository root.
+
+```sh
+cargo install --path . --locked
+wnk-harness --repo-map ThreadStore
+```
+
+The second command finds the `ThreadStore` declaration in this repository. It works offline.
+To try it without installing the CLI, run `cargo run --locked -- --repo-map ThreadStore`.
+
+### Connect a model
+
+Run `wnk-harness --init` to create a commented configuration and print its path.
+Edit that file to match your server. For example, a local server that lists
+`Qwen/Qwen3-Coder-30B-A3B-Instruct` at `/v1/models` can use this configuration.
+
+```toml
+[providers.local]
+base_url = "http://127.0.0.1:8000/v1"
+
+[[providers.local.models]]
+id = "Qwen/Qwen3-Coder-30B-A3B-Instruct"
+```
+
+If the server requires a key, add `api_key = "${MODEL_API_KEY}"` under `[providers.local]`
+and set `MODEL_API_KEY` in the environment. Use a model that supports tool calls.
+
+```sh
+wnk-harness --check
+wnk-harness "Explain how this project starts"
+```
+
+### Use the CLI
+
+Run `wnk-harness` without a prompt for an interactive conversation. The CLI prints a thread ID
+at the start of a turn. Use `wnk-harness --resume ID` with that ID to continue later.
+Run `wnk-harness --help` for all options.
+
+By default, the CLI asks before running tools and automatically accepts internal plan updates.
+Without an interactive terminal, it refuses calls that require confirmation. The `--yes` flag
+approves every tool call, including file changes and shell commands.
+
+Only one process can write to a conversation at a time. A second `--resume` request reports that the conversation is busy.
+Retry after the current turn ends. You can still inspect completed turns, fork one, or work in a different conversation.
+Cleanup skips active conversations.
+
+The CLI reads `models.toml` and stores conversations in `threads/` under the same home directory.
+Use `--home` or `WNK_HARNESS_HOME` to select this directory. The default is `~/.wnk-harness`.
+Use `--models` or `--threads` to select either path separately.
+
+## Configure models
+
+Harness reads deployment limits from the configured OpenAI-compatible model list.
+It also checks loaded models on Ollama. A configured context or output limit can reduce a server limit.
+The engine uses a 32,768-token working budget if neither source gives a context limit.
+Hosts can read optional model prices in US cents per million tokens,
+for example `price = { input = 100, output = 200, cached = 20 }`.
+
+A library caller can set `Request.effort` to send `reasoning_effort` to a compatible server.
+The value applies to the current turn and its subagents. An empty value keeps the model or provider setting in `extra_body`.
+
+## Send images from a host
+
+Set `vision = true` for a model that accepts images. `Engine::choices()` exposes the setting and the resolved default.
+Pass local PNG, JPEG, GIF or WebP paths in `Request.images` in the same order as their descriptions in the prompt.
+The maximum is 32 images, 16 MiB per image and 32 MiB total per turn. Validate the files before passing them to the engine.
+
+The model receives image data during the active turn. Transcripts and forks keep the prompt with numbered image markers.
+On later turns the engine only sends those markers and the text of the exchange, including when switching to a text-only model.
+Keep any reusable images in the host and include their IDs in the prompt so a tool can retrieve them with fresh permission.
+
+An approved `AgentTool::execute_with_image` can return a cropped region alongside its text result. Set
+`AgentTool::requires_vision` to hide an image-only tool from text-only models. The model receives the images
+following the complete batch of tool results. They share the turn's image budget and remain out of the transcript.
+
+## Delegate a focused task
+
+In a selected local project, ask the agent to delegate a review or investigation. The native `subagent` tool
+starts with the task and project guidance. The parent waits for the report. The child can use `list`, `search`,
+`read` and `repo_map` in the project. It gets no shell, connector, parent transcript or further delegation.
+
+For file changes, start the CLI with `--allow-subagent-edits` or enable `Engine::with_subagent_edits(true)` in a host.
+The model must still request `mode = "edit"`. This adds `write`, `edit` and `patch`. Delegation and each file operation
+use the host approval flow. `--yes` alone does not enable edit mode.
+
+The parent can start up to three sequential tasks per turn. A child has eight tool rounds and a final answer.
+Stop the parent to cancel a child, including while it waits for permission. Child writes share the parent's undo history.
+The engine removes the child's temporary transcript after the task and records its report as a tool result.
+
+## Run hooks around tools
+
+Pass a trusted file explicitly with `wnk-harness --hooks PATH`. The CLI never discovers commands in a project.
+A Windows example for a TOML file follows.
+
+```toml
+[before]
+write = 'if ($env:WNK_PATH -like "*.lock") { exit 1 }'
+
+[after]
+patch = 'if ($env:WNK_STATUS -eq "success") { cargo fmt --all -- --check }'
+```
+
+Use a tool name or `"*"` for the default. The CLI runs PowerShell on Windows and `sh` elsewhere, in the working directory.
+The commands run with your account permissions and a 30-second timeout. Use trusted commands. Their environment includes
+`WNK_SESSION`, `WNK_TOOL`, `WNK_PHASE`, `WNK_PATH` (first file path if any) and `WNK_STATUS` (empty before execution,
+then `success` or `failed`). Hook output stays out of the model context.
+
+Only approved calls reach a hook. A failing before command blocks the call. A failing after command adds a warning
+and keeps the original result. Commands run by a hook have no automatic undo. Rust hosts can pass a
+`turn::hooks::ToolHook` to `Engine::with_hook` to inspect the arguments, action and result directly.
+
+## Shorten the model context
+
+At 85% of the configured context window, the engine can ask the current model to summarize earlier completed turns.
+Use `/compact`, `wnk-harness --resume ID --compact` or `Engine::compact` to request this early. The summary call
+has no tools. It uses excerpts of the conversation and selected tool evidence. If it fails, the engine tries local excerpts.
+Only a smaller result is saved. The summary includes the original goal and the latest plan from the summarized turns.
+
+The full transcript stays available for history and forks. The model receives the summary and the recent exchanges.
+The engine shortens older tool results first. If the latest batch still exceeds the budget, each large result gets a share of the remaining space.
+File pages show the next `read` offset. Other long results keep their beginning and end, including command exit status.
+Each additional read needs approval. The engine never reruns a command to shorten its output.
+Summaries can omit details. Check the current files before acting on a summary.
+
+Repeated `read`, `list` and `search` results can trigger a reminder after two rounds without new information.
+After four such rounds, the model gets one final request without tools. A new search or a changed listing counts as progress.
+Hosts can opt in with `AgentTool::stable_result()` for immutable attachments. Selecting a different page, sheet or region counts as progress.
+
+## Follow a plan
+
+For a complex task, the agent can use `update_plan` to record steps and start work. Each step can be
+`pending`, `in_progress` or `completed`. Only one step can be active. The CLI shows updates as they happen.
+Use `/plan` to inspect the list and `/continue` to resume. From another terminal, use `wnk-harness --resume ID --plan`
+or `wnk-harness --resume ID --continue`. The first command works offline.
+
+The latest successful update in the transcript is the source of progress. A fork inherits the plan at the selected turn.
+`ThreadStore::plan` returns this state. Use `Plan::resume_prompt()` as the prompt and set `Request::resume` to the same thread ID.
+Hosts receive a tool approval for each update. The CLI accepts this internal progress record automatically.
+Each action in the plan still requires its usual permissions.
+
+## Undo a file change
+
+Each approved native `write`, `edit` or `patch` within the working directory saves one checkpoint when the content changes.
+Use `/checkpoints` to list affected paths and `/rollback` to undo the latest change. Repeat to undo earlier changes.
+From the shell use `wnk-harness -C PROJECT --resume ID --checkpoints` or replace `--checkpoints` with `--rollback`.
+The library exposes `ThreadStore::checkpoints` and `ThreadStore::rollback`.
+
+Rollback restores the original bytes or removes a newly created file. It stops if the current content differs
+from what the tool wrote. The conversation stays intact. Checkpoints are private to that thread and expire with it.
+Shell commands, paths outside the working directory, remote tools and external connectors are outside this undo history.
+
+## Repository map
+
+Run `wnk-harness --repo-map` to see entry points, manifests and source files under the current directory.
+Use `wnk-harness --repo-map ThreadStore` in this repository to find a declaration by name. The search also
+matches relative paths, ignores case and ranks exact symbol matches first. In an interactive conversation,
+`/repo-map ThreadStore` prints the results locally. Neither command contacts the model.
+
+In a local project, the model can call `repo_map` with an optional `query`. The tool requests read access to
+the project directory before it scans. An ordinary model turn does not load a map. Library hosts opt in with
+`Request::workspace` and `Request::project_rules` for a local project.
+
+The library entry point is `wnk_harness::tools::repository_map(root, query, &cancel)`.
+It reads the working tree on demand, respects ignore files and skips hidden entries, symlinks and common build directories.
+It recognizes common single-line declarations in Rust, Python, JavaScript, TypeScript and Go. Line numbers start at 1.
+Use `search` for references, multiline declarations and other languages.
+
+A map shows up to 32 files and 8 symbols per file. It scans at most 20,000 entries and 16 MiB of source,
+skipping files larger than 256 KiB. Choose a smaller directory with `-C` if the scan reaches a limit.
+
+## Session tree
+
+Run `wnk-harness --tree` to list conversations. Add `--resume ID` to preview the numbered turns in one conversation.
+Run `wnk-harness --resume ID --fork 2` to branch after the second reply. It prints the new ID for `--resume`.
+These commands work offline without a model configuration.
+
+If a reply reaches the output limit, the engine asks for one continuation.
+The preview joins both parts. An incomplete reply stays in the transcript and has no turn number.
+
+In an interactive conversation, `/tree` previews the current thread and `/tree ID` inspects another one.
+Use `/fork 2` to start talking on the new branch immediately. Use `/switch ID` to return to the original.
+
+Use `engine.threads().turns(id)` to inspect completed turns. Turn numbers start at 1.
+`engine.threads().fork(id, turn)` returns a new thread ID. Pass it as `Request::resume` to continue the branch.
+`engine.threads().tree()` lists parents before their children.
+
+Each branch has its own transcript and temporary directory. The transcript includes tool results through the chosen reply.
+The adjacent `<id>.branch.json` records the parent ID and turn number. The model receives only conversation messages.
+Removing the parent leaves the child usable. Branching does not copy or restore project files.
+
+## Find intermediate files
+
+Each new local conversation uses its numeric thread ID as the folder name, for example `.wnk/1234567889/` under the system temporary directory.
+Existing conversations keep their original IDs and directories when resumed.
+On Windows, open `%TEMP%\.wnk` in File Explorer. Use the ID printed by the CLI to find the conversation.
+The shell and its child processes receive this directory as `TEMP`, `TMP` and `TMPDIR`.
+When a conversation resumes, it uses the same path. The operating system can remove temporary files.
+Save final outputs in the project or another permanent location.
+
+## Embed the library
+
+The Rust crate is `wnk_harness`. The host supplies configuration paths and handles events.
+
+1. Create an [`Engine`](src/turn/engine.rs) with `Engine::in_folder` or use `Engine::new` for separate stores.
+2. Pass a [`Request`](src/lib.rs) and an event handler to `Engine::start`.
+3. Keep the returned `TurnHandle`. For each `Event::NeedsApproval`, call `answer` with the request ID and the decision.
+4. Save the session ID from `Event::Started`. Pass it in `Request::resume` for the next turn.
+
+Use `Engine::start_with` to supply extra tools for one turn.
+Sum `Event::Usage` for all model requests, including automatic summaries and delegated work.
+Use `Event::Context` for the current conversation size. A summary request leaves this value unchanged.
+Calling `TurnHandle::stop` interrupts an active HTTP stream. A damaged stream ends the turn with an error.
+If you implement `ShellRunner`, apply `ctx.shell_env()?` to the child command and keep `ctx.workspace` as its working directory.
+
+## Development
+
+The tests use local fixtures and scripted model responses. You can run them without a model server or API key.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+## License
+
+Wnk Harness is licensed under the [Apache License, Version 2.0](LICENSE).
+Third-party dependencies retain their own licenses.

@@ -1,0 +1,188 @@
+//! Wnk Harness runs coding agents against OpenAI-compatible model servers
+//! such as vLLM through `/v1/chat/completions`.
+//!
+//! A host supplies paths for model configuration and conversation history
+//! to an [`Engine`]. [`Engine::start`] runs a turn and reports [`Event`]s.
+//! Each tool call waits for the host to respond to [`Event::NeedsApproval`]
+//! with [`TurnHandle::answer`].
+//!
+//! - [`llm`] — the model server:
+//!   - [`llm::models`] — `models.toml` (`[providers.<id>]`, `${ENV}` keys,
+//!     `context_window`, `extra_body`)
+//!   - [`llm::client`] — `/v1/models` and `/v1/chat/completions` over SSE,
+//!     with both ways servers send reasoning (`reasoning_content`, a
+//!     leading `<think>`)
+//! - [`turn`] — a turn: [`Engine`], the loop that asks the model and runs
+//!   its tools, and [`turn::threads`], a JSONL file per conversation holding
+//!   the exchanges and attachment references
+//! - [`tools`] — the pluggable [`AgentTool`](tools::AgentTool) trait and the
+//!   local tools; [`tools::shell`], how the `shell` tool runs a command:
+//!   the host's own way ([`ShellRunner`](tools::shell::ShellRunner)) or the
+//!   one that comes along
+//! - [`lang`] — the language of what it says to people
+//! - [`util`] — what the rest shares: cutting text short, stopping, paths
+//! - [`cli`] — the `wnk-harness` command: the agent in a terminal, hosted by nobody
+
+#[macro_use]
+pub mod lang;
+
+pub mod cli;
+pub mod llm;
+#[cfg(test)]
+mod test_temp;
+pub mod tools;
+pub mod turn;
+pub mod util;
+
+use std::path::PathBuf;
+
+pub use self::lang::{Lang, set_lang};
+pub use self::turn::engine::Engine;
+pub use self::turn::runner::TurnHandle;
+pub use self::util::Cancel;
+
+/// What the failure of a turn begins with when the conversation it was to go on with is not there: its
+/// file is gone, empty, or not one. A host tells by this, and not by words it wrote down for itself, that
+/// the session can go on in a new conversation.
+pub const CONVERSATION_LOST: &str = "conversation not found";
+
+/// What a turn is asked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Request {
+    pub prompt: String,
+    /// Images to send for this turn. The host keeps the originals and may
+    /// include attachment identifiers in `prompt` for later retrieval.
+    pub images: Vec<PathBuf>,
+    /// `provider/model-id`. `None`: the default of `models.toml`.
+    pub model: Option<String>,
+    /// A per-turn override of the provider’s `reasoning_effort` setting.
+    pub effort: Option<String>,
+    /// Where it works. `None`: the home folder. One that is no folder fails the turn.
+    pub workspace: Option<PathBuf>,
+    /// The host selected a local project and permits reading its instruction files.
+    pub project_rules: bool,
+    /// Display name of a host-managed workspace whose tools replace the local ones.
+    pub workspace_label: Option<String>,
+    /// Who it is, added to what it is told of itself when a thread starts.
+    pub persona: String,
+    /// Host context for this turn alone. Never saved to the thread or its summary.
+    pub turn_context: String,
+    /// The thread to go on with ([`Event::Started`] names it). `None`: a new one.
+    pub resume: Option<String>,
+}
+
+impl Request {
+    /// Only an explicitly selected local project supplies guides and a project map.
+    pub(crate) fn is_local_project(&self) -> bool {
+        self.project_rules && self.workspace.is_some() && self.workspace_label.is_none()
+    }
+}
+
+/// What a tool would do, whatever it is called: what the rules of a host look at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    /// Read these files or look in these folders.
+    Read(Vec<PathBuf>),
+    /// Change or write these files.
+    Write(Vec<PathBuf>),
+    /// Run this command line.
+    Run(String),
+    /// Use the tool `name` that the host brought from `source`: something
+    /// outside the agent, which the host knows and the agent does not.
+    Tool { source: String, name: String },
+}
+
+impl Approval {
+    /// The built-in progress recorder only adds a tool result to this conversation.
+    pub fn is_plan_update(&self) -> bool {
+        self.tool == "update_plan"
+            && matches!(&self.action, Action::Tool { source, name } if source == "wnk-harness" && name == &self.tool)
+    }
+}
+
+/// The agent wants to use a tool, and waits to be told it may.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Approval {
+    /// Names the request when it is answered ([`TurnHandle::answer`]).
+    pub id: String,
+    /// The tool, e.g. `shell`.
+    pub tool: String,
+    /// In a few words: `Edit app.rs`, `Shell: cargo test`.
+    pub summary: String,
+    /// What exactly: the command line, the change.
+    pub detail: String,
+    pub action: Action,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsageKind {
+    Conversation,
+    Compaction,
+    Subagent,
+}
+
+/// What happens in a turn, in the order it happens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// Additional input was appended to the parent turn's context.
+    Steered(String),
+    /// The turn runs in the thread `session` (to resume it later), with `model`.
+    Started {
+        session: String,
+        model: String,
+    },
+    /// A piece of what the model thinks.
+    Thinking(String),
+    /// A piece of what the model says.
+    Text(String),
+    /// The last successful structured plan update in this turn, once its answer is complete.
+    PlanUpdated(turn::plan::Plan),
+    /// Total tokens reported for one model request, including its reply.
+    Usage {
+        kind: UsageKind,
+        tokens: u64,
+        input: Option<u64>,
+        output: Option<u64>,
+        cache_read: Option<u64>,
+    },
+    /// How many tokens the conversation holds now.
+    Context {
+        tokens: u64,
+    },
+    /// A tool waits for a yes or a no.
+    NeedsApproval(Approval),
+    ToolCall {
+        id: String,
+        name: String,
+        summary: String,
+    },
+    /// A tool had the model look at a picture: a PNG, JPEG, WebP or GIF. Before its result.
+    ToolImage {
+        id: String,
+        bytes: Vec<u8>,
+    },
+    ToolResult {
+        id: String,
+        output: String,
+        failed: bool,
+        /// A host callback failed after the tool ran. The model is not told.
+        warning: Option<String>,
+    },
+    /// The turn is over; `note` says how long it took.
+    Done {
+        note: String,
+    },
+    /// The turn ended with this error.
+    Failed(String),
+}
+
+/// Where the [`Event`]s of a turn go.
+pub type Sink = Box<dyn FnMut(Event) + Send>;
+
+/// The standalone CLI uses `$WNK_HARNESS_HOME` or `~/.wnk-harness`.
+pub fn default_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("WNK_HARNESS_HOME").filter(|home| !home.is_empty()) {
+        return PathBuf::from(home);
+    }
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".wnk-harness")
+}

@@ -1,0 +1,836 @@
+//! Multi-step tool execution loop for the `wnk-harness` engine.
+//!
+//! Each turn runs on its own background thread:
+//! 1. Resolves the target `provider/model` from `models.toml` and expands `${ENV}`.
+//! 2. Loads the existing JSONL thread (`Request::resume`) and refreshes
+//!    the system message when the instructions change, or starts a new thread.
+//!    What a stopped or failed turn left of it is put right first
+//!    (`threads::mend`). Older exchanges can be summarized for the model.
+//! 3. Streams `/v1/chat/completions`, forwarding `ThinkingDelta` and `TextDelta`.
+//! 4. Gates each tool execution through
+//!    [`Event::NeedsApproval`] -> [`TurnHandle::answer`], so the host decides
+//!    what may run.
+
+use super::progress::{Next, Progress};
+use super::prompt::{self, Guides};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+use anyhow::bail;
+use serde_json::{Value, json};
+
+use crate::util::{Cancel, cut, lock, took};
+use crate::{Approval, Event, Request};
+
+use crate::Engine;
+use crate::llm::client::{self, AssembledToolCall, StreamDelta};
+use crate::llm::images;
+use crate::llm::models::ResolvedModel;
+use crate::tools::{self, AgentTool, ToolContext};
+use crate::turn::threads::{self, KEEP_RECENT_TOOLS};
+
+/// Tool rounds of a delegated turn. The `subagent` instructions in `prompt.rs` name the same number.
+const SUBAGENT_STEPS: usize = 8;
+/// Follows an answer that came after a save the model can still correct.
+const UNSAVED: &str = "The last save failed. The user has not seen your answer. Correct the arguments using the last \
+    error and save once more. Do not duplicate an item. If you need the user for that, say what was not saved and ask.";
+/// Maximum characters of tool output kept in the UI conversation block.
+const UI_OUTPUT_MAX: usize = 4_000;
+
+/// Shared handle between the running turn thread and [`TurnHandle`].
+pub(crate) struct Shared {
+    pub(super) cancel: Cancel,
+    // None closes the handle atomically with the final check for more input.
+    steering: Mutex<Option<Vec<(String, String)>>>,
+    approvals: (Mutex<HashMap<String, bool>>, Condvar),
+}
+
+impl Shared {
+    pub(super) fn new() -> Self {
+        Self {
+            cancel: Cancel::new(),
+            steering: Mutex::new(Some(Vec::new())),
+            approvals: (Mutex::new(HashMap::new()), Condvar::new()),
+        }
+    }
+
+    pub(super) fn close(&self) {
+        *lock(&self.steering) = None;
+    }
+
+    fn interrupted(&self) -> bool {
+        lock(&self.steering).as_ref().is_some_and(|input| !input.is_empty())
+    }
+
+    fn take_input(&self, finishing: bool) -> Vec<(String, String)> {
+        let mut input = lock(&self.steering);
+        let pending = input.take().unwrap_or_default();
+        if !finishing || !pending.is_empty() {
+            *input = Some(Vec::new());
+        }
+        pending
+    }
+
+    pub(super) fn is_stopped(&self) -> bool {
+        self.cancel.is_cancelled()
+    }
+
+    pub(super) fn answer(&self, request: &str, allow: bool) {
+        lock(&self.approvals.0).insert(request.to_string(), allow);
+        self.approvals.1.notify_all();
+    }
+
+    pub(super) fn stop(&self) {
+        // Held, so that it cannot come between a waiting turn's look and its wait, and be missed.
+        let _approvals = lock(&self.approvals.0);
+        self.cancel.cancel();
+        self.approvals.1.notify_all();
+    }
+
+    /// Block until the host (or the user) answers `request`, or the turn
+    /// is stopped (`None`).
+    pub(super) fn wait_approval(&self, request: &str) -> Option<bool> {
+        let mut guard = lock(&self.approvals.0);
+        loop {
+            if self.is_stopped() {
+                return None;
+            }
+            if let Some(allow) = guard.remove(request) {
+                return Some(allow);
+            }
+            guard = self.approvals.1.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+/// A turn that is running: what it asks is answered here, and it is stopped here.
+#[derive(Clone)]
+pub struct TurnHandle(pub(super) Arc<Shared>);
+
+impl TurnHandle {
+    /// Request a course correction at the next model boundary. A receipt follows
+    /// only after it has been written to the conversation.
+    pub fn steer(&self, request: &str, text: &str) -> bool {
+        let mut input = lock(&self.0.steering);
+        let Some(input) = input.as_mut() else { return false };
+        if self.0.is_stopped() || text.trim().is_empty() {
+            return false;
+        }
+        input.push((request.into(), text.into()));
+        true
+    }
+
+    /// Say yes or no to the [`Approval`] called `request`.
+    pub fn answer(&self, request: &str, allow: bool) {
+        self.0.answer(request, allow);
+    }
+
+    pub fn stop(&self) {
+        self.0.stop();
+    }
+}
+
+/// `parent` names the conversation that delegated this turn. Such a turn stays
+/// inside the project, has [`SUBAGENT_STEPS`] tool rounds, and its file
+/// changes are undone with those of its parent.
+pub(super) fn run_turn(
+    engine: &Engine,
+    tools: &[&dyn AgentTool],
+    request: &Request,
+    shared: &Shared,
+    events: &mut (dyn FnMut(Event) + Send),
+    thread_id: String,
+    parent: Option<&str>,
+) -> anyhow::Result<()> {
+    let started = Instant::now();
+    let threads = engine.threads();
+    let mut model = engine.resolve_model(request.model.as_deref())?;
+    // Validation must precede creating or repairing the transcript and announcing Started.
+    let mut images = images::Images::default();
+    let user_msg = images.prompt(&request.prompt, &request.images, model.vision)?;
+    let available = tools.iter().copied().filter(|tool| model.vision || !tool.requires_vision()).collect::<Vec<_>>();
+    let tools = available.as_slice();
+    if let Some(effort) = request.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        model.extra_body.insert("reasoning_effort".into(), json!(effort));
+    }
+    // A folder that was named and is gone is not swapped for another: what
+    // the tools do would land in the home folder with nobody told.
+    if let Some(gone) = request.workspace.as_ref().filter(|folder| !folder.is_dir()) {
+        bail!(trf!("the folder {} is not there", "資料夾 {} 不存在", gone.display()));
+    }
+    let workspace = request.workspace.clone().or_else(dirs::home_dir).unwrap_or_else(|| PathBuf::from("."));
+    let workspace = std::path::absolute(workspace)?;
+
+    let root = tools::resolve_path(".", &workspace);
+    let guides = request.is_local_project().then(|| Guides::new(&root, model.context_window));
+    let temp_dir = (request.workspace_label.is_none() && tools.iter().any(|tool| tool.name() == "shell"))
+        .then(|| threads::scratch_dir(&thread_id));
+    let context =
+        ToolContext { workspace: &workspace, temp_dir: temp_dir.as_deref(), cancel: &shared.cancel, writer: None };
+    let mut instructions = prompt::system(request, &context, tools);
+    if let Some(project) = &guides {
+        instructions.push_str(&project.text);
+    }
+    let sys = json!({"role":"system","content":instructions});
+    let writer = threads.writer(&thread_id)?;
+    let mut messages = if request.resume.is_some() {
+        let mut messages = writer.load()?;
+        let repaired = threads::mend(&mut messages);
+        if messages.first().is_none_or(|msg| msg["role"] != "system") {
+            bail!("{}: missing system message", crate::CONVERSATION_LOST);
+        }
+        if repaired || messages[0] != sys {
+            messages[0] = sys;
+            writer.rewrite(&messages)?;
+        }
+        messages
+    } else {
+        // A delegated turn starts right after its parent looked.
+        if parent.is_none() {
+            threads.prune(threads::KEPT_FOR);
+        }
+        writer.append(&sys)?;
+        vec![sys]
+    };
+
+    events(Event::Started { session: thread_id.clone(), model: model.key.clone() });
+
+    writer.append(&user_msg)?;
+    images::text_only(&mut messages);
+    messages.push(user_msg);
+
+    threads.apply_context(&thread_id, &mut messages)?;
+    threads::for_model(&mut messages);
+    // Change only the model's copy, after all writes of the stable system message.
+    // Each step reuses this prefix. The summarizer reads the original transcript.
+    if !request.turn_context.is_empty() {
+        messages[0]["content"] = json!(format!("{instructions}\n\n{}", request.turn_context));
+    }
+    let mut calls = Calls {
+        engine,
+        tools,
+        shared,
+        thread_id: &thread_id,
+        context,
+        root: &root,
+        parent,
+        guides,
+        denied: HashSet::new(),
+        reads: Vec::new(),
+        vision: model.vision,
+        images,
+        progress: Progress::default(),
+        unsaved: None,
+    };
+    let tool_schemas = tools::openai_schemas(tools);
+    let mut window = Window {
+        engine,
+        thread_id: &thread_id,
+        model: &model,
+        turn_start: messages.len() - 1,
+        cancel: &shared.cancel,
+        tools_weight: threads::estimate_tokens(std::slice::from_ref(&tool_schemas)),
+        server_total: 0,
+        counted: 0,
+        tried_summary: false,
+    };
+    let mut said_text_earlier = false;
+    let mut continuation: Option<String> = None;
+    let mut failures = Failures::default();
+    let mut batch_size = 0;
+    let mut limit_note = None;
+    let mut reminded = false;
+    let mut step = 0;
+
+    loop {
+        step += 1;
+        let finishing = continuation.is_some();
+        // A reply that goes on from one that was cut off may start over from the beginning: it is held back to be
+        // compared with what was said. A final answer after nothing that was said has nothing to repeat, and shows as it comes.
+        let compared = continuation.as_ref().is_some_and(|said| !said.trim().is_empty());
+        // So is an answer that may claim a save which failed. The model gets one chance to correct it first.
+        let correctable = !finishing && !reminded && calls.unsaved.is_some_and(|unsaved| unsaved.repairable);
+        if shared.is_stopped() {
+            return Ok(());
+        }
+        let mut held = window.fit(&mut messages, finishing, batch_size, events)?;
+
+        let mut step_said_text = false;
+        // What a conversation holds is only known roughly before it is
+        // sent. A server that says it is more than the window takes, with
+        // the answer that was asked for, is asked for half the answer; and
+        // once that is as short as an answer gets, the conversation is made
+        // shorter. It fails only when neither helps.
+        let mut response = loop {
+            let schemas = if finishing { &Value::Null } else { &tool_schemas };
+            let body = client::build_chat_body(&model, &messages, schemas, held);
+            let answered =
+                engine.transport.stream_chat(&model, &body, step, &shared.cancel, &mut |delta| match delta {
+                    StreamDelta::Thinking(piece) => events(Event::Thinking(piece)),
+                    StreamDelta::Text(_) if compared || correctable => {}
+                    StreamDelta::Text(piece) => {
+                        let begins = !std::mem::replace(&mut step_said_text, true);
+                        events(Event::Text(if begins { apart(&piece, said_text_earlier) } else { piece }));
+                    }
+                });
+            let error = match answered {
+                Ok(response) => break response,
+                Err(error) if client::window_exceeded(&error) && !shared.is_stopped() => error,
+                Err(error) => return Err(error),
+            };
+            let asked = body.max_tokens().unwrap_or(0);
+            if asked > client::MIN_ANSWER {
+                held = model.context_window.saturating_sub(client::WINDOW_MARGIN).saturating_sub(asked / 2);
+            } else if window.shrink(&mut messages, finishing, batch_size, events, true)? {
+                // Do not retry a larger answer after the server already rejected the minimum.
+                held = window
+                    .held(&messages, finishing)
+                    .max(model.context_window.saturating_sub(client::WINDOW_MARGIN + client::MIN_ANSWER));
+            } else {
+                return Err(error);
+            }
+        };
+
+        if shared.is_stopped() {
+            return Ok(());
+        }
+        let remind = correctable && !response.cut_off && response.tool_calls.is_empty();
+        if correctable && !remind && !response.text.trim().is_empty() {
+            step_said_text = true;
+            events(Event::Text(apart(&response.text, said_text_earlier)));
+        }
+        said_text_earlier |= step_said_text;
+
+        if let Some(total_toks) = report_usage(
+            &response,
+            events,
+            if parent.is_some() { crate::UsageKind::Subagent } else { crate::UsageKind::Conversation },
+        ) {
+            // The answer is counted in it: so is everything up to it.
+            (window.server_total, window.counted) = (total_toks, messages.len() + 1);
+            events(Event::Context { tokens: total_toks });
+        }
+
+        if let Some(prefix) = &continuation {
+            if !response.tool_calls.is_empty() {
+                bail!(tr!("Expected a final answer. No further tools ran.", "未收到最終回答，未執行其他工具。"));
+            }
+            if response.text.starts_with(prefix) {
+                response.text.drain(..prefix.len());
+            }
+            if compared && !response.text.trim().is_empty() {
+                events(Event::Text(response.text.clone()));
+            }
+        }
+        let mut assistant_msg = response.assistant_message();
+        if response.cut_off && response.tool_calls.is_empty() {
+            assistant_msg[threads::TRUNCATED] = Value::Bool(true);
+        }
+        writer.append(&assistant_msg)?;
+        if response.cut_off {
+            threads::for_model(std::slice::from_mut(&mut assistant_msg));
+        }
+        messages.push(assistant_msg);
+
+        if remind {
+            reminded = true;
+            let follow_up = json!({"role":"user","content":format!("{}{UNSAVED}", threads::NOTICE)});
+            writer.append(&follow_up)?;
+            messages.push(follow_up);
+            continue;
+        }
+        if response.tool_calls.is_empty() {
+            let retry = response.cut_off || response.text.trim().is_empty();
+            if parent.is_none() {
+                let input = shared.take_input(!retry);
+                if !input.is_empty() {
+                    let follow_up = json!({"role":"user","content":format!("{}{}", threads::NOTICE, guidance(&input))});
+                    messages.push(steered(&writer, follow_up, input, events)?);
+                    // A fresh answer, still subject to an exhausted tool budget.
+                    continuation = limit_note.is_some().then(String::new);
+                    batch_size = 0;
+                    continue;
+                }
+            }
+            if retry {
+                if finishing {
+                    let why = if response.cut_off {
+                        tr!(
+                            "Reply still truncated at max_tokens. Ask to continue.",
+                            "回覆仍達輸出上限，請要求接續回答。"
+                        )
+                    } else {
+                        tr!("The model returned no final answer.", "模型未提供最終回答。")
+                    };
+                    bail!("{why}");
+                }
+                let prompt =
+                    if response.text.trim().is_empty() { threads::EMPTY_RETRY } else { threads::CONTINUE_RETRY };
+                let follow_up = json!({"role":"user","content":prompt});
+                writer.append(&follow_up)?;
+                messages.push(follow_up);
+                continuation = Some(response.text);
+                continue;
+            }
+            let mut note = took(started.elapsed());
+            if let Some(reason) = limit_note {
+                note = format!("{note} · {reason}");
+            }
+            if calls.unsaved.is_some() {
+                note = format!("{note} · {}", tr!("Last save failed", "最後一次儲存失敗"));
+            }
+            drop(writer);
+            if let Some(plan) = super::plan::latest(&messages[window.turn_start..]) {
+                events(Event::PlanUpdated(plan));
+            }
+            events(Event::Done { note });
+            return Ok(());
+        }
+
+        // A summary may have replaced an earlier notice since the last batch.
+        if let Some(project) = &mut calls.guides {
+            project.recall(&messages);
+        }
+        let known = calls.guides.as_ref().map_or(0, |project| project.text.len());
+        batch_size = response.tool_calls.len();
+        for (ix, call) in response.tool_calls.into_iter().enumerate() {
+            let parsed = serde_json::from_str::<Value>(&call.arguments);
+            let key = (call.name.clone(), parsed.as_ref().map_or_else(|_| call.arguments.clone(), Value::to_string));
+            let asked = Asked { call: &call, key: &key, cut_off: response.cut_off, known, step, ix };
+            let Some((mut outcome, warning)) = calls.run(asked, parsed, events) else { return Ok(()) };
+            if shared.is_stopped() {
+                return Ok(());
+            }
+            let stop = failures.record(key, &mut outcome);
+            let output = cut(&outcome.output, UI_OUTPUT_MAX);
+            events(Event::ToolResult { id: call.id.clone(), output, failed: outcome.failed, warning });
+
+            let tool_msg = json!({
+                "role": "tool",
+                "tool_call_id": call.id,
+                "content": outcome.output,
+            });
+            writer.append(&tool_msg)?;
+            messages.push(tool_msg);
+            if stop {
+                let name = call.name;
+                bail!(trf!(
+                    "Stopped after three identical failures of {name}. Check the last result.",
+                    "{name} 連續三次發生相同錯誤，已停止。請檢查最後一次結果。"
+                ));
+            }
+        }
+        if !calls.reads.is_empty() {
+            // The transcript has the full results. Only visible lines count as evidence.
+            window.fit(&mut messages, false, batch_size, events)?;
+            let batch = &messages[messages.len() - batch_size..];
+            for (ix, path) in calls.reads.drain(..) {
+                if let Some(page) = batch[ix]["content"].as_str() {
+                    calls.progress.read(&path, page);
+                }
+            }
+        }
+        // One message for all of them: strict chat templates take no two user messages in a row.
+        let mut notices = Vec::new();
+        if let Some(project) = &calls.guides
+            && project.text.len() > known
+        {
+            // Added after the conversation so far, which stays the prefix a server has cached.
+            notices.push(format!("Guidance for the folders just accessed:{}", &project.text[known..]));
+            calls.progress.new_guidance();
+        }
+        let next = if parent.is_some() && step >= SUBAGENT_STEPS {
+            Next::Finish("Subagent tool limit reached")
+        } else {
+            calls.progress.after_batch(step, batch_size)
+        };
+        match next {
+            Next::Continue => {}
+            Next::Remind(message) => notices.push(message.into()),
+            Next::Finish(reason) => {
+                limit_note = Some(reason);
+                continuation = Some(String::new());
+                notices.push(
+                    "No more tools are available. Answer now using the evidence already available. \
+                     Report what was completed and what is still missing. \
+                     Never claim a deliverable was created without a successful tool result."
+                        .into(),
+                );
+            }
+        }
+        let input = if parent.is_none() { shared.take_input(false) } else { Vec::new() };
+        if !input.is_empty() {
+            notices.push(guidance(&input));
+        }
+        if let Some(follow_up) = calls.images.notice(threads::NOTICE, notices) {
+            messages.push(steered(&writer, follow_up, input, events)?);
+        }
+    }
+}
+
+/// The first `piece` of an answer, apart from what earlier answers of the turn said.
+fn apart(piece: &str, said_earlier: bool) -> String {
+    if said_earlier { format!("\n\n{}", piece.trim_start_matches('\n')) } else { piece.to_owned() }
+}
+
+/// Keep `notice` in the transcript with the `input` of the user that it holds, if any, and confirm that
+/// input. Returns the notice as the model is sent it.
+fn steered(
+    writer: &threads::Writer,
+    mut notice: Value,
+    input: Vec<(String, String)>,
+    events: &mut (dyn FnMut(Event) + Send),
+) -> anyhow::Result<Value> {
+    let (requests, texts): (Vec<_>, Vec<_>) = input.into_iter().unzip();
+    if !texts.is_empty() {
+        notice[threads::INPUT] = json!(texts);
+    }
+    writer.append(&notice)?;
+    threads::for_model(std::slice::from_mut(&mut notice));
+    requests.into_iter().for_each(|request| events(Event::Steered(request)));
+    Ok(notice)
+}
+
+fn guidance(input: &[(String, String)]) -> String {
+    input
+        .iter()
+        .map(|(_, text)| format!("Additional input from the user for this turn:\n{text}"))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Summaries and child turns add to usage without changing the parent's context size.
+pub(crate) fn report_usage(
+    response: &client::StepResponse,
+    events: &mut (dyn FnMut(Event) + Send),
+    kind: crate::UsageKind,
+) -> Option<u64> {
+    let tokens = response.total_tokens?;
+    events(Event::Usage {
+        kind,
+        tokens,
+        input: response.prompt_tokens,
+        output: response.completion_tokens,
+        cache_read: response.cached_tokens,
+    });
+    Some(tokens)
+}
+
+type CallKey = (String, String);
+
+/// One tool call of an answer, and where it stands in the turn.
+struct Asked<'a> {
+    call: &'a AssembledToolCall,
+    key: &'a CallKey,
+    /// The answer ran out of tokens, so its arguments may be incomplete.
+    cut_off: bool,
+    /// How much project guidance the model had seen before this batch.
+    known: usize,
+    step: usize,
+    ix: usize,
+}
+
+/// An answer of the model in which a save failed.
+#[derive(Clone, Copy)]
+struct Unsaved {
+    step: usize,
+    /// Each failure was an argument error.
+    repairable: bool,
+}
+
+/// What running tool calls needs across a turn.
+struct Calls<'a> {
+    engine: &'a Engine,
+    tools: &'a [&'a dyn AgentTool],
+    shared: &'a Shared,
+    thread_id: &'a str,
+    context: ToolContext<'a>,
+    /// The project folder as the disk has it.
+    root: &'a Path,
+    parent: Option<&'a str>,
+    guides: Option<Guides>,
+    /// A refused call is not asked about again in the same turn.
+    denied: HashSet<CallKey>,
+    /// Batch index and approved path of each successful native read.
+    reads: Vec<(usize, PathBuf)>,
+    vision: bool,
+    images: images::Images,
+    progress: Progress,
+    /// The last answer with a save, if one of its saves failed.
+    unsaved: Option<Unsaved>,
+}
+
+impl Calls<'_> {
+    /// Ask about one call and run it. `None`: the turn was stopped while it waited.
+    fn run(
+        &mut self,
+        asked: Asked<'_>,
+        parsed: serde_json::Result<Value>,
+        events: &mut (dyn FnMut(Event) + Send),
+    ) -> Option<(tools::ToolOutcome, Option<String>)> {
+        if self.shared.is_stopped() {
+            return None;
+        }
+        let Asked { call, key, cut_off, known, step, ix } = asked;
+        let (engine, tools, thread_id, root, parent) =
+            (self.engine, self.tools, self.thread_id, self.root, self.parent);
+        let ready = match tools.iter().find(|tool| tool.name() == call.name) {
+            None => {
+                let names: Vec<_> = tools.iter().map(|tool| tool.name()).collect();
+                Err(format!("Error: unknown tool {}. Available tools: {}.", call.name, names.join(", ")))
+            }
+            Some(_) if cut_off => Err(format!("{} was cut off at max_tokens. Use smaller calls.", call.name)),
+            Some(tool) => {
+                parsed.map(|args| (tool, args)).map_err(|error| format!("Invalid arguments for {}: {error}", call.name))
+            }
+        };
+        let (tool, args) = match ready {
+            Ok(ready) => ready,
+            Err(error) => {
+                events(Event::ToolCall { id: call.id.clone(), name: call.name.clone(), summary: cut(&error, 120) });
+                return Some((tools::ToolOutcome::failed(error), None));
+            }
+        };
+        let plan = tool.describe(&args, self.context.workspace);
+        let outside = parent.is_some()
+            && match &plan.action {
+                crate::Action::Read(paths) | crate::Action::Write(paths) => {
+                    paths.iter().any(|path| !path.starts_with(root))
+                }
+                _ => true,
+            };
+        if !outside && let Some(project) = &mut self.guides {
+            project.include(&plan.action);
+        }
+        // The model must see new directory rules before any change in that directory.
+        let review = matches!(plan.action, crate::Action::Write(_))
+            && self.guides.as_ref().is_some_and(|project| project.text.len() != known);
+        use super::threads::{DENIED, OUTSIDE, SUPERSEDED, UNSEEN_RULES};
+        // Pair every proposed call with a result, even when new input supersedes it.
+        let refusal = if parent.is_none() && self.shared.interrupted() {
+            Some(SUPERSEDED)
+        } else if outside {
+            Some(OUTSIDE)
+        } else if review {
+            Some(UNSEEN_RULES)
+        } else if self.denied.contains(key) {
+            Some(DENIED)
+        } else {
+            let id = format!("wnk-harness-approve-{thread_id}-{step}-{ix}");
+            events(Event::NeedsApproval(Approval {
+                id: id.clone(),
+                tool: call.name.clone(),
+                summary: plan.summary.clone(),
+                detail: plan.detail,
+                action: plan.action.clone(),
+            }));
+            if self.shared.wait_approval(&id)? {
+                None
+            } else {
+                self.denied.insert(key.clone());
+                Some(DENIED)
+            }
+        };
+        events(Event::ToolCall { id: call.id.clone(), name: call.name.clone(), summary: plan.summary });
+        if self.shared.is_stopped() {
+            return None;
+        }
+        if let Some(why) = refusal {
+            return Some((tools::ToolOutcome::failed(why), None));
+        }
+        if parent.is_none() && self.shared.interrupted() {
+            return Some((tools::ToolOutcome::failed(SUPERSEDED), None));
+        }
+        let threads = engine.threads();
+        // A tool resolves its path again as it runs. A link may have changed since the approval.
+        let write = |path: &Path, text: &str| -> anyhow::Result<()> {
+            let approved = match &plan.action {
+                crate::Action::Write(paths) => paths.iter().any(|approved| approved == path),
+                _ => false,
+            };
+            anyhow::ensure!(approved, "The approved path changed");
+            if path.starts_with(root) {
+                threads.write_file(parent.unwrap_or(thread_id), path, text)
+            } else {
+                Ok(std::fs::write(path, text)?)
+            }
+        };
+        let context = ToolContext { writer: Some(&write), ..self.context };
+        let invocation = super::hooks::HookCall {
+            session: thread_id,
+            tool: &call.name,
+            args: &args,
+            action: &plan.action,
+            context: &context,
+        };
+        let mut looked_at = None;
+        let (result, warning) = engine.run_approved(&invocation, || {
+            if !self.vision {
+                return tool.execute(&args, &context);
+            }
+            let (outcome, image) = tool.execute_with_image(&args, &context);
+            if !outcome.failed
+                && let Some(bytes) = image
+            {
+                if let Err(error) = self.images.view(ix, &bytes) {
+                    return tools::ToolOutcome::failed(error.to_string());
+                }
+                looked_at = Some(bytes);
+            }
+            outcome
+        });
+        if tool.saves() {
+            self.saved(step, &result);
+        }
+        if let Some(bytes) = looked_at {
+            events(Event::ToolImage { id: call.id.clone(), bytes });
+        }
+        if call.name == "read"
+            && !result.failed
+            && let crate::Action::Read(paths) = &plan.action
+            && let [path] = paths.as_slice()
+        {
+            self.reads.push((ix, path.clone()));
+        } else if tool.stable_result() {
+            self.progress.inspect(&key.0, &key.1, &result);
+        } else {
+            self.progress.record(&call.name, &args, &plan.action, &result);
+        }
+        Some((result, warning))
+    }
+
+    /// The model learns how a save went only before its next answer. Thus a save in a later answer replaces a
+    /// failed one, whichever argument it corrects, and another save in the same answer does not.
+    fn saved(&mut self, step: usize, result: &tools::ToolOutcome) {
+        let beside = self.unsaved.filter(|unsaved| unsaved.step == step);
+        if result.failed {
+            let argument =
+                serde_json::from_str::<Value>(&result.output).is_ok_and(|said| said["error"] == "invalid_argument");
+            self.unsaved = Some(Unsaved { step, repairable: argument && beside.is_none_or(|other| other.repairable) });
+        } else {
+            self.unsaved = beside;
+        }
+    }
+}
+
+/// How much of the model's window the conversation takes, and how room is made in it.
+struct Window<'a> {
+    engine: &'a Engine,
+    thread_id: &'a str,
+    model: &'a ResolvedModel,
+    /// The active turn may include images that only exist in memory.
+    turn_start: usize,
+    cancel: &'a Cancel,
+    /// The tools are sent with every request, and take room too.
+    tools_weight: u64,
+    /// What the conversation held when the server last counted it. 0: no count holds.
+    server_total: u64,
+    /// How many messages that count covers. Later ones are only known by what they look like.
+    counted: usize,
+    tried_summary: bool,
+}
+
+impl Window<'_> {
+    /// A text-only retry omits tools and any private reasoning counted by the server.
+    fn held(&self, messages: &[Value], finishing: bool) -> u64 {
+        match self.server_total {
+            _ if finishing => threads::estimate_tokens(messages),
+            0 => threads::estimate_tokens(messages) + self.tools_weight,
+            total => total + threads::estimate_tokens(&messages[self.counted..]),
+        }
+    }
+
+    fn fit(
+        &mut self,
+        messages: &mut Vec<Value>,
+        finishing: bool,
+        batch_size: usize,
+        events: &mut (dyn FnMut(Event) + Send),
+    ) -> anyhow::Result<u64> {
+        let mut held = self.held(messages, finishing);
+        while held >= self.budget() && self.shrink(messages, finishing, batch_size, events, false)? {
+            held = self.held(messages, finishing);
+        }
+        Ok(held)
+    }
+
+    fn budget(&self) -> u64 {
+        let window = self.model.context_window;
+        (window.saturating_mul(17) / 20).min(window.saturating_sub(client::WINDOW_MARGIN + client::MIN_ANSWER))
+    }
+
+    /// Preserve the latest batch in full whenever summarizing or folding older results suffices.
+    fn shrink(
+        &mut self,
+        messages: &mut Vec<Value>,
+        finishing: bool,
+        batch_size: usize,
+        events: &mut (dyn FnMut(Event) + Send),
+        rejected: bool,
+    ) -> anyhow::Result<bool> {
+        let summary = if self.tried_summary || finishing {
+            None
+        } else {
+            self.tried_summary = true;
+            self.engine.summarize(self.thread_id, self.model, self.cancel, events)?.map(|(view, _)| view)
+        };
+        let shorter = match summary {
+            Some(mut summarized) => {
+                // A summary is built from the transcript. Keep this turn's live
+                // messages, including image parts, in place of the saved text.
+                let current_len = messages.len() - self.turn_start;
+                let prefix = summarized.len().checked_sub(current_len).ok_or_else(|| {
+                    anyhow::anyhow!(tr!("Summary omitted the active turn.", "摘要遺漏了進行中的回合。"))
+                })?;
+                summarized.truncate(prefix);
+                // The fresh summary has the stored system message. Preserve this
+                // turn's in-memory prefix across automatic compaction.
+                summarized[0] = messages[0].take();
+                images::text_only(&mut summarized);
+                summarized.extend(messages.drain(self.turn_start..));
+                self.turn_start = prefix;
+                *messages = summarized;
+                threads::for_model(messages);
+                true
+            }
+            None => {
+                let excess = self.held(messages, finishing).saturating_sub(self.budget());
+                threads::fold_old_tools(messages, KEEP_RECENT_TOOLS.max(batch_size))
+                    || threads::page_tools(messages, excess, rejected)
+            }
+        };
+        if shorter {
+            self.server_total = 0;
+        }
+        Ok(shorter)
+    }
+}
+
+/// Count consecutive failures of the same operation. A corrected call gets a fresh attempt.
+#[derive(Default)]
+struct Failures {
+    last: Option<(CallKey, String)>,
+    count: u8,
+}
+
+impl Failures {
+    fn record(&mut self, key: CallKey, outcome: &mut tools::ToolOutcome) -> bool {
+        if !outcome.failed {
+            *self = Self::default();
+            return false;
+        }
+        let error = if key.0 == "shell" { tools::shell::without_duration(&outcome.output) } else { &outcome.output };
+        if self.last.as_ref().is_some_and(|(call, why)| *call == key && why == error) {
+            self.count += 1;
+        } else {
+            self.last = Some((key, error.into()));
+            self.count = 1;
+        }
+        if self.count == 2 {
+            outcome.output.push_str("\nThis failed twice. Try a different approach or explain the blocker.");
+        }
+        self.count >= 3
+    }
+}

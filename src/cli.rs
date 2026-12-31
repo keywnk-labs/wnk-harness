@@ -1,0 +1,690 @@
+//! The `wnk-harness` command: the agent in a terminal, with nobody hosting it.
+//!
+//! ```text
+//! wnk-harness "fix the failing test"        one turn, then it ends
+//! wnk-harness                               a conversation: a turn a line
+//! wnk-harness --models ./models.toml --check
+//! ```
+//!
+//! What it is told at its start is where a host would otherwise say:
+//! `--home` (one folder for everything), or `--models` and `--threads` each.
+//! A tool is asked about on the terminal before it runs, unless `--yes`.
+
+mod hooks;
+mod sessions;
+
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::sync::mpsc;
+
+use crate::llm::models::{self, ModelsStore};
+use crate::turn::threads::ThreadStore;
+use crate::util::cut;
+use crate::{Engine, Event, Lang, Request, default_home};
+
+/// Characters of what a failed tool said that are shown.
+const FAILED_OUTPUT_MAX: usize = 600;
+
+pub const USAGE: &str = "\
+Wnk Harness runs coding agents against OpenAI-compatible model servers.
+
+Usage: wnk-harness [options] [prompt]
+
+  With a prompt it runs one turn. Without one it reads prompts from the
+  terminal, a turn a line, in one conversation (or one prompt from a pipe).
+
+Where its files are:
+      --home <dir>       models.toml and threads/ in this folder
+                         (default: $WNK_HARNESS_HOME, else ~/.wnk-harness)
+      --models <file>    the models.toml to read, wherever --home is
+      --threads <dir>    the folder conversations are kept in
+
+A turn:
+  -m, --model <key>      provider/model-id (default: the one of models.toml)
+  -C, --cwd <dir>        the folder it works in (default: this one)
+  -r, --resume <thread>  go on with a conversation (its name is printed as it starts)
+  -y, --yes              run every tool without asking
+      --allow-subagent-edits  allow explicit edit-mode delegation in this run
+      --hooks <file>     run trusted before/after commands from this TOML file
+      --thinking         show what the model thinks
+      --lang <en|zh-TW>  the language of its errors and notes
+
+Instead of a turn:
+      --repo-map [query] list project files and symbols under -C (default: here)
+      --compact          summarize old turns in --resume using the model
+      --plan             show the last plan for --resume
+      --continue         resume unfinished steps in --resume
+      --checkpoints      list saved file changes for --resume
+      --rollback         undo the latest change for --resume under -C
+      --tree             list saved conversations and show --resume's turns
+      --fork <turn>      branch from --resume after turn N and print the new ID
+      --check            verify --model or the default against the provider's list
+      --list-models      the models that can be asked for
+      --init             write a models.toml to fill in, and say where it is
+  -h, --help
+  -V, --version
+
+In a conversation:
+  /repo-map [query]     inspect files and symbols locally
+  /compact              summarize earlier work with the model
+  /plan                 show progress
+  /continue             continue unfinished steps
+  /checkpoints          list saved file changes
+  /rollback             undo the latest change in this conversation
+  /tree [id]            inspect completed turns (defaults to the current session)
+  /fork <turn>          continue on a new branch after turn N, starting at 1
+  /switch <id>          continue in another conversation
+  /exit                 leave the terminal
+";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Options {
+    pub home: Option<PathBuf>,
+    pub models: Option<PathBuf>,
+    pub threads: Option<PathBuf>,
+    pub model: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub resume: Option<String>,
+    pub yes: bool,
+    pub thinking: bool,
+    pub hooks: Option<PathBuf>,
+    pub allow_subagent_edits: bool,
+    pub lang: Option<Lang>,
+    /// Empty: prompts are read.
+    pub prompt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Command {
+    pub options: Options,
+    pub what: What,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum What {
+    Help,
+    Version,
+    Check,
+    ListModels,
+    Init,
+    RepoMap(String),
+    Local(Local),
+    Continue,
+    Tree,
+    Fork(usize),
+    Run,
+}
+
+pub use crate::turn::commands::Local;
+
+impl Local {
+    fn run(self, engine: &Engine, id: Option<&str>, options: &Options) -> anyhow::Result<String> {
+        let id = id.ok_or_else(|| anyhow::anyhow!("Select a conversation with --resume <id>"))?;
+        self.execute(
+            engine,
+            id,
+            options.model.as_deref(),
+            options.cwd.as_deref().unwrap_or_else(|| std::path::Path::new(".")),
+            None,
+            &mut |_| {},
+        )
+    }
+}
+
+/// Read a command line (without the name of the program).
+pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
+    let mut args = args.into_iter();
+    let (mut options, mut what, mut words) = (Options::default(), What::Run, Vec::new());
+    while let Some(arg) = args.next() {
+        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+        match arg.as_str() {
+            "-h" | "--help" => return Ok(Command { options: Options::default(), what: What::Help }),
+            "-V" | "--version" => return Ok(Command { options: Options::default(), what: What::Version }),
+            "--check" | "--list-models" | "--init" | "--tree" | "--fork" | "--repo-map" | "--checkpoints"
+            | "--rollback" | "--plan" | "--continue" | "--compact"
+                if what != What::Run =>
+            {
+                return Err("choose one command at a time".into());
+            }
+            "--repo-map" => what = What::RepoMap(String::new()),
+            "--compact" => what = What::Local(Local::Compact),
+            "--plan" => what = What::Local(Local::Plan),
+            "--continue" => what = What::Continue,
+            "--checkpoints" => what = What::Local(Local::Checkpoints),
+            "--rollback" => what = What::Local(Local::Rollback),
+            "--tree" => what = What::Tree,
+            "--fork" => {
+                let turn =
+                    value("--fork")?.parse().ok().filter(|&n| n > 0).ok_or("--fork needs a positive turn number")?;
+                what = What::Fork(turn);
+            }
+            "--check" => what = What::Check,
+            "--list-models" => what = What::ListModels,
+            "--init" => what = What::Init,
+            "-y" | "--yes" => options.yes = true,
+            "--thinking" => options.thinking = true,
+            "--allow-subagent-edits" => options.allow_subagent_edits = true,
+            "--hooks" => options.hooks = Some(value("--hooks")?.into()),
+            "--home" => options.home = Some(value("--home")?.into()),
+            "--models" => options.models = Some(value("--models")?.into()),
+            "--threads" => options.threads = Some(value("--threads")?.into()),
+            "-m" | "--model" => options.model = Some(value("--model")?),
+            "-C" | "--cwd" => options.cwd = Some(value("--cwd")?.into()),
+            "-r" | "--resume" => options.resume = Some(value("--resume")?),
+            "--lang" => {
+                options.lang = Some(match value("--lang")?.to_ascii_lowercase().as_str() {
+                    "en" => Lang::En,
+                    "zh-tw" | "zh_tw" | "zh" => Lang::ZhTw,
+                    other => return Err(format!("--lang is en or zh-TW, not {other}")),
+                });
+            }
+            // What follows is the prompt, whatever it starts with.
+            "--" => words.extend(args.by_ref()),
+            flag if flag.starts_with('-') && flag.len() > 1 => return Err(format!("unknown option {flag}")),
+            _ => words.push(arg),
+        }
+    }
+    match &mut what {
+        What::Run => options.prompt = words.join(" "),
+        What::RepoMap(query) => *query = words.join(" "),
+        What::Tree | What::Fork(_) | What::Local(_) | What::Continue if !words.is_empty() => {
+            return Err("this command does not take a prompt".into());
+        }
+        What::Fork(_) if options.resume.is_none() => return Err("--fork needs --resume <id>".into()),
+        _ => {}
+    }
+    Ok(Command { options, what })
+}
+
+pub fn engine(options: &Options) -> Engine {
+    let home = options.home.clone().unwrap_or_else(default_home);
+    let models = options.models.clone().unwrap_or_else(|| home.join(models::FILE));
+    let threads = options.threads.clone().unwrap_or_else(|| home.join("threads"));
+    Engine::new(ModelsStore::at(models), ThreadStore::at(threads)).with_subagent_edits(options.allow_subagent_edits)
+}
+
+/// Who answers when a tool waits for a yes.
+pub enum Asking<'a> {
+    /// Every tool runs.
+    Yes,
+    /// Nobody is there to ask: no tool runs.
+    Nobody,
+    /// A line is read: `y` or `yes` is a yes, anything else a no.
+    Read(&'a mut dyn BufRead),
+}
+
+/// Who answers: nobody needs to with `yes`, and only someone at a terminal can.
+fn asking(yes: bool, terminal: bool, input: &mut dyn BufRead) -> Asking<'_> {
+    match (yes, terminal) {
+        (true, _) => Asking::Yes,
+        (false, true) => Asking::Read(input),
+        (false, false) => Asking::Nobody,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ended {
+    /// The thread it ran in, to go on with.
+    pub session: Option<String>,
+    pub failed: bool,
+}
+
+/// Run one turn to its end: what the model says goes to `out`, everything
+/// about the turn (its thread, its tools, what is asked) to `notes`.
+pub fn turn(
+    engine: &Engine,
+    request: Request,
+    thinking: bool,
+    mut asking: Asking<'_>,
+    out: &mut dyn Write,
+    notes: &mut dyn Write,
+) -> std::io::Result<Ended> {
+    let (sender, received) = mpsc::channel();
+    let running = engine.start(request, Box::new(move |event| drop(sender.send(event))));
+    let (mut session, mut failed, mut said) = (None, false, false);
+    // The line of what the model says is ended before anything about the turn.
+    let end_line = |said: &mut bool, out: &mut dyn Write| -> std::io::Result<()> {
+        if std::mem::take(said) {
+            writeln!(out)?;
+            out.flush()?;
+        }
+        Ok(())
+    };
+    for event in received {
+        match event {
+            Event::Started { session: thread, model } => {
+                writeln!(notes, "[{thread} · {model}]")?;
+                session = Some(thread);
+            }
+            Event::Thinking(piece) => {
+                if thinking {
+                    write!(notes, "{piece}")?;
+                    notes.flush()?;
+                }
+            }
+            Event::Text(piece) => {
+                // Models like to start with empty lines: a terminal has no use for them.
+                let piece = if said { piece.as_str() } else { piece.trim_start_matches(['\n', '\r']) };
+                if !piece.is_empty() {
+                    write!(out, "{piece}")?;
+                    out.flush()?;
+                    said = true;
+                }
+            }
+            Event::Steered(_)
+            | Event::Usage { .. }
+            | Event::Context { .. }
+            | Event::PlanUpdated(_)
+            | Event::ToolImage { .. } => {}
+            Event::NeedsApproval(ask) if ask.is_plan_update() => running.answer(&ask.id, true),
+            Event::NeedsApproval(ask) => {
+                end_line(&mut said, out)?;
+                let allow = match &mut asking {
+                    Asking::Yes => true,
+                    Asking::Nobody => {
+                        writeln!(notes, "? {} (refused: nobody to ask; pass --yes to run tools)", ask.summary)?;
+                        false
+                    }
+                    Asking::Read(input) => {
+                        writeln!(notes, "? {}", ask.summary)?;
+                        for line in ask.detail.lines() {
+                            writeln!(notes, "    {line}")?;
+                        }
+                        write!(notes, "  allow? [y/N] ")?;
+                        notes.flush()?;
+                        let mut answer = String::new();
+                        input.read_line(&mut answer)?;
+                        matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                    }
+                };
+                // A turn that is over does not take an answer: nothing to do about it.
+                running.answer(&ask.id, allow);
+            }
+            Event::ToolCall { summary, .. } => {
+                end_line(&mut said, out)?;
+                writeln!(notes, "* {summary}")?;
+            }
+            Event::ToolResult { output, failed, warning, .. } => {
+                if let Some(warning) = warning {
+                    writeln!(notes, "[{warning}]")?;
+                }
+                if failed {
+                    for line in cut(output.trim(), FAILED_OUTPUT_MAX).lines() {
+                        writeln!(notes, "    {line}")?;
+                    }
+                }
+            }
+            Event::Done { note } => {
+                end_line(&mut said, out)?;
+                writeln!(notes, "[{note}]")?;
+                break;
+            }
+            Event::Failed(why) => {
+                end_line(&mut said, out)?;
+                writeln!(notes, "error: {why}")?;
+                failed = true;
+                break;
+            }
+        }
+    }
+    Ok(Ended { session, failed })
+}
+
+fn resume_plan(store: &ThreadStore, id: Option<&str>) -> anyhow::Result<String> {
+    use anyhow::Context;
+    store.plan(id.context("Select a conversation first")?)?.context("No plan yet")?.resume_prompt()
+}
+
+fn repo_map(options: &Options, query: &str) -> anyhow::Result<String> {
+    let dir = match &options.cwd {
+        Some(dir) => dir.clone(),
+        None => std::env::current_dir()?,
+    };
+    crate::tools::repository_map(&dir, query, &crate::Cancel::new())
+}
+
+fn print_local(result: anyhow::Result<String>, out: &mut dyn Write, notes: &mut dyn Write) -> std::io::Result<i32> {
+    match result {
+        Ok(text) => {
+            writeln!(out, "{}", text.trim_end())?;
+            Ok(0)
+        }
+        Err(error) => {
+            writeln!(notes, "error: {error:#}")?;
+            Ok(1)
+        }
+    }
+}
+
+/// Do what `command` says. `terminal`: whether `input` is someone at a
+/// keyboard, who can be asked. What it returns is how the program ends
+/// (0: all went well).
+pub fn run(
+    command: Command,
+    terminal: bool,
+    input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    notes: &mut dyn Write,
+) -> std::io::Result<i32> {
+    let Command { mut options, what } = command;
+    if let Some(lang) = options.lang {
+        crate::set_lang(lang);
+    }
+    let engine = engine(&options);
+    match what {
+        What::Help => {
+            write!(out, "{USAGE}")?;
+            Ok(0)
+        }
+        What::Version => {
+            writeln!(out, "wnk-harness {}", env!("CARGO_PKG_VERSION"))?;
+            Ok(0)
+        }
+        What::RepoMap(query) => print_local(repo_map(&options, &query), out, notes),
+        What::Local(action) => print_local(action.run(&engine, options.resume.as_deref(), &options), out, notes),
+        What::Tree => print_local(sessions::tree(engine.threads(), options.resume.as_deref()), out, notes),
+        What::Fork(turn) => print_local(sessions::fork(engine.threads(), options.resume.as_deref(), turn), out, notes),
+        What::Check => match engine.check_model(options.model.as_deref()) {
+            Ok(status) => {
+                writeln!(out, "{status}")?;
+                Ok(0)
+            }
+            Err(why) => {
+                writeln!(notes, "error: {why}")?;
+                Ok(1)
+            }
+        },
+        What::ListModels => {
+            let book = match engine.models_store().load() {
+                Ok(book) => book,
+                Err(problem) => {
+                    writeln!(notes, "error: {problem}")?;
+                    return Ok(1);
+                }
+            };
+            for choice in book.choices() {
+                writeln!(out, "{}\t{}\t{}k", choice.key, choice.label, choice.context_window / 1024)?;
+            }
+            Ok(0)
+        }
+        What::Init => match engine.models_store().ensure_file() {
+            Ok(file) => {
+                writeln!(out, "{}", file.display())?;
+                Ok(0)
+            }
+            Err(error) => {
+                writeln!(notes, "error: {error:#}")?;
+                Ok(1)
+            }
+        },
+        What::Run | What::Continue => {
+            if what == What::Continue {
+                match resume_plan(engine.threads(), options.resume.as_deref()) {
+                    Ok(prompt) => options.prompt = prompt,
+                    Err(error) => {
+                        writeln!(notes, "error: {error:#}")?;
+                        return Ok(1);
+                    }
+                }
+            }
+            let unready = match engine.models_store().load() {
+                Err(problem) => Some(problem),
+                Ok(book) if !book.has_models() => {
+                    let file = engine.models_store().path().display();
+                    Some(format!("no models in {file} yet (wnk-harness --init writes one to fill in)"))
+                }
+                Ok(_) => None,
+            };
+            if let Some(problem) = unready {
+                writeln!(notes, "error: {problem}")?;
+                return Ok(1);
+            }
+            let engine = if let Some(path) = &options.hooks {
+                match hooks::Commands::load(path) {
+                    Ok(commands) => engine.with_hook(commands),
+                    Err(error) => {
+                        writeln!(notes, "error: {error:#}")?;
+                        return Ok(1);
+                    }
+                }
+            } else {
+                engine
+            };
+            let workspace = options.cwd.clone().or_else(|| std::env::current_dir().ok());
+            let request = |prompt: String, resume: Option<String>| Request {
+                prompt,
+                project_rules: workspace.is_some(),
+                model: options.model.clone(),
+                workspace: workspace.clone(),
+                resume,
+                ..Request::default()
+            };
+            // One turn: the prompt of the command line, or all a pipe holds.
+            if !options.prompt.is_empty() || !terminal {
+                let mut prompt = options.prompt.clone();
+                if prompt.is_empty() {
+                    input.read_to_string(&mut prompt)?;
+                }
+                if prompt.trim().is_empty() {
+                    writeln!(notes, "error: nothing to ask")?;
+                    return Ok(1);
+                }
+                // Its prompt came from the pipe: nobody is there to answer.
+                let piped = options.prompt.is_empty();
+                let asking = asking(options.yes, terminal && !piped, input);
+                let ended =
+                    turn(&engine, request(prompt, options.resume.clone()), options.thinking, asking, out, notes)?;
+                return Ok(i32::from(ended.failed));
+            }
+            // A conversation: a turn a line, until the input ends.
+            let mut resume = options.resume.clone();
+            loop {
+                write!(notes, "> ")?;
+                notes.flush()?;
+                let mut line = String::new();
+                if input.read_line(&mut line)? == 0 {
+                    writeln!(notes)?;
+                    return Ok(0);
+                }
+                let prompt = line.trim();
+                if prompt.is_empty() {
+                    continue;
+                }
+                if matches!(prompt, "/exit" | "/quit") {
+                    return Ok(0);
+                }
+                let (command, args) = prompt.split_once(char::is_whitespace).unwrap_or((prompt, ""));
+                let local = match (Local::parse(command), command) {
+                    (Some(_), _) | (None, "/continue") if !args.trim().is_empty() => {
+                        Err(anyhow::anyhow!("unexpected argument"))
+                    }
+                    (Some(local), _) => local.run(&engine, resume.as_deref(), &options).map(Some),
+                    (None, "/repo-map") => repo_map(&options, args).map(Some),
+                    _ => sessions::interactive(engine.threads(), &mut resume, prompt),
+                };
+                match local {
+                    Ok(Some(message)) => {
+                        writeln!(notes, "{}", message.trim_end())?;
+                        continue;
+                    }
+                    Err(error) => {
+                        writeln!(notes, "error: {error:#}")?;
+                        continue;
+                    }
+                    Ok(None) => {}
+                }
+                let prompt = if command == "/continue" {
+                    match resume_plan(engine.threads(), resume.as_deref()) {
+                        Ok(text) => text,
+                        Err(error) => {
+                            writeln!(notes, "error: {error:#}")?;
+                            continue;
+                        }
+                    }
+                } else {
+                    prompt.to_owned()
+                };
+                let ended = turn(
+                    &engine,
+                    request(prompt, resume.clone()),
+                    options.thinking,
+                    asking(options.yes, true, input),
+                    out,
+                    notes,
+                )?;
+                // A turn that failed before its thread was there goes on with the one before.
+                resume = ended.session.or(resume);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::turn::engine::tests::ScriptedTransport;
+
+    fn args(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn a_command_line_is_read() {
+        assert_eq!(parse(args("--help")).map(|command| command.what), Ok(What::Help));
+        assert_eq!(parse(args("-V")).map(|command| command.what), Ok(What::Version));
+        let Ok(Command { options, what: What::Run }) =
+            parse(args("-m vllm/qwen -C work --yes --lang zh-TW fix the test"))
+        else {
+            panic!("not a run")
+        };
+        assert_eq!(options.model.as_deref(), Some("vllm/qwen"));
+        assert_eq!((options.cwd, options.yes, options.lang), (Some("work".into()), true, Some(Lang::ZhTw)));
+        assert_eq!(options.prompt, "fix the test");
+
+        let Ok(Command { options, what: What::Check }) = parse(args("--models here/models.toml --threads t --check"))
+        else {
+            panic!("not a check")
+        };
+        assert_eq!((options.models, options.threads), (Some("here/models.toml".into()), Some("t".into())));
+        assert!(
+            matches!(parse(args("--list-models --home h")), Ok(Command { options: o, what: What::ListModels }) if o.home == Some("h".into()))
+        );
+        assert!(matches!(parse(args("--init")), Ok(Command { what: What::Init, .. })));
+        // After `--`, what looks like an option is part of the prompt.
+        assert!(
+            matches!(parse(args("-y -- --help me")), Ok(Command { options: o, what: What::Run }) if o.prompt == "--help me" && o.yes)
+        );
+
+        assert_eq!(parse(args("--model")), Err("--model needs a value".into()));
+        assert_eq!(parse(args("--nope")), Err("unknown option --nope".into()));
+        assert_eq!(parse(args("--lang fr")), Err("--lang is en or zh-TW, not fr".into()));
+    }
+
+    #[test]
+    fn repo_map_reads_the_selected_folder_offline() {
+        let dir = crate::test_temp::path("cli-map");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("main.rs"), "fn main() {}\npub struct ResultRow;").unwrap();
+        let command = parse(["--repo-map", "resultrow", "-C", dir.to_str().unwrap()].map(String::from)).unwrap();
+        let (mut output, mut notes) = (Vec::new(), Vec::new());
+        let code = run(command, false, &mut &b""[..], &mut output, &mut notes).unwrap();
+        assert_eq!(code, 0);
+        assert!(notes.is_empty());
+        assert_eq!(String::from_utf8(output).unwrap(), "main.rs\n  2: struct ResultRow\n");
+    }
+
+    #[test]
+    fn it_says_where_its_files_are_and_what_is_wrong_with_them() {
+        let dir = crate::test_temp::path("agent-cli");
+        let home = dir.to_string_lossy().into_owned();
+        let run_it = |line: Vec<String>, typed: &str| {
+            let (mut out, mut notes) = (Vec::new(), Vec::new());
+            let code = run(parse(line).unwrap(), true, &mut typed.as_bytes(), &mut out, &mut notes).unwrap();
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(notes).unwrap())
+        };
+        let with_home = |rest: &str| {
+            let mut line = vec!["--home".to_string(), home.clone()];
+            line.extend(args(rest));
+            line
+        };
+
+        // Nothing there: a turn says how to start, and --init writes the file.
+        let (code, _, notes) = run_it(with_home("hello"), "");
+        assert!(code == 1 && notes.contains("--init"), "{notes}");
+        let (code, out, _) = run_it(with_home("--init"), "");
+        assert!(code == 0 && out.trim().ends_with("models.toml") && dir.join("models.toml").is_file(), "{out}");
+        // What --init wrote lists no model yet.
+        let (code, out, _) = run_it(with_home("--list-models"), "");
+        assert_eq!((code, out.as_str()), (0, ""));
+
+        // --models reads another file than the one of --home.
+        let other = dir.join("other.toml");
+        std::fs::write(
+            &other,
+            "[providers.vllm]\nbase_url = \"http://127.0.0.1:9/v1\"\n\n[[providers.vllm.models]]\nid = \"qwen\"\nname = \"Qwen\"\ncontext_window = 16384\n",
+        )
+        .unwrap();
+        let mut line = with_home("--list-models --models");
+        line.push(other.to_string_lossy().into_owned());
+        let (code, out, _) = run_it(line, "");
+        assert_eq!((code, out.as_str()), (0, "vllm/qwen\tQwen\t16k\n"));
+
+        // A file that makes no sense is said, not passed over.
+        std::fs::write(dir.join("models.toml"), "[providers.vllm]\nbase_url = \"\"\n").unwrap();
+        let (code, _, notes) = run_it(with_home("--list-models"), "");
+        assert!(code == 1 && notes.starts_with("error: "), "{notes}");
+
+        let (code, out, _) = run_it(args("--version"), "");
+        assert!(code == 0 && out.starts_with("wnk-harness "), "{out}");
+    }
+
+    #[test]
+    fn in_a_terminal_it_asks_before_a_tool_and_keeps_what_is_said_apart_from_the_rest() {
+        let dir = crate::test_temp::path("agent-terminal");
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let call = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"I will write it.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"x\\\"}\"}}]}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let answer = "data: {\"choices\":[{\"delta\":{\"content\":\"Done.\"}}]}\n\ndata: [DONE]\n\n";
+        let scripted = |streams: Vec<&str>| {
+            let transport = Arc::new(ScriptedTransport::new(streams.into_iter().map(String::from).collect()));
+            std::fs::write(
+                dir.join("models.toml"),
+                "[providers.vllm]\nbase_url = \"http://127.0.0.1:8000/v1\"\n\n[[providers.vllm.models]]\nid = \"qwen\"\n",
+            )
+            .unwrap();
+            Engine::in_folder(&dir).with_transport(transport)
+        };
+        let ask = |engine: &Engine, asking: Asking<'_>| {
+            let request = Request { prompt: "write".into(), workspace: Some(dir.join("work")), ..Request::default() };
+            let (mut out, mut notes) = (Vec::new(), Vec::new());
+            let ended = turn(engine, request, false, asking, &mut out, &mut notes).unwrap();
+            (ended, String::from_utf8(out).unwrap(), String::from_utf8(notes).unwrap())
+        };
+
+        // Someone says yes: the file is written, and only what the model said is on the output.
+        let engine = scripted(vec![call, answer]);
+        let (ended, out, notes) = ask(&engine, Asking::Read(&mut "y\n".as_bytes()));
+        assert!(!ended.failed && ended.session.is_some());
+        assert_eq!(out, "I will write it.\nDone.\n");
+        assert!(
+            notes.contains("? Write a.txt") && notes.contains("allow? [y/N]") && notes.contains("* Write a.txt"),
+            "{notes}"
+        );
+        assert!(dir.join("work").join("a.txt").is_file());
+        std::fs::remove_file(dir.join("work").join("a.txt")).unwrap();
+
+        // Anything but a yes is a no, and so is nobody being there.
+        let (_, _, notes) = ask(&scripted(vec![call, answer]), Asking::Read(&mut "\n".as_bytes()));
+        assert!(notes.contains("Permission denied") && !dir.join("work").join("a.txt").exists(), "{notes}");
+        let (_, _, notes) = ask(&scripted(vec![call, answer]), Asking::Nobody);
+        assert!(notes.contains("pass --yes") && !dir.join("work").join("a.txt").exists(), "{notes}");
+        // --yes asks nobody.
+        let (_, _, notes) = ask(&scripted(vec![call, answer]), Asking::Yes);
+        assert!(!notes.contains("allow?") && dir.join("work").join("a.txt").is_file(), "{notes}");
+    }
+}
