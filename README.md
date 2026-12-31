@@ -329,6 +329,22 @@ home's `models.toml`. Use `--threads PATH` to change just the conversation direc
 Passing `--home` or setting `WNK_HARNESS_HOME` uses the CLI's normal path rules
 for both configuration and conversations.
 
+To stop sharing a model file, run `git config --local --unset wnk-harness.models` and then
+`.\scripts\dev.ps1 --init`. Edit `.wnk-harness-dev/models.toml`. The script uses it by default.
+
+On Windows, you can reference `${WNK_HARNESS_DEV_API_KEY}` in the development file's `api_key`
+or a provider header. To save or replace its value for your Windows account on this computer, run
+the following from the checkout after creating the development home.
+
+```powershell
+Read-Host 'Development model key' -AsSecureString |
+    ConvertFrom-SecureString |
+    Set-Content -Encoding ASCII -LiteralPath .\.wnk-harness-dev\model-key.dpapi
+```
+
+The script supplies the saved key to Cargo and its child processes for this run only.
+An existing environment variable takes precedence. A home or model file override skips the saved key.
+
 ### Run tests
 
 The tests use local fixtures and scripted model responses. You can run them without a model server or API key.
