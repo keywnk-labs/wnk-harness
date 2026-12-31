@@ -11,6 +11,7 @@
 //! A tool is asked about on the terminal before it runs, unless `--yes`.
 
 mod hooks;
+mod input;
 mod sessions;
 mod usage;
 
@@ -22,6 +23,7 @@ use crate::llm::models::{self, ModelsStore};
 use crate::turn::threads::ThreadStore;
 use crate::util::cut;
 use crate::{Engine, Event, Lang, Request, default_home};
+use input::{Controls, Input, Keyboard, Steering};
 
 /// Characters of what a failed tool said that are shown.
 const FAILED_OUTPUT_MAX: usize = 600;
@@ -80,6 +82,11 @@ In a conversation:
   /fork <turn>          continue on a new branch after turn N, starting at 1
   /switch <id>          continue in another conversation
   /exit                 leave the terminal
+
+During a turn:
+  /steer <text>         add instructions to this turn (or type a plain line)
+  /status               show elapsed time and pending instructions
+  /stop                 cancel the turn and return to the prompt
 ";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -272,11 +279,17 @@ struct Turn<'a> {
 }
 
 impl Turn<'_> {
-    fn run(self, mut asking: Asking<'_>, out: &mut dyn Write, notes: &mut dyn Write) -> std::io::Result<Ended> {
+    fn run<'a>(
+        self,
+        controls: impl Into<Controls<'a>>,
+        out: &mut dyn Write,
+        notes: &mut dyn Write,
+    ) -> std::io::Result<Ended> {
         let Self { engine, request, thinking, home } = self;
         let (mut meter, engine) = usage::Meter::begin(engine);
         let (sender, received) = mpsc::channel();
         let running = engine.start(request, Box::new(move |event| drop(sender.send(event))));
+        let mut steering = Steering::new(controls.into(), running.clone());
         let (mut session, mut failed, mut said) = (None, false, false);
         // The line of what the model says is ended before anything about the turn.
         let end_line = |said: &mut bool, out: &mut dyn Write| -> std::io::Result<()> {
@@ -286,7 +299,7 @@ impl Turn<'_> {
             }
             Ok(())
         };
-        for event in received {
+        while let Some(event) = steering.next(&received, notes)? {
             match event {
                 Event::Started { session: thread, model } => {
                     writeln!(notes, "[{thread} · {model}]")?;
@@ -307,32 +320,12 @@ impl Turn<'_> {
                         said = true;
                     }
                 }
-                Event::Steered(_)
-                | Event::Usage { .. }
-                | Event::Context { .. }
-                | Event::PlanUpdated(_)
-                | Event::ToolImage { .. } => {}
+                Event::Steered(id) => steering.applied(&id, notes)?,
+                Event::Usage { .. } | Event::Context { .. } | Event::PlanUpdated(_) | Event::ToolImage { .. } => {}
                 Event::NeedsApproval(ask) if ask.is_plan_update() => running.answer(&ask.id, true),
                 Event::NeedsApproval(ask) => {
                     end_line(&mut said, out)?;
-                    let allow = match &mut asking {
-                        Asking::Yes => true,
-                        Asking::Nobody => {
-                            writeln!(notes, "? {} (refused: nobody to ask; pass --yes to run tools)", ask.summary)?;
-                            false
-                        }
-                        Asking::Read(input) => {
-                            writeln!(notes, "? {}", ask.summary)?;
-                            for line in ask.detail.lines() {
-                                writeln!(notes, "    {line}")?;
-                            }
-                            write!(notes, "  allow? [y/N] ")?;
-                            notes.flush()?;
-                            let mut answer = String::new();
-                            input.read_line(&mut answer)?;
-                            matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")
-                        }
-                    };
+                    let allow = steering.approve(&ask, notes)?;
                     // A turn that is over does not take an answer: nothing to do about it.
                     running.answer(&ask.id, allow);
                 }
@@ -364,6 +357,12 @@ impl Turn<'_> {
                 }
             }
         }
+        if steering.stopped {
+            end_line(&mut said, out)?;
+            writeln!(notes, "{}", tr!("[Stopped]", "[已停止]"))?;
+            failed = true;
+        }
+        steering.finish(notes)?;
         if let Some(id) = session.as_deref() {
             meter.finish(id, home, notes)?;
         }
@@ -404,6 +403,23 @@ pub fn run(
     command: Command,
     terminal: bool,
     input: &mut dyn BufRead,
+    out: &mut dyn Write,
+    notes: &mut dyn Write,
+) -> std::io::Result<i32> {
+    run_with(command, terminal, Input::Borrowed(input), out, notes)
+}
+
+/// Run the CLI with a dedicated stdin reader until process exit. Use [`run`]
+/// for a borrowed stream or a pipe that must not be read ahead.
+pub fn run_terminal(command: Command, out: &mut dyn Write, notes: &mut dyn Write) -> std::io::Result<i32> {
+    let input = Keyboard::start(std::io::BufReader::new(std::io::stdin()));
+    run_with(command, true, Input::Live(input), out, notes)
+}
+
+fn run_with(
+    command: Command,
+    terminal: bool,
+    mut input: Input<'_>,
     out: &mut dyn Write,
     notes: &mut dyn Write,
 ) -> std::io::Result<i32> {
@@ -512,8 +528,10 @@ pub fn run(
             // One turn: the prompt of the command line, or all a pipe holds.
             if !options.prompt.is_empty() || !terminal {
                 let mut prompt = options.prompt.clone();
-                if prompt.is_empty() {
-                    input.read_to_string(&mut prompt)?;
+                if prompt.is_empty()
+                    && let Input::Borrowed(reader) = &mut input
+                {
+                    reader.read_to_string(&mut prompt)?;
                 }
                 if prompt.trim().is_empty() {
                     writeln!(notes, "error: nothing to ask")?;
@@ -521,7 +539,7 @@ pub fn run(
                 }
                 // Its prompt came from the pipe: nobody is there to answer.
                 let piped = options.prompt.is_empty();
-                let asking = asking(options.yes, terminal && !piped, input);
+                let asking = input.controls(options.yes, terminal && !piped);
                 let ended = turn(prompt, options.resume.clone()).run(asking, out, notes)?;
                 return Ok(i32::from(ended.failed));
             }
@@ -530,11 +548,10 @@ pub fn run(
             loop {
                 write!(notes, "> ")?;
                 notes.flush()?;
-                let mut line = String::new();
-                if input.read_line(&mut line)? == 0 {
+                let Some(line) = input.prompt()? else {
                     writeln!(notes)?;
                     return Ok(0);
-                }
+                };
                 let prompt = line.trim();
                 if prompt.is_empty() {
                     continue;
@@ -544,6 +561,10 @@ pub fn run(
                 }
                 let (command, args) = prompt.split_once(char::is_whitespace).unwrap_or((prompt, ""));
                 let local = match (Local::parse(command), command) {
+                    (None, "/steer") if !args.trim().is_empty() => Ok(None),
+                    (None, "/stop" | "/status" | "/steer") => {
+                        Ok(Some(tr!("No active turn.", "目前沒有執行中的回合。").into()))
+                    }
                     (Some(_), _) | (None, "/continue") if !args.trim().is_empty() => {
                         Err(anyhow::anyhow!("unexpected argument"))
                     }
@@ -565,7 +586,10 @@ pub fn run(
                     }
                     Ok(None) => {}
                 }
-                let prompt = if command == "/continue" {
+                let prompt = if command == "/steer" {
+                    writeln!(notes, "{}", tr!("Starting a new turn.", "正在開始新回合。"))?;
+                    args.trim().to_owned()
+                } else if command == "/continue" {
                     match resume_plan(engine.threads(), resume.as_deref()) {
                         Ok(text) => text,
                         Err(error) => {
@@ -576,7 +600,7 @@ pub fn run(
                 } else {
                     prompt.to_owned()
                 };
-                let ended = turn(prompt, resume.clone()).run(asking(options.yes, true, input), out, notes)?;
+                let ended = turn(prompt, resume.clone()).run(input.controls(options.yes, true), out, notes)?;
                 // A turn that failed before its thread was there goes on with the one before.
                 resume = ended.session.or(resume);
             }

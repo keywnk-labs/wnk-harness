@@ -15,7 +15,13 @@ fn main() -> ExitCode {
     };
     let stdin = std::io::stdin();
     let terminal = stdin.is_terminal();
-    match cli::run(command, terminal, &mut stdin.lock(), &mut std::io::stdout(), &mut std::io::stderr()) {
+    let (mut out, mut notes) = (std::io::stdout(), std::io::stderr());
+    let result = if terminal && matches!(command.what, cli::What::Run | cli::What::Continue) {
+        cli::run_terminal(command, &mut out, &mut notes)
+    } else {
+        cli::run(command, terminal, &mut stdin.lock(), &mut out, &mut notes)
+    };
+    match result {
         Ok(0) => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         // Nobody reads what it prints any more: not an error to tell about.
