@@ -1,13 +1,15 @@
 //! Local CLI accounting. Keep the price that applied to each call so changes
 //! to models.toml cannot reprice earlier conversations.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use chrono::Local;
+use anyhow::{Context, bail};
+use chrono::{DateTime, Datelike, Days, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use crate::usage::Attempt;
@@ -76,10 +78,8 @@ impl Meter {
         let stats = totals.summary();
         let model = &first.model;
         let context = context(&requests).map(|s| format!(" · {s}")).unwrap_or_default();
-        let line = trf!(
-            "[{model} · {stats} · {tools} tool calls{context}]",
-            "[{model} · {stats} · {tools} 次工具呼叫{context}]"
-        );
+        let line =
+            trf!("[{model} · {stats} · tools {tools}{context}]", "[{model} · {stats} · {tools} 次工具呼叫{context}]");
         if let Some(home) = home {
             let record = Record {
                 at: Local::now().to_rfc3339(),
@@ -157,7 +157,7 @@ impl Totals {
         }
         let calls = self.calls;
         let mut line = trf!(
-            "{calls} requests · {total} tokens (in {input}, cached {cached}, out {output}) · est. USD {fee}",
+            "requests {calls} · {total} tokens (in {input}, cached {cached}, out {output}) · est. USD {fee}",
             "{calls} 次請求 · {total} tokens（輸入 {input}，快取 {cached}，輸出 {output}）· 預估 USD {fee}"
         );
         if self.missing > 0 {
@@ -165,6 +165,121 @@ impl Totals {
         }
         line
     }
+}
+
+pub(super) fn interactive(home: &Path, session: Option<&str>, command: &str, args: &str) -> anyhow::Result<String> {
+    let scope = match (command, args.trim()) {
+        ("/context", "") => "context",
+        ("/cost", "") | ("/usage", "") => "",
+        ("/usage", scope) => return report(home, None, scope),
+        _ => bail!(tr!("Unexpected argument", "多餘的參數")),
+    };
+    let id = session.context(tr!("Select a conversation first.", "請先選擇對話。"))?;
+    report(home, Some(id), scope)
+}
+
+pub(super) fn report(home: &Path, session: Option<&str>, scope: &str) -> anyhow::Result<String> {
+    report_on(home, session, scope, Local::now().date_naive())
+}
+
+fn report_on(home: &Path, session: Option<&str>, scope: &str, today: NaiveDate) -> anyhow::Result<String> {
+    let since = match scope {
+        "today" => Some(today),
+        "week" => today.checked_sub_days(Days::new(6)),
+        "month" => today.with_day(1),
+        "" | "all" | "models" => None,
+        "context" if session.is_some() => None,
+        _ => bail!("usage [today|week|month|models|all]"),
+    };
+    let mut total = Totals::default();
+    let mut models = BTreeMap::<String, Totals>::new();
+    let mut days = BTreeMap::<NaiveDate, Totals>::new();
+    let mut latest = None;
+    let mut skipped = 0;
+    let mut tools = 0u128;
+    let dir = home.join("usage");
+    let entries = match fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(no_records()),
+        Err(e) => return Err(e.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        let Some(month) = path.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".jsonl")) else {
+            continue;
+        };
+        if !entry.file_type()?.is_file()
+            || month.len() != 7
+            || NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d").is_err()
+            || since.is_some_and(|start| month < start.format("%Y-%m").to_string().as_str())
+        {
+            continue;
+        }
+        let file = File::open(&path)?;
+        file.lock_shared()?;
+        for line in BufReader::new(file).split(b'\n') {
+            let Ok(row) = serde_json::from_slice::<Record>(&line?) else {
+                skipped += 1;
+                continue;
+            };
+            if session.is_some_and(|id| row.session != id) {
+                continue;
+            }
+            let Ok(at) = DateTime::parse_from_rfc3339(&row.at) else {
+                skipped += 1;
+                continue;
+            };
+            let day = at.date_naive();
+            if since.is_some_and(|start| day < start || day > today) {
+                continue;
+            }
+            tools += u128::from(row.tools);
+            if scope == "context" {
+                if let Some(value) = context(&row.requests)
+                    && latest.as_ref().is_none_or(|(time, _)| at >= *time)
+                {
+                    latest = Some((at, value));
+                }
+                continue;
+            }
+            for request in &row.requests {
+                total.add(request);
+                match scope {
+                    "models" => models.entry(request.model.clone()).or_default().add(request),
+                    "week" | "month" => days.entry(day).or_default().add(request),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut lines = Vec::new();
+    if scope == "context" {
+        lines.push(
+            latest
+                .map(|(_, value)| value)
+                .unwrap_or_else(|| tr!("No reported context size.", "尚無上下文用量。").into()),
+        );
+    } else if total.calls == 0 {
+        lines.push(no_records());
+    } else {
+        let stats = total.summary();
+        lines.push(trf!("{stats} · tools {tools}", "{stats} · {tools} 次工具呼叫"));
+        for (key, by_model) in models {
+            lines.push(format!("  {key} · {}", by_model.summary()));
+        }
+        for (day, daily) in days {
+            lines.push(format!("  {day} · {}", daily.summary()));
+        }
+    }
+    if skipped != 0 {
+        lines.push(trf!("Damaged records skipped: {skipped}", "已略過 {skipped} 筆損壞紀錄。"));
+    }
+    Ok(lines.join("\n"))
+}
+
+fn no_records() -> String {
+    tr!("No usage recorded.", "沒有用量紀錄。").into()
 }
 
 #[cfg(test)]
@@ -226,6 +341,49 @@ mod tests {
     }
 
     #[test]
+    fn history_uses_local_calendar_dates_and_the_original_price_offline() {
+        let home = crate::test_temp::path("history");
+        let today = NaiveDate::from_ymd_opt(2026, 1, 2).unwrap();
+        for (day, session, kind) in [
+            ("2025-12-26", "root", UsageKind::Conversation),
+            ("2025-12-27", "root", UsageKind::Conversation),
+            ("2026-01-01", "root", UsageKind::Compaction),
+            ("2026-01-02", "other", UsageKind::Subagent),
+        ] {
+            let mut attempt = sample(kind);
+            if session == "other" {
+                attempt.model = "local/other".into();
+            }
+            Record {
+                at: format!("{day}T00:00:00+08:00"),
+                session: session.into(),
+                elapsed_ms: 1,
+                tools: 2,
+                requests: vec![attempt],
+            }
+            .append(&home)
+            .unwrap();
+        }
+        let report = |scope| report_on(&home, None, scope, today).unwrap();
+        assert!(report("today").contains("requests 1"));
+        assert!(report("month").contains("requests 2"));
+        assert!(report("week").contains("requests 3"));
+        assert!(report("week").contains("2025-12-27"));
+        assert!(!report("week").contains("2025-12-26"));
+        assert!(report("models").contains("local/chat · requests 3"));
+        assert!(report("all").contains("$0.00076800"));
+        assert!(interactive(&home, Some("root"), "/cost", "").unwrap().contains("requests 3"));
+        assert!(interactive(&home, Some("root"), "/context", "").unwrap().contains("15.0%"));
+        assert_eq!(report_on(&home, Some("fork"), "", today).unwrap(), no_records());
+        assert!(report_on(&home, None, "typo", today).is_err());
+        let command =
+            crate::cli::parse(["--home", home.to_str().unwrap(), "--usage", "models"].map(String::from)).unwrap();
+        let mut out = Vec::new();
+        assert_eq!(crate::cli::run(command, false, &mut &b""[..], &mut out, &mut Vec::new()).unwrap(), 0);
+        assert_eq!(String::from_utf8(out).unwrap().trim(), report("models"));
+    }
+
+    #[test]
     fn multiple_writers_preserve_records_and_recover_after_a_broken_tail() {
         let home = crate::test_temp::path("meter");
         let path = home.join("usage/2026-04.jsonl");
@@ -248,5 +406,6 @@ mod tests {
         });
         let text = fs::read_to_string(path).unwrap();
         assert_eq!(text.lines().skip(1).filter(|line| serde_json::from_str::<Record>(line).is_ok()).count(), 6);
+        assert!(report(&home, None, "").unwrap().contains("Damaged records skipped: 1"));
     }
 }

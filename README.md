@@ -61,11 +61,31 @@ Use `--models` or `--threads` to select either path separately.
 Harness reads deployment limits from the configured OpenAI-compatible model list.
 It also checks loaded models on Ollama. A configured context or output limit can reduce a server limit.
 The engine uses a 32,768-token working budget if neither source gives a context limit.
-Hosts can read optional model prices in US cents per million tokens,
-for example `price = { input = 100, output = 200, cached = 20 }`.
 
 A library caller can set `Request.effort` to send `reasoning_effort` to a compatible server.
 The value applies to the current turn and its subagents. An empty value keeps the model or provider setting in `extra_body`.
+
+## Track usage and cost
+
+Set prices under each `[[providers.local.models]]` entry in `models.toml`. Values are integer US cents per million tokens.
+
+```toml
+price = { input = 100, output = 200, cached = 20 }
+```
+
+The CLI prints a summary on stderr. Cached tokens are included in input and charged once. Without a cache rate
+or a reported cache hit, input is billed at the normal rate for this estimate. Missing prices or missing input/output
+counts show as `N/A`. A partial estimate includes only priced requests. This is an estimate based on provider reports.
+
+Use `/usage` or `/cost` for the current conversation. `/context` shows the last reported main conversation size.
+`/usage today`, `/usage week` (seven calendar days including today), `/usage month` (current month), `/usage models`
+and `/usage all` cover all conversations. Run `wnk-harness --usage [scope]` offline, optionally with `--resume ID`.
+
+The CLI appends one record per turn or manual compaction to `usage/YYYY-MM.jsonl` under its home, using the local
+date when it ends. Records include the thread ID, duration, tool count and model attempts with prices, including
+retries, summaries and delegated work. They exclude prompts, replies and credentials. Historical totals survive
+thread cleanup. Forks start at zero. Earlier transcripts have no usage records. Rust hosts can collect the same
+measurements with `Engine::with_usage_observer` on a clone for each turn.
 
 ## Send images from a host
 

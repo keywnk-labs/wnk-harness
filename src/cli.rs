@@ -51,6 +51,7 @@ A turn:
       --lang <en|zh-TW>  the language of its errors and notes
 
 Instead of a turn:
+      --usage [scope]    show usage offline (all, today, week, month, models; --resume filters)
       --repo-map [query] list project files and symbols under -C (default: here)
       --compact          summarize old turns in --resume using the model
       --plan             show the last plan for --resume
@@ -66,6 +67,9 @@ Instead of a turn:
   -V, --version
 
 In a conversation:
+  /usage, /cost         show this thread's usage and estimated cost
+  /usage <scope>        across threads: today, week, month, models, all
+  /context              last reported conversation size and window
   /repo-map [query]     inspect files and symbols locally
   /compact              summarize earlier work with the model
   /plan                 show progress
@@ -109,6 +113,7 @@ pub enum What {
     ListModels,
     Init,
     RepoMap(String),
+    Usage(String),
     Local(Local),
     Continue,
     Tree,
@@ -151,12 +156,13 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "-h" | "--help" => return Ok(Command { options: Options::default(), what: What::Help }),
             "-V" | "--version" => return Ok(Command { options: Options::default(), what: What::Version }),
             "--check" | "--list-models" | "--init" | "--tree" | "--fork" | "--repo-map" | "--checkpoints"
-            | "--rollback" | "--plan" | "--continue" | "--compact"
+            | "--rollback" | "--plan" | "--continue" | "--compact" | "--usage"
                 if what != What::Run =>
             {
                 return Err("choose one command at a time".into());
             }
             "--repo-map" => what = What::RepoMap(String::new()),
+            "--usage" => what = What::Usage(String::new()),
             "--compact" => what = What::Local(Local::Compact),
             "--plan" => what = What::Local(Local::Plan),
             "--continue" => what = What::Continue,
@@ -196,7 +202,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     }
     match &mut what {
         What::Run => options.prompt = words.join(" "),
-        What::RepoMap(query) => *query = words.join(" "),
+        What::RepoMap(query) | What::Usage(query) => *query = words.join(" "),
         What::Tree | What::Fork(_) | What::Local(_) | What::Continue if !words.is_empty() => {
             return Err("this command does not take a prompt".into());
         }
@@ -416,6 +422,9 @@ pub fn run(
             Ok(0)
         }
         What::RepoMap(query) => print_local(repo_map(&options, &query), out, notes),
+        What::Usage(scope) => {
+            print_local(usage::report(&options.home(), options.resume.as_deref(), &scope), out, notes)
+        }
         What::Local(action) => print_local(action.run(&engine, options.resume.as_deref(), &options, notes), out, notes),
         What::Tree => print_local(sessions::tree(engine.threads(), options.resume.as_deref()), out, notes),
         What::Fork(turn) => print_local(sessions::fork(engine.threads(), options.resume.as_deref(), turn), out, notes),
@@ -540,6 +549,9 @@ pub fn run(
                     }
                     (Some(local), _) => local.run(&engine, resume.as_deref(), &options, notes).map(Some),
                     (None, "/repo-map") => repo_map(&options, args).map(Some),
+                    (None, "/usage" | "/cost" | "/context") => {
+                        usage::interactive(&home, resume.as_deref(), command, args).map(Some)
+                    }
                     _ => sessions::interactive(engine.threads(), &mut resume, prompt),
                 };
                 match local {
