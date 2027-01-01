@@ -58,8 +58,8 @@ Writes cover `write`, `edit` and `patch`. Direct access outside it, to dot paths
 credential files needs a separate decision and is refused in read-only mode. Search skips
 common key and credential files. These checks apply at the tool level. They provide no OS sandbox.
 Use a trusted workspace. Tools can send file content to the configured model.
-With `--hooks` even ordinary file calls ask first. Read-only mode disables hooks, rollback,
-edit delegation and MCP connections. Internal progress updates are automatic when available.
+Hooks run around each call that is allowed, with or without a question. Read-only mode disables
+hooks, rollback, edit delegation and MCP connections. Internal progress updates are automatic when available.
 
 Use `y` once, or `a` when offered to allow the same native tool on the same project file
 (including different content) or the exact same shell command for this CLI session.
@@ -275,8 +275,7 @@ request to a server. It matches keywords against tool aliases and descriptions.
 For instance, `{"query":"echo","limit":1}` loads the best match. Use `*` and
 the returned `next_offset` to browse. Each page returns up to eight tools.
 Use the returned aliases in the **next** model step. Calling one requires
-normal tool approval. The CLI automatically accepts the local lookup unless
-hooks require approval.
+normal tool approval. The CLI automatically accepts the local lookup.
 
 Up to 16 recent matches stay available within an estimated 20% of the model
 context. A narrower query can help if results appear in `over_schema_budget`.

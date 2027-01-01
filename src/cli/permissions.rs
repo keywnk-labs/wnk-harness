@@ -53,7 +53,6 @@ pub(super) struct Policy {
     mode: Mode,
     root: Option<PathBuf>,
     home: PathBuf,
-    hooks: bool,
     yes: bool,
 }
 
@@ -64,13 +63,7 @@ fn absolute(path: &Path) -> Option<PathBuf> {
 impl Policy {
     pub fn new(options: &super::Options, mode: Mode, workspace: Option<&Path>) -> Self {
         let home = options.home();
-        Self {
-            mode,
-            root: workspace.and_then(absolute),
-            home: absolute(&home).unwrap_or(home),
-            hooks: options.hooks.is_some(),
-            yes: options.yes,
-        }
+        Self { mode, root: workspace.and_then(absolute), home: absolute(&home).unwrap_or(home), yes: options.yes }
     }
 
     // Use the resolved action, never the model's spelling of a path. A link
@@ -112,27 +105,22 @@ impl Policy {
 
     pub fn decide(&self, ask: &Approval, grants: &Grants) -> Decision {
         use Decision::*;
-        if ask.is_plan_update() || !self.mode.restricted() && (self.yes || ask.is_tool_search() && !self.hooks) {
+        if ask.is_plan_update() || !self.mode.restricted() && (self.yes || ask.is_tool_search()) {
             return Allow;
         }
         let ordinary = |paths: &[PathBuf]| !paths.is_empty() && paths.iter().all(|p| self.ordinary(p));
         let remember = match (&ask.action, ask.tool.as_str()) {
-            (Action::Read(paths), "read" | "list" | "search" | "repo_map") if ordinary(paths) => {
-                if !self.hooks {
-                    return Allow;
-                }
-                false
-            }
+            (Action::Read(paths), "read" | "list" | "search" | "repo_map") if ordinary(paths) => return Allow,
             (Action::Read(_), "subagent") => false,
             (Action::Tool { source, .. }, _) if source == "wnk-harness/skills" => false,
             _ if self.mode.restricted() => return Deny,
-            (Action::Write(paths), "write" | "edit" | "patch") if ordinary(paths) && !self.hooks => {
+            (Action::Write(paths), "write" | "edit" | "patch") if ordinary(paths) => {
                 if self.mode == Mode::AutoEdit {
                     return Allow;
                 }
                 true
             }
-            (Action::Run(command), "shell") => !self.hooks && !command.is_empty() && *command == ask.detail,
+            (Action::Run(command), "shell") => !command.is_empty() && *command == ask.detail,
             _ => false,
         };
         if remember && grants.0.iter().any(|(tool, action)| *tool == ask.tool && *action == ask.action) {
@@ -177,6 +165,9 @@ mod tests {
             assert_eq!(policy(mode).decide(&read, &grants), Decision::Allow);
         }
         assert_eq!(policy(Mode::AutoEdit).decide(&write, &grants), Decision::Allow);
+        // The hooks of the run are trusted: a mode allows the same with them.
+        let hooked = Options { hooks: Some("hooks.toml".into()), ..Default::default() };
+        assert_eq!(Policy::new(&hooked, Mode::AutoEdit, Some(root)).decide(&write, &grants), Decision::Allow);
         assert_eq!(policy(Mode::AutoEdit).decide(&shell, &grants), Decision::Ask { remember: true });
         assert_eq!(policy(Mode::AutoEdit).decide(&mcp, &grants), Decision::Ask { remember: false });
         for ask in [&write, &shell, &mcp] {
