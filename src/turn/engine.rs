@@ -276,7 +276,7 @@ impl Engine {
             if engine.native && request.is_local_project() {
                 tools.push(&subagent);
             }
-            if let Err(error) = runner::run_turn(&engine, &tools, &request, &turn_shared, &mut emit, id.clone(), None)
+            if let Err(error) = runner::run_turn(&engine, &tools, &request, &turn_shared, &mut emit, &id, None)
                 && !turn_shared.is_stopped()
             {
                 turn_shared.close();

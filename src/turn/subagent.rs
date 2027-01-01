@@ -107,7 +107,7 @@ impl AgentTool for Subagent<'_> {
             Event::Text(text) => report.push_str(&text),
             _ => {}
         };
-        let result = run_turn(self.engine, &tools, &request, self.shared, &mut child, id.clone(), Some(self.parent));
+        let result = run_turn(self.engine, &tools, &request, self.shared, &mut child, &id, Some(self.parent));
         self.engine.forget(&id);
         match result {
             Err(error) => ToolOutcome::failed(format!("Subagent failed: {error:#}")),

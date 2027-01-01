@@ -194,7 +194,7 @@ pub(super) fn run_turn(
     request: &Request,
     shared: &Shared,
     events: &mut (dyn FnMut(Event) + Send),
-    thread_id: String,
+    thread_id: &str,
     parent: Option<&str>,
 ) -> anyhow::Result<()> {
     let started = Instant::now();
@@ -235,7 +235,7 @@ pub(super) fn run_turn(
     let root = tools::resolve_path(".", &workspace);
     let guides = request.is_local_project().then(|| Guides::new(&root, model.context_window));
     let temp_dir = (request.workspace_label.is_none() && tools.iter().any(|tool| tool.name() == "shell"))
-        .then(|| threads::scratch_dir(&thread_id));
+        .then(|| threads::scratch_dir(thread_id));
     let context =
         ToolContext { workspace: &workspace, temp_dir: temp_dir.as_deref(), cancel: &shared.cancel, writer: None };
     let mut instructions = prompt::system(request, &context, tools, can_ask, engine.planning);
@@ -243,7 +243,7 @@ pub(super) fn run_turn(
         instructions.push_str(&project.text);
     }
     let sys = json!({"role":"system","content":instructions});
-    let writer = threads.writer(&thread_id)?;
+    let writer = threads.writer(thread_id)?;
     let mut messages = if request.resume.is_some() {
         let mut messages = writer.load()?;
         let repaired = threads::mend(&mut messages);
@@ -264,12 +264,12 @@ pub(super) fn run_turn(
         vec![sys]
     };
 
-    events(Event::Started { session: thread_id.clone(), model: model.key.clone() });
+    events(Event::Started { session: thread_id.to_owned(), model: model.key.clone() });
 
     writer.append(&user_msg)?;
     messages.push(user_msg);
 
-    threads.apply_context(&thread_id, &mut messages)?;
+    threads.apply_context(thread_id, &mut messages)?;
     threads::for_model(&mut messages);
     // Change only the model's copy, after all writes of the stable system message.
     // Each step reuses this prefix. The summarizer reads the original transcript.
@@ -297,7 +297,7 @@ pub(super) fn run_turn(
         engine,
         tools: available,
         shared,
-        thread_id: &thread_id,
+        thread_id,
         context,
         root: &root,
         parent,
@@ -311,7 +311,7 @@ pub(super) fn run_turn(
     };
     let mut window = Window {
         engine,
-        thread_id: &thread_id,
+        thread_id,
         model: &model,
         turn_start: messages.len() - 1,
         cancel: &shared.cancel,
