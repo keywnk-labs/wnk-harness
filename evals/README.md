@@ -57,7 +57,8 @@ and estimated USD cost. Missing provider counts or pricing yield null.
 Reports omit prompts, responses, tool arguments and file contents.
 
 To add a case, give it a name, prompt, flat text files and a required
-sequence of successful tools in `needs`. Set `expected` to new or changed
+sequence of successful tools in `needs`. A tool named `demo__…` there starts
+the echo fixture for the case, and `search_tools` has the case find it first. Set `expected` to new or changed
 file contents, `contains` to required answer fragments and `evidence` to
 required tool output fragments. The `calls` and `answer` fields drive
 offline replay only. Cargo rebuilds the example when the suite changes.

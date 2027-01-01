@@ -194,10 +194,12 @@ impl Case {
         engine = engine.with_tools(tools);
         let started = Instant::now();
         let mut more = Vec::new();
-        if self.name == "mcp-search" {
+        // What a case needs says what it is given: the echo fixture, and the search for its tool.
+        let needs = |wanted: fn(&str) -> bool| self.needs.iter().any(|tool| wanted(tool));
+        if needs(|tool| tool == "search_tools") {
             engine = engine.with_tool_search(ToolSearch::Always);
         }
-        let connection = if matches!(self.name.as_str(), "mcp" | "mcp-search") {
+        let connection = if needs(|tool| tool.starts_with("demo__")) {
             let exe = std::env::current_exe()?;
             let config =
                 Config::parse(&format!("[servers.demo]\ncommand = {}\nargs = ['--echo-fixture']\n", json!(exe)))?;
