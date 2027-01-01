@@ -25,7 +25,7 @@ pub use self::repo_map::repository_map;
 use self::shell::{ShellRunner, ShellTool};
 pub(crate) use self::tool::OUTPUT_CHAR_CAP;
 pub use self::tool::{
-    AgentTool, FileWriter, ToolContext, ToolEvent, ToolOutcome, ToolPlan, openai_schemas, resolve_path,
+    AgentTool, FileWriter, TaskStatus, ToolContext, ToolEvent, ToolOutcome, ToolPlan, openai_schemas, resolve_path,
     truncate_head_tail,
 };
 

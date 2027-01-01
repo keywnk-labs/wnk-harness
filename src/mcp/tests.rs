@@ -714,9 +714,7 @@ fn progress_of_the_call_under_way_only_rises_and_stays_out_of_model_history() {
     loop {
         match rx.recv_timeout(Duration::from_secs(8)).unwrap() {
             Event::NeedsApproval(a) => turn.answer(&a.id, true),
-            Event::ToolProgress { progress: p, total, message, .. } => {
-                progress.push((p.as_f64().unwrap(), total.and_then(|n| n.as_f64()), message.unwrap()))
-            }
+            Event::ToolProgress { progress: p, total, message, .. } => progress.push((p, total, message.unwrap())),
             Event::Failed(e) => panic!("{e}"),
             Event::Done { .. } => break,
             _ => {}
@@ -783,7 +781,8 @@ fn server_tasks_keep_their_id_and_answer_a_lagging_input_once() {
         .unwrap();
     assert!(!reply.failed && reply.output.contains("finished [redacted]") && reply.output.contains("done"));
     assert_eq!(asked, 1);
-    assert_eq!(states, ["working", "input_required", "completed"]);
+    use crate::tools::TaskStatus::{Completed, InputRequired, Working};
+    assert_eq!(states, [Working, InputRequired, Completed]);
     drop(conn);
     let resumed = open(&referring("task"), dir.path()).unwrap();
     assert!(resumed.call("tasks/get", &json!({"taskId":"task-1"}), &cancel).unwrap().output.contains("finished"));

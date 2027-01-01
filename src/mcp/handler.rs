@@ -51,7 +51,14 @@ impl Handler {
     pub fn task(&self, task: &Task) {
         if let Some(active) = lock(&self.current).as_ref() {
             let clean = |s: &str| cut(&self.plan.secrets.clean(s), 300).replace(char::is_control, " ");
-            let status = json!(task.status).as_str().unwrap_or("unknown").to_owned();
+            // A status that is new to the SDK is of a task that is not over.
+            let status = match task.status {
+                TaskStatus::InputRequired => crate::tools::TaskStatus::InputRequired,
+                TaskStatus::Completed => crate::tools::TaskStatus::Completed,
+                TaskStatus::Failed => crate::tools::TaskStatus::Failed,
+                TaskStatus::Cancelled => crate::tools::TaskStatus::Cancelled,
+                _ => crate::tools::TaskStatus::Working,
+            };
             let event = ToolEvent::Task {
                 task_id: clean(&task.task_id),
                 status,

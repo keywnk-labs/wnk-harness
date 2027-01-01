@@ -17,10 +17,33 @@ pub(crate) const OUTPUT_CHAR_CAP: usize = 12_000;
 const PREVIEW_LINES: usize = 16;
 pub(super) const PREVIEW_MAX_CHARS: usize = 2_000;
 
+/// Where a remote task is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskStatus {
+    Working,
+    /// It waits for an answer of the user.
+    InputRequired,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+impl std::fmt::Display for TaskStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Working => "working",
+            Self::InputRequired => "input required",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        })
+    }
+}
+
 /// An approved tool may need information from the host while it runs.
 pub enum ToolEvent {
     /// A durable remote task handle and a change in its lifecycle.
-    Task { task_id: String, status: String, message: Option<String> },
+    Task { task_id: String, status: TaskStatus, message: Option<String> },
     /// A progress update for the active call. The host's return value is ignored.
     Progress { progress: f64, total: Option<f64>, message: Option<String> },
     /// A reply goes to the tool only. None declines the request.

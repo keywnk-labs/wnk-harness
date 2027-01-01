@@ -123,7 +123,7 @@ pub enum UsageKind {
 }
 
 /// What happens in a turn, in the order it happens.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     /// Additional input was appended to the parent turn's context.
     Steered(String),
@@ -157,14 +157,14 @@ pub enum Event {
     ToolTask {
         id: String,
         task_id: String,
-        status: String,
+        status: tools::TaskStatus,
         message: Option<String>,
     },
     /// Live progress for an approved tool. Never appended to conversation history.
     ToolProgress {
         id: String,
-        progress: serde_json::Number,
-        total: Option<serde_json::Number>,
+        progress: f64,
+        total: Option<f64>,
         message: Option<String>,
     },
     /// A tool had the model look at a picture: a PNG, JPEG, WebP or GIF. Before its result.

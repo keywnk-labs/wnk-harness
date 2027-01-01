@@ -842,8 +842,6 @@ impl Calls<'_> {
                     None
                 }
                 tools::ToolEvent::Progress { progress, total, message } => {
-                    let progress = serde_json::Number::from_f64(progress)?;
-                    let total = total.and_then(serde_json::Number::from_f64);
                     events(Event::ToolProgress { id: call.id.clone(), progress, total, message });
                     None
                 }
