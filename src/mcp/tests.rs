@@ -682,6 +682,20 @@ fn catalog_ttl_is_scoped_to_one_connection_and_refresh_preserves_the_program() {
 }
 
 #[test]
+fn a_recheck_that_was_stopped_leaves_the_connection_and_its_program() {
+    let dir = crate::test_temp::case();
+    let first = open(&settings("stale"), dir.path()).unwrap();
+    let stopped = Cancel::new();
+    stopped.cancel();
+    assert!(matches!(first.refreshed(&stopped), Err(Error::Stopped)));
+    assert!(first.is_open());
+    assert!(first.call("echo", &json!({}), &Cancel::new()).is_ok());
+    assert_eq!(first.refreshed(&Cancel::new()).unwrap().tools().len(), 1);
+    drop(first);
+    assert_eq!(std::fs::read_to_string(dir.path().join("trace")).unwrap().matches("server/discover").count(), 1);
+}
+
+#[test]
 fn list_change_invalidates_a_fresh_page_at_the_next_turn() {
     let dir = crate::test_temp::case();
     let first = open(&settings("changes"), dir.path()).unwrap();

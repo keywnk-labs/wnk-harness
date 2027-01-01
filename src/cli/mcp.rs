@@ -181,10 +181,20 @@ impl Session {
                     connections.push(connection);
                 }
                 Err(error) => {
-                    if reused {
+                    // A list that did not come ends no connection. The turn goes on with the
+                    // tools of the turn before, and the next turn asks again.
+                    let kept = self.live.get(name).filter(|kept| reused && kept.is_open()).cloned();
+                    if reused && kept.is_none() {
                         self.live.remove(name);
                     }
-                    self.report(name, error, only, notes)?;
+                    match kept.filter(|_| only.is_none()) {
+                        Some(kept) => {
+                            let same = tr!("tools as in the turn before", "沿用上一回合的工具");
+                            writeln!(notes, "[MCP {name} · {error} · {same}]")?;
+                            connections.push(kept);
+                        }
+                        None => self.report(name, error, only, notes)?,
+                    }
                 }
             }
         }

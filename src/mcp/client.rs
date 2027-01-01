@@ -93,6 +93,8 @@ impl Connection {
 
     /// Recheck the catalog at a turn boundary. SDK cache entries are scoped to this
     /// connection. Tools already handed to a turn retain their original schema and aliases.
+    /// A recheck that fails or is stopped ends nothing: while [Self::is_open], this snapshot
+    /// still takes calls.
     pub fn refreshed(&self, cancel: &Cancel) -> Result<Self, Error> {
         self.refresh(cancel)?.wait()
     }
@@ -330,7 +332,9 @@ async fn serve(
                             discover_tools(&service, &plan, &mut subscriptions)
                         ) => result.unwrap_or(Err(Error::Timeout)),
                     };
-                    open = result.is_ok() && !service.is_transport_closed();
+                    // A list can be asked for again, and nothing was changed by asking. One that
+                    // failed, came late or was stopped leaves the connection and what its program holds.
+                    open = !service.is_transport_closed();
                     if !open {
                         calls.close();
                     }
