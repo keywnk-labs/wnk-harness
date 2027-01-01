@@ -65,14 +65,16 @@ fn the_active_turn_has_pixels_while_the_transcript_fork_and_resume_have_only_ref
         answer(json!({"content":"done"}), "stop"),
     ]);
     attach_image(&engine, &mut req);
+    req.prompt_context = "Host note".into();
     let events = run(&engine, req.clone(), true);
+    req.prompt_context.clear();
     let Event::Started { session, .. } = &events[0] else { panic!("{events:?}") };
     let store = engine.threads();
     let branch = store.fork(session, 1).unwrap();
     for id in [session, &branch] {
         let messages = store.load(id).unwrap();
         let saved = messages[1]["content"].as_str().unwrap();
-        assert!(saved.contains("attachment-ID-7") && saved.contains("Earlier image 1"));
+        assert!(saved.contains("attachment-ID-7") && saved.contains("Earlier image 1") && !saved.contains("Host note"));
         assert!(!saved.contains("private-original.png"));
         assert!(!messages.iter().any(|m| m.to_string().contains("base64")));
     }
@@ -83,6 +85,7 @@ fn the_active_turn_has_pixels_while_the_transcript_fork_and_resume_have_only_ref
     assert!(matches!(run(&engine, req, false).last(), Some(Event::Done { .. })));
     let bodies = server.requests.lock().unwrap();
     for body in &bodies[..2] {
+        assert_eq!(body["messages"][1]["content"][0]["text"], "Host note\n\nInspect attachment-ID-7");
         assert_eq!(body["messages"][1]["content"][1]["image_url"]["url"], "data:image/png;base64,iVBORw0KGgo=");
     }
     assert!(!bodies[2].to_string().contains("base64"));

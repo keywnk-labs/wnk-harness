@@ -138,11 +138,13 @@ use the first source in this order, with a warning for each conflict.
 The model sees an index and the instructions you selected. It can request `list_skills`, `read_skill` and
 `read_skill_file` through the normal tool approval flow. Files under `references/`, `assets/` and `scripts/`
 are read as UTF-8 text up to 64 KiB. The reader does not execute scripts. Shell calls still follow the
-usual approval policy, including `--yes`. Explicit selection uses the current turn's context. Approved tool
-results are part of the conversation history.
+usual approval policy, including `--yes`. Selected instructions are sent for the current turn only and are
+not saved. Those of `--skill` are part of the system message. Those of `/skill` go with that prompt, so the
+server keeps its cache of the conversation. Approved tool results are part of the conversation history.
 
-Rust hosts can load trusted roots into `skills::Skills`, call `prepare(&mut request, &names)` and pass
-the returned tools to `Engine::start_with`. The engine itself never discovers skills for a host.
+Rust hosts can load trusted roots into `skills::Skills`, call `prepare(&mut request, &names, once)` and pass
+the returned tools to `Engine::start_with`. `names` are the skills of every turn, and `once` is a skill for
+this prompt alone. The engine itself never discovers skills for a host.
 
 ## Send images from a host
 
@@ -292,6 +294,9 @@ The Rust crate is `wnk_harness`. The host supplies configuration paths and handl
 4. Save the session ID from `Event::Started`. Pass it in `Request::resume` for the next turn.
 
 Use `Engine::start_with` to supply extra tools for one turn.
+Set `Request::turn_context` for unsaved context that stays the same between turns. It is part of the system message.
+Set `Request::prompt_context` for unsaved context that differs between turns. It is sent before the prompt,
+so the server keeps its cache of the earlier conversation.
 Call `TurnHandle::steer` to add instructions to a running turn. `Event::Steered` confirms each one.
 A tool call that waits for approval is then skipped and needs no answer.
 Sum `Event::Usage` for all completed model requests, including automatic summaries and delegated work.

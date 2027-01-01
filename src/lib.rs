@@ -67,8 +67,12 @@ pub struct Request {
     pub workspace_label: Option<String>,
     /// Who it is, added to what it is told of itself when a thread starts.
     pub persona: String,
-    /// Host context for this turn alone. Never saved to the thread or its summary.
+    /// Host context for this turn alone, added to the system message. Never saved to the thread or
+    /// its summary. A server can reuse what it kept of a conversation only while the system message
+    /// is the same: give here what seldom changes, and what differs from turn to turn in `prompt_context`.
     pub turn_context: String,
+    /// Host context for this turn alone, sent before the prompt. Never saved to the thread or its summary.
+    pub prompt_context: String,
     /// The thread to go on with ([`Event::Started`] names it). `None`: a new one.
     pub resume: Option<String>,
 }

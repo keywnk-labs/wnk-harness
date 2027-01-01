@@ -232,6 +232,15 @@ pub(super) fn run_turn(
     if !request.turn_context.is_empty() {
         messages[0]["content"] = json!(format!("{instructions}\n\n{}", request.turn_context));
     }
+    if !request.prompt_context.is_empty() {
+        let prompt = messages.len() - 1;
+        // With images the prompt is the first of several parts.
+        let text = match &mut messages[prompt]["content"] {
+            Value::Array(parts) => &mut parts[0]["text"],
+            text => text,
+        };
+        *text = json!(format!("{}\n\n{}", request.prompt_context, request.prompt));
+    }
     let mut calls = Calls {
         engine,
         tools,

@@ -37,6 +37,7 @@ This repository builds one Rust package with the `wnk_harness` library and the `
   Store summaries separately. Fold tool results only in messages prepared for the model.
 - Preserve the cached prefix during each turn. Add newly discovered folder guidance as an engine
   notice. Change the system message only at the start of a turn.
+  Send host context that differs between turns with the prompt (`Request::prompt_context`).
 
 ## Local checks
 

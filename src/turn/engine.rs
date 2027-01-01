@@ -950,12 +950,14 @@ pub(crate) mod tests {
         req.resume = Some("long".into());
         req.prompt = "Continue.".into();
         req.turn_context = "one-time update".into();
+        req.prompt_context = "only for this prompt".into();
         let events = run(&engine, req.clone(), true);
         assert!(!events.iter().any(|event| matches!(event, Event::PlanUpdated(_))));
         assert!(!events.iter().any(|event| matches!(event, Event::Text(t) if t.contains("SQLite"))));
         assert!(events.iter().any(|event| matches!(event, Event::Usage(used) if used.tokens.total == Some(590))));
         assert!(!events.iter().any(|event| matches!(event, Event::Context { .. })));
         req.turn_context.clear();
+        req.prompt_context.clear();
         run(&engine, req, true);
         let requests = server.requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
@@ -964,7 +966,9 @@ pub(crate) mod tests {
         assert!(!source.contains("one-time update"));
         assert!(requests[1]["messages"][0]["content"].as_str().unwrap().ends_with("one-time update"));
         assert!(!requests[2].to_string().contains("one-time update"));
-        assert!(!json!(store.load("long").unwrap()).to_string().contains("one-time update"));
+        assert!(!requests[2].to_string().contains("only for this prompt"));
+        let saved = json!(store.load("long").unwrap()).to_string();
+        assert!(!saved.contains("one-time update") && !saved.contains("only for this prompt"));
         assert!(source.contains("db.rs") && !source.contains("PRIVATE FILE BODY"));
         let view = &requests[1]["messages"];
         assert_eq!(view[1], original[1]);
@@ -973,7 +977,7 @@ pub(crate) mod tests {
         assert!(view[2]["content"].as_str().unwrap().contains("Check migrations"));
         assert_eq!(view[3], original[7]);
         assert_eq!(view[4], original[8]);
-        assert_eq!(view[5]["content"], "Continue.");
+        assert_eq!(view[5]["content"], "only for this prompt\n\nContinue.");
         assert_eq!(requests[2]["messages"][2], view[2]);
         assert_eq!(store.turns("long").unwrap().len(), 4);
         let branch = store.fork("long", 1).unwrap();

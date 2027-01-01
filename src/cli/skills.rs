@@ -52,7 +52,7 @@ pub(super) fn invocation(args: &str) -> anyhow::Result<(&str, &str)> {
     Ok((name, task.trim()))
 }
 
-/// Give `request` the skills of this turn: those of `--skill` and `extra`, one for it alone.
+/// Give `request` the skills of this turn: those of `--skill`, and `extra` for its prompt alone.
 pub(super) fn prepare(
     options: &Options,
     extra: Option<String>,
@@ -60,9 +60,8 @@ pub(super) fn prepare(
     notes: &mut dyn Write,
 ) -> anyhow::Result<Vec<Box<dyn AgentTool>>> {
     let catalog = discover(options, request.workspace.as_deref(), notes)?;
-    let mut selected = options.skills.clone();
-    selected.extend(extra);
-    let tools = catalog.prepare(request, &selected)?;
+    let tools = catalog.prepare(request, &options.skills, extra.as_deref())?;
+    let selected: Vec<_> = options.skills.iter().chain(&extra).map(String::as_str).collect();
     if !selected.is_empty() {
         let names = selected.join(", ");
         writeln!(notes, "{}", trf!("[Skills: {names}]", "[技能：{names}]"))?;
@@ -128,29 +127,35 @@ mod tests {
         .unwrap();
         let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"read","function":{"name":"read_skill","arguments":"{\"name\":\"review\"}"}}]}}]}"#;
         let done = r#"data: {"choices":[{"delta":{"content":"done"}}]}"#;
-        let transport =
-            Arc::new(ScriptedTransport::new(vec![done.into(), call.into(), done.into(), call.into(), done.into()]));
+        let streams = [done, call, done, call, done, done].map(String::from);
+        let transport = Arc::new(ScriptedTransport::new(streams.into()));
         let engine = Engine::in_folder(&home).with_transport(transport.clone());
-        let turn = |resume, extra: Option<&str>, yes| {
-            let options = Options { yes, ..opts.clone() };
+        let turn = |resume, every: &[&str], once: Option<&str>, yes| {
+            let options = Options { yes, skills: every.iter().map(|s| s.to_string()).collect(), ..opts.clone() };
             let request = Request { prompt: "go".into(), resume, workspace: opts.cwd.clone(), ..Default::default() };
-            let turn = Turn { engine: &engine, options: &options, request, skill: extra.map(str::to_owned) };
+            let turn = Turn { engine: &engine, options: &options, request, skill: once.map(str::to_owned) };
             let mut notes = Vec::new();
             let ended = turn.run(None, &mut Vec::new(), &mut notes).unwrap();
             (ended, String::from_utf8(notes).unwrap())
         };
-        assert!(turn(None, Some("local"), true).0.failed);
+        assert!(turn(None, &[], Some("local"), true).0.failed);
         assert!(transport.requests.lock().unwrap().is_empty());
-        let id = turn(None, Some("review"), false).0.session.unwrap();
+        let id = turn(None, &[], Some("review"), false).0.session.unwrap();
         assert!(!serde_json::to_string(&engine.threads().load(&id).unwrap()).unwrap().contains("Private"));
-        let (_, notes) = turn(Some(id.clone()), None, false);
+        let (_, notes) = turn(Some(id.clone()), &[], None, false);
         assert!(notes.contains("refused"));
-        turn(Some(id), None, true);
+        turn(Some(id.clone()), &[], None, true);
+        turn(Some(id), &["review"], None, true);
         let requests = transport.requests.lock().unwrap();
-        assert!(requests[0]["messages"][0]["content"].as_str().unwrap().contains("Private review body"));
+        // A skill for one prompt goes with it. The system message stays as the next turn has it,
+        // so a server keeps what it cached of the conversation.
+        assert_eq!(requests[0]["messages"][1]["content"], "User-selected skill review:\nPrivate review body\n\ngo");
+        assert_eq!(requests[0]["messages"][0], requests[1]["messages"][0]);
         assert!(requests[0]["tools"].to_string().contains("read_skill_file"));
         assert!(!requests[1]["messages"].to_string().contains("Private"));
         assert!(!requests[2]["messages"].to_string().contains("Private"));
         assert!(requests[4]["messages"].to_string().contains("Private review body"));
+        // A skill of every turn is part of the system message.
+        assert!(requests[5]["messages"][0]["content"].as_str().unwrap().ends_with("Private review body"));
     }
 }
