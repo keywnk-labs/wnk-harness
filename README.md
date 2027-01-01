@@ -381,7 +381,8 @@ At each turn boundary it rechecks the tool list on the same connection. The SDK 
 according to `ttlMs` and `cacheScope`. A zero or missing TTL causes another lookup.
 Both private and public entries stay within the connection, including cached resource and prompt lists.
 Expired entries are discarded on failure. A Rust host can call `Connection::refreshed` to get a
-new snapshot while an existing turn keeps its own tool names and schemas.
+new snapshot while an existing turn keeps its own tool names and schemas, or `mcp::prepare` to
+refresh its open connections and connect the others in one step.
 On modern servers that advertise list changes, the client opens a `subscriptions/listen`
 stream for tools, resources and prompts. Legacy servers send changes directly. A notification
 invalidates the corresponding pages before their TTL expires. New tool definitions appear

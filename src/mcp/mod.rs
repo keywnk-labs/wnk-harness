@@ -3,7 +3,8 @@
 //! The CLI reads settings from its home. Library hosts explicitly select every server and supply a
 //! launch policy. [Connection::agent_tools] preserves the engine's normal approval flow.
 //! Discovery and calls block the caller. One worker thread with its own Tokio runtime serves
-//! every connection, so several servers connect together ([connect]).
+//! every connection, so several servers connect together ([connect], or [prepare] with the
+//! connections of the turn before).
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -55,8 +56,7 @@ mod tools;
 mod trust;
 
 const MESSAGE_BYTES: usize = 8 * 1024 * 1024;
-pub(crate) use client::prepare;
-pub use client::{Connection, Tool, close, connect};
+pub use client::{Connection, Tool, close, connect, prepare};
 
 pub use config::{Config, Server};
 pub use trust::{Authorized, Launch, Pending, Target, Trust};

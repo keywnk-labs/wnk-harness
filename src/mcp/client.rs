@@ -211,15 +211,18 @@ pub fn connect(plans: Vec<Authorized>, cancel: &Cancel) -> Vec<Result<Connection
     prepare(plans.into_iter().map(|plan| (plan, None)), cancel)
 }
 
-/// Start all fresh connections and request all snapshots before waiting on any server.
-pub(crate) fn prepare(
+/// [connect], for a host that keeps its connections from turn to turn. A plan comes with the
+/// connection that the host has for it, if any. One that is open and still serves the plan
+/// lists its tools anew and keeps its program ([Connection::refreshed]). Any other plan is
+/// connected. All of them are asked before any is waited for.
+pub fn prepare(
     plans: impl IntoIterator<Item = (Authorized, Option<Arc<Connection>>)>,
     cancel: &Cancel,
 ) -> Vec<Result<Connection, Error>> {
     let starting: Vec<_> = plans
         .into_iter()
         .map(|(plan, live)| match live {
-            Some(connection) if connection.serves(&plan) => connection.refresh(cancel),
+            Some(connection) if connection.is_open() && connection.serves(&plan) => connection.refresh(cancel),
             _ => plan.start(cancel),
         })
         .collect();
