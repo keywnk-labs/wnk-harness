@@ -216,6 +216,16 @@ impl TurnHandle {
     }
 }
 
+/// What the next request of a turn asks the model for.
+enum Phase {
+    /// An answer, or calls of the tools that it is sent.
+    Working,
+    /// A final answer, without tools: its tool rounds are used up, or its last answer was empty.
+    Finishing,
+    /// The rest of an answer that was cut off. It holds what was said, which the model may say again.
+    Continuing(String),
+}
+
 /// `parent` names the conversation that delegated this turn. Such a turn stays
 /// inside the project, has [`SUBAGENT_STEPS`] tool rounds, and its file
 /// changes are undone with those of its parent.
@@ -352,7 +362,7 @@ pub(super) fn run_turn(
         tried_summary: false,
     };
     let mut said_text_earlier = false;
-    let mut continuation: Option<String> = None;
+    let mut phase = Phase::Working;
     let mut failures = Failures::default();
     let mut batch_size = 0;
     let mut limit_note = None;
@@ -361,10 +371,10 @@ pub(super) fn run_turn(
 
     loop {
         step += 1;
-        let finishing = continuation.is_some();
+        let finishing = !matches!(phase, Phase::Working);
         // A reply that goes on from one that was cut off may start over from the beginning: it is held back to be
         // compared with what was said. A final answer after nothing that was said has nothing to repeat, and shows as it comes.
-        let compared = continuation.as_ref().is_some_and(|said| !said.trim().is_empty());
+        let compared = matches!(phase, Phase::Continuing(_));
         // So is an answer that may claim a save which failed. The model gets one chance to correct it first.
         let correctable = !finishing && !reminded && calls.unsaved.is_some_and(|unsaved| unsaved.repairable);
         // A child cannot consume the parent's input. Yield to the parent
@@ -426,14 +436,14 @@ pub(super) fn run_turn(
             events(Event::Context { tokens: total_toks });
         }
 
-        if let Some(prefix) = &continuation {
-            if !response.tool_calls.is_empty() {
-                bail!(tr!("Expected a final answer. No further tools ran.", "未收到最終回答，未執行其他工具。"));
+        if finishing && !response.tool_calls.is_empty() {
+            bail!(tr!("Expected a final answer. No further tools ran.", "未收到最終回答，未執行其他工具。"));
+        }
+        if let Phase::Continuing(said) = &phase {
+            if response.text.starts_with(said) {
+                response.text.drain(..said.len());
             }
-            if response.text.starts_with(prefix) {
-                response.text.drain(..prefix.len());
-            }
-            if compared && !response.text.trim().is_empty() {
+            if !response.text.trim().is_empty() {
                 events(Event::Text(response.text.clone()));
             }
         }
@@ -462,7 +472,7 @@ pub(super) fn run_turn(
                     let follow_up = json!({"role":"user","content":format!("{}{}", threads::NOTICE, guidance(&input))});
                     messages.push(steered(&writer, follow_up, input, events)?);
                     // A fresh answer, still subject to an exhausted tool budget.
-                    continuation = limit_note.is_some().then(String::new);
+                    phase = if limit_note.is_some() { Phase::Finishing } else { Phase::Working };
                     batch_size = 0;
                     continue;
                 }
@@ -479,12 +489,15 @@ pub(super) fn run_turn(
                     };
                     bail!("{why}");
                 }
-                let prompt =
-                    if response.text.trim().is_empty() { threads::EMPTY_RETRY } else { threads::CONTINUE_RETRY };
+                let (prompt, next) = if response.text.trim().is_empty() {
+                    (threads::EMPTY_RETRY, Phase::Finishing)
+                } else {
+                    (threads::CONTINUE_RETRY, Phase::Continuing(response.text))
+                };
                 let follow_up = json!({"role":"user","content":prompt});
                 writer.append(&follow_up)?;
                 messages.push(follow_up);
-                continuation = Some(response.text);
+                phase = next;
                 continue;
             }
             let mut note = took(started.elapsed());
@@ -588,7 +601,7 @@ pub(super) fn run_turn(
             Next::Remind(message) => notices.push(message.into()),
             Next::Finish(reason) => {
                 limit_note = Some(reason);
-                continuation = Some(String::new());
+                phase = Phase::Finishing;
                 notices.push(
                     "No more tools are available. Answer now using the evidence already available. \
                      Report what was completed and what is still missing. \
