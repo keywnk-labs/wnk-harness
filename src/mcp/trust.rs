@@ -132,7 +132,8 @@ impl Config {
         variable: &dyn Fn(&str) -> Option<String>,
         approve: impl FnOnce(&Launch<'_>) -> bool,
     ) -> Result<Authorized, Error> {
-        let (name, server) = self.servers().get_key_value(name).ok_or(Error::Unknown)?;
+        let unusable = || self.rejected().get(name).map_or(Error::Unknown, |why| Error::Invalid(why.clone()));
+        let (name, server) = self.servers().get_key_value(name).ok_or_else(unusable)?;
         let mut secrets = Secrets::default();
         let values = if server.command.is_some() { &server.env } else { &server.headers };
         let variables = secrets.expand(values, variable)?;

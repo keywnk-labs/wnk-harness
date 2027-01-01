@@ -107,6 +107,9 @@ impl Session {
             }
             lines.push(line);
         }
+        for (name, reason) in config.rejected() {
+            lines.push(trf!("{name} · not usable: {reason}", "{name} · 無法使用：{reason}"));
+        }
         if lines.is_empty() {
             lines.push(
                 tr!(

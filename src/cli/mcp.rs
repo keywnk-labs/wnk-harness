@@ -77,7 +77,15 @@ impl Session {
     ) -> anyhow::Result<Vec<Connection>> {
         let config = load(options)?;
         if let Some(name) = only {
+            if let Some(reason) = config.rejected().get(name) {
+                return Err(Error::Invalid(reason.clone()).into());
+            }
             ensure!(config.servers().contains_key(name), "Unknown MCP server");
+        } else {
+            // Said each turn, like a server that is away: the others are used meanwhile.
+            for (name, reason) in config.rejected() {
+                self.report(name, Error::Invalid(reason.clone()), None, notes)?;
+            }
         }
         if config.servers().is_empty() {
             return Ok(Vec::new());

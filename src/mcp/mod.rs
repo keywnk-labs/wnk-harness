@@ -53,8 +53,9 @@ pub enum Error {
     Read(std::io::Error),
     #[error("invalid {what}: {reason}")]
     Format { what: &'static str, reason: String },
-    #[error("invalid MCP server {server}: {reason}")]
-    Invalid { server: String, reason: String },
+    /// The settings of the server that was asked for cannot be used.
+    #[error("invalid settings: {0}")]
+    Invalid(String),
     #[error("MCP size limit exceeded")]
     Limit,
     #[error("MCP server is not configured")]

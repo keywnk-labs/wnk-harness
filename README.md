@@ -206,13 +206,16 @@ env = { API_KEY = "${SERVICE_KEY}" }
 ```
 
 - Servers default to enabled. The example timeouts are the defaults in seconds. Discovery includes all tool pages.
+- An entry that cannot be used is reported with the reason and skipped. The other servers stay available.
+  The home file accepts only known settings, so a misspelled filter is an error there.
 - Filters use original tool names. An empty allowlist exposes nothing. A denial wins when both lists match.
 - The CLI resolves `${NAME}` in headers and child environment variables before connecting. A missing value skips that server.
   Child processes inherit basic system paths and locale settings, plus the configured variables. Keep secrets out of URLs and arguments.
 - The client replaces the value of each referenced variable with `[redacted]` in tool descriptions, schemas and results.
   It leaves a value of fewer than eight characters, and any value written in the file itself, as it is.
 - Add `--trust-project-mcp` to include `.mcp.json` under `-C` or the working directory.
-  Its `mcpServers` object uses the same fields. Home entries take precedence, including disabled entries.
+  Its `mcpServers` object uses the same fields. Settings that this client does not know are ignored there,
+  because other programs read the file too. Home entries take precedence, including disabled entries.
   Review the whole file first. Project settings can start programs and send referenced environment values to remote endpoints.
 - The first local launch needs approval at a terminal, even with `--yes`. The CLI remembers the decision
   in `mcp/mcp-trust.json` using a digest of the server, source, resolved command, arguments, directory and configured environment.

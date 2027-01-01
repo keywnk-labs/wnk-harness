@@ -1,22 +1,35 @@
 //! A host explicitly chooses the configuration files. Credentials stay unresolved until connection time.
+//!
+//! Each server is read by itself: one that cannot be used is set aside with the reason, and the
+//! others stay. A home file is the host's own and is read strictly, so that a misspelled filter
+//! is not taken for no filter. A project file is written for other programs as well, and what
+//! is not known in it is passed over.
 
 use serde::Deserialize;
+use serde::de::IgnoredAny;
 use std::collections::BTreeMap;
 use std::path::Path;
 use url::Url;
 
 use super::Error;
 
-#[derive(Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Default)]
 pub struct Config {
-    #[serde(alias = "mcpServers")]
     servers: BTreeMap<String, Server>,
+    rejected: BTreeMap<String, String>,
+}
+
+/// A file of settings, before its servers are looked at one by one.
+#[derive(Deserialize)]
+struct File {
+    #[serde(default, alias = "mcpServers")]
+    servers: BTreeMap<String, serde_json::Value>,
+    #[serde(flatten)]
+    unknown: BTreeMap<String, IgnoredAny>,
 }
 
 /// Settings for a single tool provider. Deliberately lacks Debug to avoid printing credentials.
 #[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Server {
     #[serde(default = "on")]
     enabled: bool,
@@ -42,6 +55,9 @@ pub struct Server {
     disabled_tools: Vec<String>,
     #[serde(skip)]
     project: bool,
+    /// Settings that are not known here.
+    #[serde(flatten)]
+    unknown: BTreeMap<String, IgnoredAny>,
 }
 
 fn on() -> bool {
@@ -135,12 +151,17 @@ pub(super) fn valid_variable(name: &str) -> bool {
 impl Config {
     /// Parse home settings without accessing the environment or starting programs.
     pub fn parse(text: &str) -> Result<Self, Error> {
-        let config: Self = toml::from_str(text).map_err(|error| {
+        let file: File = toml::from_str(text).map_err(|error| {
             let line = error.span().map(|at| text[..at.start].lines().count().max(1));
             let place = line.map(|n| format!("line {n}: ")).unwrap_or_default();
             Error::Format { what: "mcp.toml", reason: format!("{place}{}", super::unquoted(error.message())) }
         })?;
-        config.verify()?;
+        if let Some(key) = file.unknown.keys().next() {
+            let reason = format!("unknown setting `{}`", crate::util::cut(key, 64));
+            return Err(Error::Format { what: "mcp.toml", reason });
+        }
+        let mut config = Self::default();
+        config.admit(file.servers, false);
         Ok(config)
     }
 
@@ -152,39 +173,58 @@ impl Config {
         }
     }
 
-    /// Read .mcp.json only on explicit opt-in. The home file always wins, even for disabled entries.
+    /// Read .mcp.json only on explicit opt-in. The home file always wins, even for an entry
+    /// that is disabled or cannot be used.
     pub fn include_project(&mut self, folder: &Path) -> Result<(), Error> {
         if let Some(text) = read(&folder.join(".mcp.json"))? {
-            let project: Self = serde_json::from_str(&text)
+            let file: File = serde_json::from_str(&text)
                 .map_err(|error| Error::Format { what: ".mcp.json", reason: super::unquoted(&error.to_string()) })?;
-            project.verify()?;
-            for (name, mut server) in project.servers {
-                server.project = true;
-                self.servers.entry(name).or_insert(server);
-            }
+            self.admit(file.servers, true);
         }
         Ok(())
     }
 
+    fn admit(&mut self, entries: BTreeMap<String, serde_json::Value>, project: bool) {
+        for (name, settings) in entries {
+            if self.servers.contains_key(&name) || self.rejected.contains_key(&name) {
+                continue;
+            }
+            match Server::read(&name, settings, project) {
+                Ok(server) => drop(self.servers.insert(name, server)),
+                Err(reason) => {
+                    // The name is as unchecked as the rest: it is shown, so it is made safe to show.
+                    let mut shown = crate::util::cut(&name, 64);
+                    shown.retain(|c| !c.is_control());
+                    self.rejected.insert(shown, reason);
+                }
+            }
+        }
+    }
+
+    /// The servers that can be used.
     pub fn servers(&self) -> &BTreeMap<String, Server> {
         &self.servers
     }
 
-    fn verify(&self) -> Result<(), Error> {
-        if self.servers.len() > 64 {
-            return Err(Error::Limit);
+    /// The entries that cannot, each with what is wrong with it.
+    pub fn rejected(&self) -> &BTreeMap<String, String> {
+        &self.rejected
+    }
+}
+
+impl Server {
+    fn read(name: &str, settings: serde_json::Value, project: bool) -> Result<Self, String> {
+        if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err("a name is 1 to 64 letters, digits, dots, - and _".into());
         }
-        for (name, server) in &self.servers {
-            if name.is_empty()
-                || name.len() > 64
-                || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            {
-                let reason = "a name is 1 to 64 letters, digits, dots, - and _".to_owned();
-                return Err(Error::Invalid { server: crate::util::cut(name, 64), reason });
-            }
-            server.check().map_err(|reason| Error::Invalid { server: name.clone(), reason })?;
+        let mut server: Self = serde_json::from_value(settings).map_err(|error| super::unquoted(&error.to_string()))?;
+        if !project && let Some(key) = server.unknown.keys().next() {
+            return Err(format!("unknown setting `{}`", crate::util::cut(key, 64)));
         }
-        Ok(())
+        server.check()?;
+        server.project = project;
+        Ok(server)
     }
 }
 
@@ -223,6 +263,29 @@ mod tests {
     }
 
     #[test]
+    fn one_unusable_entry_leaves_the_others_and_a_project_file_may_hold_more_than_is_known() {
+        let dir = crate::test_temp::case();
+        // As another client writes it: a key for itself, a transport that is not spoken here.
+        std::fs::write(
+            dir.path().join(".mcp.json"),
+            r#"{"inputs":[],"mcpServers":{
+                "docs":{"type":"http","url":"https://example.org/mcp","autoApprove":["search"]},
+                "old":{"type":"sse","url":"https://example.org/sse"},
+                "local":{"command":"other"}}}"#,
+        )
+        .unwrap();
+        let mut config =
+            Config::parse("[servers.local]\ncommand='demo'\n[servers.typo]\ncommand='x'\nallowed_tool=[]").unwrap();
+        config.include_project(dir.path()).unwrap();
+        assert_eq!(config.servers().keys().collect::<Vec<_>>(), ["docs", "local"]);
+        assert!(!config.servers()["local"].from_project());
+        assert_eq!(config.rejected()["typo"], "unknown setting `allowed_tool`");
+        assert!(config.rejected()["old"].starts_with("type is stdio with command"));
+        // The shape of the whole file is still checked where the file is the host's own.
+        assert!(Config::parse("[server.local]\ncommand='demo'").is_err());
+    }
+
+    #[test]
     fn validates_transport_and_filters_before_connecting() {
         for text in [
             "url='file:///data'",
@@ -231,14 +294,16 @@ mod tests {
             "command='x'\nconnect_timeout=0",
             "command='x'\nallowed_tool=[]",
         ] {
-            assert!(Config::parse(&format!("[servers.x]\n{text}")).is_err());
+            let config = Config::parse(&format!("[servers.x]\n{text}")).unwrap();
+            assert!(config.servers().is_empty() && config.rejected().contains_key("x"), "{text}");
         }
         // What is wrong is said, and what the file holds is not repeated.
-        let wrong = |text: &str| Config::parse(text).err().unwrap().to_string();
-        assert_eq!(wrong("[servers.x]\nurl='ftp://a'"), "invalid MCP server x: url is https, or http on this computer");
+        let wrong = |text: &str| Config::parse(text).unwrap().rejected()["x"].clone();
+        assert_eq!(wrong("[servers.x]\nurl='ftp://a'"), "url is https, or http on this computer");
         let typed = wrong("[servers.x]\ncommand='x'\nenv={KEY='v'}\nheaders='Bearer written-secret'");
-        assert!(typed.starts_with("invalid mcp.toml: line 4: ") && !typed.contains("written-secret"), "{typed}");
-        assert!(wrong("[servers.x]\ncommand='x'\nallowed_tool=[]").contains("`allowed_tool`"));
+        assert!(typed.contains("expected a map") && !typed.contains("written-secret"), "{typed}");
+        let broken = Config::parse("[servers.x]\ncommand='x'\nargs=[\n").err().unwrap().to_string();
+        assert!(broken.starts_with("invalid mcp.toml: line "), "{broken}");
         let c = Config::parse("[servers.test]\ncommand='x'\nallowed_tools=['a','b']\ndisabled_tools=['b']").unwrap();
         let s = &c.servers()["test"];
         assert!(s.permits("a") && !s.permits("b") && !s.permits("c"));
