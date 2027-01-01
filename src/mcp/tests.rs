@@ -22,6 +22,9 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
     let id = req.get("id")?;
     let method = req["method"].as_str()?;
     let result = match method {
+        "server/discover" if mode == "incompatible" => {
+            json!({"resultType":"complete","supportedVersions":["2099-12-31"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"})
+        }
         "server/discover" if mode == "legacy" => {
             return Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"unsupported"}}));
         }
@@ -35,6 +38,7 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
             json!({"tools":[{"name":"echo","description":"return example-secret","inputSchema":{"type":"object"}}],"nextCursor":"two"})
         }
         "tools/list" => json!({"tools":[{"name":"echo.2","inputSchema":{"type":"object"}}]}),
+        "tools/call" if mode == "oversize" => json!({"content":[{"type":"text","text":"字".repeat(20000)}]}),
         "tools/call" => {
             json!({"content":[{"type":"text","text":"reply example-secret"}],"structuredContent":{"echo":req["params"]["arguments"]},"isError":mode=="failed"})
         }
@@ -57,6 +61,9 @@ fn stdio_fixture() {
         let mut log = std::fs::OpenOptions::new().create(true).append(true).open("trace").unwrap();
         writeln!(log, "{}", req["method"]).unwrap();
         drop(log);
+        if mode == "disconnect" && req["method"] == "tools/call" {
+            return;
+        }
         if mode == "silent" || (mode == "hang" && req["method"] == "tools/call") {
             std::thread::sleep(Duration::from_secs(30));
         }
@@ -91,6 +98,30 @@ fn both_lifecycles_page_and_close_without_calling_a_tool() {
 fn duplicate_pages_are_not_accepted() {
     let dir = crate::test_temp::case();
     assert!(matches!(open(&settings("loop"), dir.path()), Err(Error::List)));
+}
+
+#[test]
+fn rejects_an_unsupported_protocol_before_listing_tools() {
+    let dir = crate::test_temp::case();
+    assert!(matches!(open(&settings("incompatible"), dir.path()), Err(Error::Version | Error::Handshake)));
+    assert!(!std::fs::read_to_string(dir.path().join("trace")).unwrap().contains("tools/list"));
+}
+
+#[test]
+fn large_unicode_results_fit_the_tool_budget() {
+    let dir = crate::test_temp::case();
+    let conn = open(&settings("oversize"), dir.path()).unwrap();
+    let reply = conn.call("echo", &json!({}), &Cancel::new()).unwrap();
+    assert_eq!(reply.output.chars().count(), 12001);
+    assert!(reply.output.ends_with('…'));
+}
+
+#[test]
+fn a_dropped_connection_does_not_repeat_a_call() {
+    let dir = crate::test_temp::case();
+    let conn = open(&settings("disconnect"), dir.path()).unwrap();
+    assert!(matches!(conn.call("echo", &json!({}), &Cancel::new()), Err(Error::Call)));
+    assert_eq!(std::fs::read_to_string(dir.path().join("trace")).unwrap().matches("tools/call").count(), 1);
 }
 
 #[test]

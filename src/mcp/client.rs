@@ -90,8 +90,8 @@ async fn limited<T>(
     };
     tokio::select! {
         biased;
-        ()=cancelled=>Err(Error::Stopped),
-        result=tokio::time::timeout(Duration::from_secs(seconds),operation)=> result.map_err(|_|Error::Timeout)?,
+        () = cancelled => Err(Error::Stopped),
+        result = tokio::time::timeout(Duration::from_secs(seconds), operation) => result.map_err(|_| Error::Timeout)?,
     }
 }
 
