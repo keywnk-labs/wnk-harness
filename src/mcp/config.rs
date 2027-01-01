@@ -19,13 +19,20 @@ pub struct Config {
     rejected: BTreeMap<String, String>,
 }
 
-/// A file of settings, before its servers are looked at one by one.
+/// The home file, before its servers are looked at one by one.
 #[derive(Deserialize)]
-struct File {
-    #[serde(default, alias = "mcpServers")]
+struct Home {
+    #[serde(default)]
     servers: BTreeMap<String, serde_json::Value>,
     #[serde(flatten)]
     unknown: BTreeMap<String, IgnoredAny>,
+}
+
+/// A project's file, the same. Each file has its one name for the servers.
+#[derive(Deserialize)]
+struct Project {
+    #[serde(default, rename = "mcpServers")]
+    servers: BTreeMap<String, serde_json::Value>,
 }
 
 /// Settings for a single tool provider. Deliberately lacks Debug to avoid printing credentials.
@@ -164,7 +171,7 @@ pub(super) fn valid_variable(name: &str) -> bool {
 impl Config {
     /// Parse home settings without accessing the environment or starting programs.
     pub fn parse(text: &str) -> Result<Self, Error> {
-        let file: File = toml::from_str(text).map_err(|error| {
+        let file: Home = toml::from_str(text).map_err(|error| {
             let line = error.span().map(|at| text[..at.start].lines().count().max(1));
             let place = line.map(|n| format!("line {n}: ")).unwrap_or_default();
             Error::Format { what: "mcp.toml", reason: format!("{place}{}", super::unquoted(error.message())) }
@@ -190,7 +197,7 @@ impl Config {
     /// that is disabled or cannot be used.
     pub fn include_project(&mut self, folder: &Path) -> Result<(), Error> {
         if let Some(text) = read(&folder.join(".mcp.json"))? {
-            let file: File = serde_json::from_str(&text)
+            let file: Project = serde_json::from_str(&text)
                 .map_err(|error| Error::Format { what: ".mcp.json", reason: super::unquoted(&error.to_string()) })?;
             self.admit(file.servers, true);
         }
@@ -296,6 +303,12 @@ mod tests {
         assert!(config.rejected()["old"].starts_with("type is stdio with command"));
         // The shape of the whole file is still checked where the file is the host's own.
         assert!(Config::parse("[server.local]\ncommand='demo'").is_err());
+        // Each file has its own name for the servers, and the name of the other is not one of its settings.
+        assert!(Config::parse("[mcpServers.local]\ncommand='demo'").is_err());
+        std::fs::write(dir.path().join(".mcp.json"), r#"{"servers":{"other":{"command":"demo"}}}"#).unwrap();
+        let mut config = Config::default();
+        config.include_project(dir.path()).unwrap();
+        assert!(config.servers().is_empty() && config.rejected().is_empty());
     }
 
     #[test]
