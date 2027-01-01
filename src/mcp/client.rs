@@ -35,6 +35,11 @@ pub(super) enum Notice {
     Input(crate::tools::ToolEvent, tokio::sync::oneshot::Sender<Option<String>>),
 }
 
+enum Request {
+    Invoke(Call),
+    Refresh(Cancel, mpsc::Sender<Discovery>),
+}
+
 struct Call {
     name: String,
     args: serde_json::Map<String, Value>,
@@ -45,30 +50,44 @@ struct Call {
 /// A server that is connected. Closing it, or dropping it, ends the program it started and
 /// waits until that is done.
 pub struct Connection {
-    plan: Arc<Authorized>,
+    link: Arc<Link>,
     version: String,
     tools: Vec<Tool>,
-    calls: tokio::sync::mpsc::UnboundedSender<Call>,
+}
+
+struct Link {
+    plan: Arc<Authorized>,
+    calls: tokio::sync::mpsc::UnboundedSender<Request>,
     closing: watch::Sender<bool>,
     // Disconnected when its task is over: the transport is closed by then.
     ended: Mutex<mpsc::Receiver<Infallible>>,
 }
 
-impl Drop for Connection {
+impl Drop for Link {
     fn drop(&mut self) {
-        self.close();
+        let _ = self.closing.send(true);
+        let _ = lock(&self.ended).recv();
     }
 }
 
 impl Connection {
     pub fn name(&self) -> &str {
-        &self.plan.name
+        &self.link.plan.name
     }
     pub fn version(&self) -> &str {
         &self.version
     }
     pub fn tools(&self) -> &[Tool] {
         &self.tools
+    }
+
+    /// Recheck the catalog at a turn boundary. SDK cache entries are scoped to this
+    /// connection. Tools already handed to a turn retain their original schema and aliases.
+    pub fn refreshed(&self, cancel: &Cancel) -> Result<Self, Error> {
+        let (reply, rx) = mpsc::channel();
+        self.link.calls.send(Request::Refresh(cancel.clone(), reply)).map_err(|_| Error::Closed)?;
+        let (version, tools) = rx.recv().map_err(|_| Error::Closed)??;
+        Ok(Self { link: self.link.clone(), version, tools })
     }
 
     /// Low-level operation for a host that has already obtained tool approval.
@@ -96,7 +115,7 @@ impl Connection {
         let args = args.as_object().ok_or_else(object)?.clone();
         let (reply, rx) = mpsc::channel();
         let call = Call { name: tool.into(), args, cancel: cancel.clone(), reply };
-        self.calls.send(call).map_err(|_| Error::Closed)?;
+        self.link.calls.send(Request::Invoke(call)).map_err(|_| Error::Closed)?;
         loop {
             match rx.recv().map_err(|_| Error::Call("the connection ended before an answer".into()))? {
                 Notice::Finished(result) => return result,
@@ -109,27 +128,27 @@ impl Connection {
 
     /// End it, and wait until its program is gone. A call that is under way fails as stopped.
     pub fn close(&self) {
-        let _ = self.closing.send(true);
-        let _ = lock(&self.ended).recv();
+        let _ = self.link.closing.send(true);
+        let _ = lock(&self.link.ended).recv();
     }
 
     /// Whether it still takes a call. One that was stopped or took too long ended it, and so
     /// did a server that went away.
     pub fn is_open(&self) -> bool {
-        !self.calls.is_closed()
+        !self.link.calls.is_closed()
     }
 
     /// Whether it was made from this plan: the same settings, program, folder and credentials.
     /// A host that keeps a connection for the next turn asks this before it uses it again.
     pub fn serves(&self, plan: &Authorized) -> bool {
-        *self.plan == *plan
+        *self.link.plan == *plan
     }
 }
 
 /// End these together, and wait until the program of each is gone.
 pub fn close(connections: &[Arc<Connection>]) {
     for connection in connections {
-        let _ = connection.closing.send(true);
+        let _ = connection.link.closing.send(true);
     }
     connections.iter().for_each(|connection| connection.close());
 }
@@ -166,7 +185,7 @@ type Discovery = Result<(String, Vec<Tool>), Error>;
 struct Starting {
     plan: Arc<Authorized>,
     ready: mpsc::Receiver<Discovery>,
-    calls: tokio::sync::mpsc::UnboundedSender<Call>,
+    calls: tokio::sync::mpsc::UnboundedSender<Request>,
     closing: watch::Sender<bool>,
     ended: mpsc::Receiver<Infallible>,
 }
@@ -175,7 +194,11 @@ impl Starting {
     fn wait(self) -> Result<Connection, Error> {
         let Self { plan, ready, calls, closing, ended } = self;
         match ready.recv().unwrap_or_else(|_| Err(Error::Start("the connection ended as it began".into()))) {
-            Ok((version, tools)) => Ok(Connection { plan, version, tools, calls, closing, ended: Mutex::new(ended) }),
+            Ok((version, tools)) => Ok(Connection {
+                link: Arc::new(Link { plan, calls, closing, ended: Mutex::new(ended) }),
+                version,
+                tools,
+            }),
             Err(error) => {
                 // What it started is gone before the failure is told.
                 let _ = ended.recv();
@@ -238,7 +261,7 @@ async fn serve(
     plan: Arc<Authorized>,
     cancel: Cancel,
     ready: mpsc::Sender<Discovery>,
-    mut calls: tokio::sync::mpsc::UnboundedReceiver<Call>,
+    mut calls: tokio::sync::mpsc::UnboundedReceiver<Request>,
     mut closing: watch::Receiver<bool>,
     _alive: mpsc::Sender<Infallible>,
 ) {
@@ -248,18 +271,9 @@ async fn serve(
         let _turn = STARTING.acquire().await;
         let found = async {
             let service = active.insert(plan.negotiate().await?);
-            let info =
-                service.peer_info().ok_or_else(|| Error::Handshake("the server said nothing of itself".into()))?;
-            if !ProtocolVersion::KNOWN_VERSIONS.contains(&info.protocol_version) {
-                return Err(Error::Version);
-            }
-            let mut tools = if info.capabilities.tools.is_some() {
-                catalog(service, &plan.server, &plan.secrets).await?
-            } else {
-                Vec::new()
-            };
-            super::operations::add(&mut tools, &info.capabilities, &plan.server);
-            Ok((info.protocol_version.to_string(), tools))
+            let config = service.response_cache_config().await.with_serve_stale_on_error(false);
+            service.set_response_cache_config(config).await;
+            discover_tools(service, &plan).await
         };
         tokio::time::timeout(Duration::from_secs(plan.server.connect_timeout), found)
             .await
@@ -284,6 +298,23 @@ async fn serve(
                     None => break,
                 },
             };
+            let call = match call {
+                Request::Invoke(call) => call,
+                Request::Refresh(cancel, reply) => {
+                    let result = tokio::select! {
+                        biased;
+                        _=closing.changed()=>{let _=reply.send(Err(Error::Stopped));break;}
+                        _=stopped(&cancel)=>Err(Error::Stopped),
+                        result=tokio::time::timeout(Duration::from_secs(plan.server.connect_timeout),discover_tools(&service,&plan))=>result.unwrap_or(Err(Error::Timeout)),
+                    };
+                    open = result.is_ok() && !service.is_transport_closed();
+                    if !open {
+                        calls.close();
+                    }
+                    let _ = reply.send(result);
+                    continue;
+                }
+            };
             service.service().begin(call.reply.clone());
             let response = invoke(&service, call.name, call.args, &plan.secrets);
             let result = tokio::select! {
@@ -304,7 +335,14 @@ async fn serve(
         // A call that came since was never sent, and is told so.
         calls.close();
         while let Ok(call) = calls.try_recv() {
-            let _ = call.reply.send(Notice::Finished(Err(Error::Closed)));
+            match call {
+                Request::Invoke(call) => {
+                    let _ = call.reply.send(Notice::Finished(Err(Error::Closed)));
+                }
+                Request::Refresh(_, reply) => {
+                    let _ = reply.send(Err(Error::Closed));
+                }
+            }
         }
         // How long a server at an address has to end its session. A program has less: see `Pipes::close`.
         let _ = service.close_with_timeout(Duration::from_secs(2)).await;
@@ -312,6 +350,20 @@ async fn serve(
     // A transport that is dropped ends its program in a task of its own. Let that begin before
     // this connection counts as over.
     tokio::task::yield_now().await;
+}
+
+async fn discover_tools(service: &Service, plan: &Authorized) -> Discovery {
+    let info = service.peer_info().ok_or_else(|| Error::Handshake("the server said nothing of itself".into()))?;
+    if !ProtocolVersion::KNOWN_VERSIONS.contains(&info.protocol_version) {
+        return Err(Error::Version);
+    }
+    let mut tools = if info.capabilities.tools.is_some() {
+        catalog(service, &plan.server, &plan.secrets).await?
+    } else {
+        Vec::new()
+    };
+    super::operations::add(&mut tools, &info.capabilities, &plan.server);
+    Ok((info.protocol_version.to_string(), tools))
 }
 
 /// The most that the tools of one server may take together. More fits no conversation:

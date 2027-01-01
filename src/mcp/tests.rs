@@ -71,6 +71,9 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
         "initialize" => {
             json!({"serverInfo":{"name":"fixture","version":"1"},"protocolVersion":"2025-11-25","capabilities":{"tools":{}}})
         }
+        "tools/list" if matches!(mode, "fresh" | "stale") => {
+            json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}],"ttlMs":if mode=="fresh"{60000}else{0},"cacheScope":"private"})
+        }
         "tools/list" if mode == "catalog" => {
             let mut tools:Vec<_>=(0..40).map(|n|json!({"name":format!("lookup_{n:02}"),"description":"Look up a record by code","inputSchema":{"type":"object","properties":{"code":{"type":"integer"}}}})).collect();
             tools.push(json!({"name":"create.ticket","description":"Open a new issue for example-secret","inputSchema":{"type":"object","properties":{"title":{"type":"string"}}}}));
@@ -544,4 +547,21 @@ fn url_elicitation_requires_explicit_completion() {
         })
         .unwrap();
     assert_eq!(out.0.output, "accept");
+}
+
+#[test]
+fn catalog_ttl_is_scoped_to_one_connection_and_refresh_preserves_the_program() {
+    for (mode, requests) in [("fresh", 1), ("stale", 2)] {
+        let dir = crate::test_temp::case();
+        let first = open(&settings(mode), dir.path()).unwrap();
+        let next = first.refreshed(&Cancel::new()).unwrap();
+        drop(first);
+        let trace = || std::fs::read_to_string(dir.path().join("trace")).unwrap();
+        assert_eq!(trace().matches("tools/list").count(), requests);
+        assert_eq!(trace().matches("server/discover").count(), 1);
+        assert!(next.call("echo", &json!({}), &Cancel::new()).is_ok());
+        drop(next);
+        drop(open(&settings(mode), dir.path()).unwrap());
+        assert_eq!(trace().matches("tools/list").count(), requests + 1);
+    }
 }

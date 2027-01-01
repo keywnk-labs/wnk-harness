@@ -158,7 +158,24 @@ impl Session {
         let (mut found, mut names, mut plans) = (Vec::new(), Vec::new(), Vec::new());
         for (name, plan) in wanted {
             match self.live.get(name).filter(|connection| connection.is_open() && connection.serves(&plan)) {
-                Some(connection) => found.push((name, Ok(connection.clone()))),
+                Some(connection) => {
+                    let refreshed = input.wait(notes, |cancel| connection.refreshed(cancel))?;
+                    if input.stopped {
+                        return Ok(Vec::new());
+                    }
+                    match refreshed {
+                        Ok(next) => {
+                            let next = Arc::new(next);
+                            self.status.insert(name.clone(), summary(&next));
+                            self.live.insert(name.clone(), next.clone());
+                            found.push((name, Ok(next)));
+                        }
+                        Err(error) => {
+                            self.live.remove(name);
+                            self.report(name, error, only, notes)?;
+                        }
+                    }
+                }
                 None => {
                     found.push((name, Err(plans.len())));
                     names.push(name);

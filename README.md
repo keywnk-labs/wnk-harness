@@ -340,6 +340,11 @@ and starts at most eight at a time.
 One unavailable server leaves the others usable. A server stays connected for the conversation while its settings,
 its program and the values of its variables stay the same, so a program keeps what it holds from turn to turn.
 The CLI connects again after a change, after `/mcp reload`, and after a call that timed out or was stopped.
+At each turn boundary it rechecks the tool list on the same connection. The SDK caches pages
+according to `ttlMs` and `cacheScope`. A zero or missing TTL causes another lookup.
+Both private and public entries stay within the connection, including cached resource and prompt lists.
+Expired entries are discarded on failure. A Rust host can call `Connection::refreshed` to get a
+new snapshot while an existing turn keeps its own tool names and schemas.
 It ends every server when it exits.
 Use `/stop` during discovery, approval or a call. Check remote state before retrying a timed-out operation.
 Only an explicit MCP `input_required` result continues the same request with its state and replies.
