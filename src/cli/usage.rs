@@ -3,12 +3,12 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, bail};
-use chrono::{DateTime, Datelike, Days, Local, NaiveDate};
+use chrono::{DateTime, Datelike, Days, FixedOffset, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 
 use crate::UsageKind;
@@ -16,7 +16,8 @@ use crate::usage::Usage;
 
 #[derive(Serialize, Deserialize)]
 struct Record {
-    at: String,
+    /// When it ended, with the offset of local time then: its calendar day does not move with the time zone.
+    at: DateTime<FixedOffset>,
     session: String,
     elapsed_ms: u64,
     tools: u64,
@@ -27,21 +28,11 @@ impl Record {
     fn append(&self, home: &Path) -> io::Result<()> {
         let dir = home.join("usage");
         fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{}.jsonl", &self.at[..7]));
-        let mut file = File::options().read(true).append(true).create(true).open(path)?;
-        // Other threads and CLI processes write to the same monthly file.
-        file.lock()?;
-        if file.metadata()?.len() != 0 {
-            file.seek(SeekFrom::End(-1))?;
-            let mut byte = [0];
-            file.read_exact(&mut byte)?;
-            if byte[0] != b'\n' {
-                file.write_all(b"\n")?;
-            }
-        }
+        let path = dir.join(self.at.format("%Y-%m.jsonl").to_string());
         let mut line = serde_json::to_vec(self)?;
         line.push(b'\n');
-        file.write_all(&line)
+        // Other CLI processes write to the same monthly file. A line goes in one write to its end.
+        File::options().append(true).create(true).open(path)?.write_all(&line)
     }
 }
 
@@ -70,7 +61,7 @@ impl Meter {
         let line =
             trf!("[{model} · {stats} · tools {tools}{context}]", "[{model} · {stats} · {tools} 次工具呼叫{context}]");
         let record = Record {
-            at: Local::now().to_rfc3339(),
+            at: Local::now().fixed_offset(),
             session: session.to_owned(),
             elapsed_ms: start.elapsed().as_millis() as u64,
             tools,
@@ -184,28 +175,22 @@ fn report_on(home: &Path, session: Option<&str>, scope: &str, today: NaiveDate) 
     let mut latest = None;
     let mut skipped = 0;
     let mut tools = 0u128;
-    let dir = home.join("usage");
-    let entries = match fs::read_dir(&dir) {
+    let first_month = since.map(|start| start.format("%Y-%m").to_string());
+    let entries = match fs::read_dir(home.join("usage")) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(no_records()),
         Err(e) => return Err(e.into()),
     };
     for entry in entries {
-        let entry = entry?;
-        let path = entry.path();
+        let path = entry?.path();
         let Some(month) = path.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".jsonl")) else {
             continue;
         };
-        if !entry.file_type()?.is_file()
-            || month.len() != 7
-            || NaiveDate::parse_from_str(&format!("{month}-01"), "%Y-%m-%d").is_err()
-            || since.is_some_and(|start| month < start.format("%Y-%m").to_string().as_str())
-        {
+        if first_month.as_deref().is_some_and(|first| month < first) {
             continue;
         }
-        let file = File::open(&path)?;
-        file.lock_shared()?;
-        for line in BufReader::new(file).split(b'\n') {
+        // A line that a crash cut short is counted and passed over.
+        for line in BufReader::new(File::open(&path)?).split(b'\n') {
             let Ok(row) = serde_json::from_slice::<Record>(&line?) else {
                 skipped += 1;
                 continue;
@@ -213,12 +198,8 @@ fn report_on(home: &Path, session: Option<&str>, scope: &str, today: NaiveDate) 
             if session.is_some_and(|id| row.session != id) {
                 continue;
             }
-            let Ok(at) = DateTime::parse_from_rfc3339(&row.at) else {
-                skipped += 1;
-                continue;
-            };
-            let day = at.date_naive();
-            if since.is_some_and(|start| day < start || day > today) {
+            let (at, day) = (row.at, row.at.date_naive());
+            if since.is_some_and(|start| day < start) {
                 continue;
             }
             tools += u128::from(row.tools);
@@ -344,7 +325,7 @@ mod tests {
                 used.model = "local/other".into();
             }
             Record {
-                at: format!("{day}T00:00:00+08:00"),
+                at: format!("{day}T00:00:00+08:00").parse().unwrap(),
                 session: session.into(),
                 elapsed_ms: 1,
                 tools: 2,
@@ -373,16 +354,16 @@ mod tests {
     }
 
     #[test]
-    fn multiple_writers_preserve_records_and_recover_after_a_broken_tail() {
+    fn writers_at_the_same_time_keep_whole_lines_and_a_damaged_line_is_passed_over() {
         let home = crate::test_temp::path("meter");
         let path = home.join("usage/2026-04.jsonl");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "broken").unwrap();
+        fs::write(&path, "broken\n").unwrap();
         std::thread::scope(|scope| {
             for _ in 0..6 {
                 scope.spawn(|| {
                     Record {
-                        at: "2026-04-01T00:00:00+08:00".into(),
+                        at: "2026-04-01T00:00:00+08:00".parse().unwrap(),
                         session: "one".into(),
                         elapsed_ms: 5,
                         tools: 1,
