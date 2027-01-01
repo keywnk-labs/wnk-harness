@@ -3,7 +3,9 @@
 use super::{Error, Server, Tool, skills::Manifests, trust::Secrets};
 use crate::tools::{OUTPUT_CHAR_CAP, ToolOutcome, truncate_head_tail};
 use rmcp::{
-    model::{GetPromptRequestParams, PaginatedRequestParams, ReadResourceRequestParams, ServerCapabilities},
+    model::{
+        GetPromptRequestParams, PaginatedRequestParams, ReadResourceRequestParams, ResourceContents, ServerCapabilities,
+    },
     service::ServiceError,
 };
 use serde_json::{Map, Value, json};
@@ -222,7 +224,8 @@ pub(super) async fn run(
         Operation::ResourceTemplates => json!(service.list_resource_templates(page()?).await.map_err(fail)?),
         Operation::ResourcesRead => {
             let params = ReadResourceRequestParams::new(required(args, "uri")?);
-            json!(service.read_resource(params).await.map_err(fail)?)
+            let read = service.read_resource(params).await.map_err(fail)?;
+            return Ok(said(document(read.contents, image), secrets));
         }
         Operation::SkillsList => {
             let mut result = service.list_skills(page()?).await.map_err(fail)?;
@@ -237,7 +240,7 @@ pub(super) async fn run(
             let uri = required(args, "uri")?;
             let skill = super::skills::get(service, uri, secrets, false, manifests).await?;
             let resource = if args.contains_key("resource") { required(args, "resource")? } else { uri };
-            super::skills::read(service, &skill, resource, secrets).await?
+            return Ok(said(super::skills::read(service, &skill, resource, secrets).await?, secrets));
         }
         Operation::DirectoryRead => {
             let mut params = rmcp::model::ReadResourceDirectoryRequestParams::new(required(args, "uri")?);
@@ -269,5 +272,25 @@ pub(super) async fn run(
         }
     };
     clean(&mut data, image);
-    Ok(ToolOutcome { output: truncate_head_tail(&secrets.clean(&data.to_string()), OUTPUT_CHAR_CAP), failed: false })
+    Ok(said(data.to_string(), secrets))
+}
+
+fn said(text: String, secrets: &Secrets) -> ToolOutcome {
+    ToolOutcome { output: truncate_head_tail(&secrets.clean(&text), OUTPUT_CHAR_CAP), failed: false }
+}
+
+/// What was read, as the text it is, each part under its address. A document inside JSON is one
+/// line of escapes: it takes more of the window, and a cut leaves no valid JSON anyway.
+fn document(contents: Vec<ResourceContents>, image: &mut Image) -> String {
+    let mut parts = Vec::new();
+    for content in contents {
+        parts.push(match content {
+            ResourceContents::TextResourceContents { uri, text, .. } => format!("{uri}\n\n{text}"),
+            ResourceContents::BlobResourceContents { uri, mime_type, blob, .. } => {
+                format!("{uri}\n\n{}", image.take_block(mime_type.as_deref().unwrap_or(""), &blob))
+            }
+            _ => "[unknown content omitted]".to_owned(),
+        });
+    }
+    parts.join("\n\n")
 }

@@ -576,7 +576,8 @@ fn resource_operations_are_lazy_filtered_and_redacted() {
     assert!(page.output.contains("docs://one") && page.output.contains("p2"));
     assert!(matches!(conn.call("resources/read", &json!({}), &cancel), Err(Error::Format { .. })));
     let result = conn.call("resources/read", &json!({"uri":"docs://two"}), &cancel).unwrap();
-    assert!(result.output.contains("docs://two") && result.output.contains("hello"));
+    // The text is as the server gave it, under its address, and not a string inside JSON.
+    assert!(result.output.starts_with("docs://two\n\nhello [redacted]\n\ndocs://raw\n\n[binary"), "{}", result.output);
     assert!(!result.output.contains("example-secret") && !result.output.contains("c2VjcmV0"));
     drop(conn);
     let conn = open(&settings("resources"), dir.path()).unwrap();
@@ -776,7 +777,8 @@ fn remote_skills_are_read_on_demand_and_verified() {
     assert!(conn.call("skills/list", &json!({}), &cancel).unwrap().output.contains("review"));
     assert!(conn.call("skills/get", &uri, &cancel).unwrap().output.contains("sha256:"));
     assert!(!std::fs::read_to_string(dir.path().join("trace")).unwrap().contains("resources/read"));
-    assert!(conn.call("skills/read", &uri, &cancel).unwrap().output.contains("Read guide.txt"));
+    let entry = conn.call("skills/read", &uri, &cancel).unwrap().output;
+    assert_eq!(entry, format!("{SKILL_URI} (size and digest verified)\n\n{SKILL_TEXT}"));
     let support = json!({"uri":SKILL_URI,"resource":"guide.txt"});
     assert!(conn.call("skills/read", &support, &cancel).unwrap().output.contains("notes"));
     assert!(

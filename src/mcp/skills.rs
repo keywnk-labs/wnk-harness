@@ -1,7 +1,6 @@
 //! Keep remote skills scoped to their server. No files are installed or executed.
 use super::{Error, client::Service, operations::failure, trust::Secrets};
 use rmcp::model::{GetSkillRequestParams, ReadResourceRequestParams, ResourceContents, Skill, SkillResources};
-use serde_json::{Value, json};
 use std::sync::Arc;
 
 fn invalid(reason: &str) -> Error {
@@ -31,7 +30,9 @@ pub(super) async fn get(
     Ok(skill)
 }
 
-pub(super) async fn read(service: &Service, skill: &Skill, uri: &str, secrets: &Secrets) -> Result<Value, Error> {
+/// A file of a skill, as the text it is, under a line that says what was read and how far it
+/// was checked.
+pub(super) async fn read(service: &Service, skill: &Skill, uri: &str, secrets: &Secrets) -> Result<String, Error> {
     let resolved = url::Url::parse(&skill.uri).and_then(|root| root.join(uri)).ok();
     let uri = resolved.as_ref().map_or(uri, |url| url.as_str());
     let entry = match &skill.resources {
@@ -51,5 +52,6 @@ pub(super) async fn read(service: &Service, skill: &Skill, uri: &str, secrets: &
     if let Some(entry) = entry {
         entry.verify(text.as_bytes()).map_err(|_| invalid("resource size or digest mismatch"))?;
     }
-    Ok(json!({"uri":uri,"text":text,"verified":entry.is_some()}))
+    let checked = if entry.is_some() { "size and digest verified" } else { "no digest to verify" };
+    Ok(format!("{uri} ({checked})\n\n{text}"))
 }
