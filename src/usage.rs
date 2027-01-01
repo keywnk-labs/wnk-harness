@@ -1,7 +1,7 @@
 //! Per-request measurements for hosts that need a cost ledger, including requests without usage.
 //! Use [`Engine::with_usage_observer`] on a clone for one turn. Do not also sum [`crate::Event::Usage`].
 
-use crate::llm::client::{InterruptedUsage, StepResponse};
+use crate::llm::client::StepResponse;
 use crate::llm::models::{Price, ResolvedModel};
 use crate::{Engine, UsageKind};
 use serde::{Deserialize, Serialize};
@@ -40,7 +40,7 @@ impl From<&StepResponse> for Tokens {
     }
 }
 
-/// One transport attempt. No prompts, URLs, headers or response content are retained.
+/// One completed request. No prompts, URLs, headers or response content are retained.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attempt {
     pub model: String,
@@ -48,30 +48,25 @@ pub struct Attempt {
     pub window: u64,
     pub price: Option<Price>,
     pub tokens: Tokens,
-    pub failed: bool,
 }
 
 impl Engine {
-    /// Observe each completion, including retries, delegated work and manual compactions.
-    /// Called synchronously, even for a cancelled request. The observer should return promptly.
+    /// Observe each completed request, including delegated work and manual compactions.
+    /// A request that failed reported no usage and is not observed.
+    /// Called synchronously. The observer should return promptly.
     pub fn with_usage_observer(mut self, observe: impl Fn(Attempt) + Send + Sync + 'static) -> Self {
         self.observe = Some(Arc::new(observe));
         self
     }
 
-    pub(crate) fn record_attempt(&self, model: &ResolvedModel, kind: UsageKind, result: &anyhow::Result<StepResponse>) {
+    pub(crate) fn record_attempt(&self, model: &ResolvedModel, kind: UsageKind, reply: &StepResponse) {
         let Some(observe) = &self.observe else { return };
-        let tokens = match result {
-            Ok(reply) => Tokens::from(reply),
-            Err(err) => err.downcast_ref::<InterruptedUsage>().map(|e| e.tokens).unwrap_or_default(),
-        };
         observe(Attempt {
             model: model.key.clone(),
             kind,
             window: model.context_window,
             price: model.price,
-            tokens,
-            failed: result.is_err(),
+            tokens: reply.into(),
         });
     }
 }

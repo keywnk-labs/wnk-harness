@@ -278,9 +278,11 @@ pub(super) fn run_turn(
                         events(Event::Text(if begins { apart(&piece, said_text_earlier) } else { piece }));
                     }
                 });
-            engine.record_attempt(&model, kind, &answered);
             let error = match answered {
-                Ok(response) => break response,
+                Ok(response) => {
+                    engine.record_attempt(&model, kind, &response);
+                    break response;
+                }
                 Err(error) if client::window_exceeded(&error) && !shared.is_stopped() => error,
                 Err(error) => return Err(error),
             };

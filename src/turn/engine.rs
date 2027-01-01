@@ -446,7 +446,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn meter_observes_retry_child_and_manual_summary_once_each() {
+    fn meter_observes_each_completed_request_of_a_turn_its_child_and_a_manual_summary() {
         use crate::UsageKind::{Compaction, Conversation, Subagent};
         let reply = answer(json!({"content":"done"}), "stop").replace(
             "data: [DONE]",
@@ -470,13 +470,13 @@ pub(crate) mod tests {
         let Event::Started { session, .. } = &events[0] else { panic!("{events:?}") };
         engine.compact(session, None, &crate::Cancel::new()).unwrap();
         let records: Vec<_> = rx.try_iter().collect();
+        // The request that the server refused reported nothing to count.
         assert_eq!(
             records.iter().map(|r| r.kind).collect::<Vec<_>>(),
-            [Conversation, Conversation, Subagent, Conversation, Compaction]
+            [Conversation, Subagent, Conversation, Compaction]
         );
-        assert!(records[0].failed);
-        assert_eq!(records[1].tokens.total, None);
-        assert_eq!(records[2].tokens.cost(records[2].price.unwrap()), Some(160));
+        assert_eq!(records[0].tokens.total, None);
+        assert_eq!(records[1].tokens.cost(records[1].price.unwrap()), Some(160));
     }
 
     #[test]

@@ -155,11 +155,11 @@ impl Engine {
         body.fields.insert("max_tokens".into(), json!(limit));
         ensure!(!cancel.is_cancelled(), "Stopped");
         let response = self.transport.stream_chat(model, &body, 0, cancel, &mut |_| {});
-        self.record_attempt(model, crate::UsageKind::Compaction, &response);
         ensure!(!cancel.is_cancelled(), "Stopped");
         // Even a discarded summary costs tokens. Its separate request does not
         // measure the conversation's current context.
         if let Ok(reply) = &response {
+            self.record_attempt(model, crate::UsageKind::Compaction, reply);
             runner::report_usage(reply, events, crate::UsageKind::Compaction);
         }
         let written = match response {

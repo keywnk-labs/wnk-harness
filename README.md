@@ -95,8 +95,9 @@ Use `/usage` or `/cost` for the current conversation. `/context` shows the last 
 and `/usage all` cover all conversations. Run `wnk-harness --usage [scope]` offline, optionally with `--resume ID`.
 
 The CLI appends one record per turn or manual compaction to `usage/YYYY-MM.jsonl` under its home, using the local
-date when it ends. Records include the thread ID, duration, tool count and model attempts with prices, including
-retries, summaries and delegated work. They exclude prompts, replies and credentials. Historical totals survive
+date when it ends. Records include the thread ID, duration, tool count and each completed model request with its price,
+including summaries and delegated work. A request that failed reported no usage and is not recorded.
+They exclude prompts, replies and credentials. Historical totals survive
 thread cleanup. Forks start at zero. Earlier transcripts have no usage records. Rust hosts can collect the same
 measurements with `Engine::with_usage_observer` on a clone for each turn.
 

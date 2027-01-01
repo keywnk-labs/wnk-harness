@@ -17,7 +17,7 @@ This repository builds one Rust package with the `wnk_harness` library and the `
   [ShellRunner](src/tools/shell.rs) lets a host choose how to run commands.
 - [src/cli.rs](src/cli.rs) and [src/main.rs](src/main.rs) implement the terminal client.
   [Input](src/cli/input.rs) owns terminal lines and matches approval replies to visible requests.
-  [Usage](src/usage.rs) measures model attempts. The [CLI ledger](src/cli/usage.rs) stores counts and prices only.
+  [Usage](src/usage.rs) measures completed model requests. The [CLI ledger](src/cli/usage.rs) stores counts and prices only.
 - [Skills](src/skills.rs) reads trusted skill directories. The [CLI](src/cli/skills.rs) selects the roots.
   [src/lang.rs](src/lang.rs) supplies English and Traditional Chinese messages.
 

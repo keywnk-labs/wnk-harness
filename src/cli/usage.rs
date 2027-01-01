@@ -97,7 +97,7 @@ impl Meter {
 }
 
 fn context(requests: &[Attempt]) -> Option<String> {
-    let last = requests.iter().rev().find(|r| r.kind == UsageKind::Conversation && !r.failed)?;
+    let last = requests.iter().rev().find(|r| r.kind == UsageKind::Conversation)?;
     let tokens = last.tokens.total?;
     let window = last.window.max(1);
     let percent = 100.0 * tokens as f64 / window as f64;
@@ -295,7 +295,6 @@ mod tests {
             window: 1000,
             price: Some(Price { input: 100, output: 200, cached: Some(20) }),
             tokens: Tokens { input: Some(100), output: Some(50), cached: Some(10), total: Some(150) },
-            failed: false,
         }
     }
 

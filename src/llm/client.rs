@@ -278,7 +278,7 @@ pub fn stream_chat(
     if !(200..300).contains(&status) {
         let mut raw = String::new();
         let _ = response.body_mut().as_reader().take(16 * 1024).read_to_string(&mut raw);
-        return Err(completion_error(&url, status, &raw));
+        bail!("{}", format_http_error(&url, status, &raw));
     }
 
     let reader = BufReader::new(response.into_body().into_reader());
@@ -304,71 +304,13 @@ const PLAIN_MAX: usize = 1024 * 1024;
 /// JSON object and no stream is read as what it says, and one that ends
 /// before the server said it was over is an error, not the whole answer.
 fn read_stream(
-    reader: impl BufRead,
+    mut reader: impl BufRead,
     step: usize,
     cancel: &Cancel,
     url: &str,
     mut on_delta: impl FnMut(StreamDelta),
 ) -> anyhow::Result<StepResponse> {
     let mut parser = StreamParser::new(step);
-    let received = receive(reader, &mut parser, cancel, url, &mut on_delta);
-    let mut tail = Vec::new();
-    let result = parser.finish(&mut tail);
-    received
-        .and_then(|()| {
-            for delta in tail {
-                check_running(cancel)?;
-                on_delta(delta);
-            }
-            check_running(cancel)
-        })
-        .map_err(|error| with_usage(error, (&result).into()))?;
-    Ok(result)
-}
-
-/// Preserve the last counters when a stream fails after reporting usage.
-#[derive(Debug)]
-pub(crate) struct InterruptedUsage {
-    pub tokens: Tokens,
-    error: anyhow::Error,
-}
-
-impl std::fmt::Display for InterruptedUsage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:#}", self.error)
-    }
-}
-
-impl std::error::Error for InterruptedUsage {}
-
-fn with_usage(error: anyhow::Error, tokens: Tokens) -> anyhow::Error {
-    if tokens == Tokens::default() { error } else { anyhow::Error::new(InterruptedUsage { tokens, error }) }
-}
-
-fn completion_error(url: &str, status: u16, raw: &str) -> anyhow::Error {
-    let error = anyhow::anyhow!("{}", format_http_error(url, status, raw));
-    let tokens = serde_json::from_str::<Value>(raw).ok().map(|reply| usage(&reply["usage"])).unwrap_or_default();
-    with_usage(error, tokens)
-}
-
-fn usage(value: &Value) -> Tokens {
-    let input = value["prompt_tokens"].as_u64();
-    let output = value["completion_tokens"].as_u64();
-    Tokens {
-        total: value["total_tokens"].as_u64().or_else(|| input.map(|p| p.saturating_add(output.unwrap_or_default()))),
-        input,
-        output,
-        cached: value["prompt_tokens_details"]["cached_tokens"].as_u64(),
-    }
-}
-
-fn receive(
-    mut reader: impl BufRead,
-    parser: &mut StreamParser,
-    cancel: &Cancel,
-    url: &str,
-    mut on_delta: impl FnMut(StreamDelta),
-) -> anyhow::Result<()> {
     let (mut line, mut plain, mut read) = (Vec::new(), Vec::new(), 0usize);
     let mut emit = |deltas: Vec<StreamDelta>| -> anyhow::Result<()> {
         for delta in deltas {
@@ -409,7 +351,6 @@ fn receive(
     if !parser.saw_data {
         // No stream: a server that answers with one object, or says what is wrong with status 200.
         let said: Value = serde_json::from_slice(&plain).unwrap_or(Value::Null);
-        parser.tokens = usage(&said["usage"]);
         if let Some(error) = said.get("error") {
             bail!("{url}: {}", error["message"].as_str().map_or_else(|| error.to_string(), str::to_string));
         }
@@ -418,6 +359,7 @@ fn receive(
         };
         let whole = json!({
             "choices": [{"delta": choice["message"], "finish_reason": choice["finish_reason"]}],
+            "usage": said["usage"],
         });
         let mut deltas = Vec::new();
         parser.feed_line(&format!("data: {whole}"), &mut deltas)?;
@@ -425,7 +367,22 @@ fn receive(
     } else if !over && !parser.finished {
         bail!("{url}: the server ended the answer early");
     }
-    Ok(())
+    let mut tail = Vec::new();
+    let result = parser.finish(&mut tail);
+    emit(tail)?;
+    check_running(cancel)?;
+    Ok(result)
+}
+
+fn usage(value: &Value) -> Tokens {
+    let input = value["prompt_tokens"].as_u64();
+    let output = value["completion_tokens"].as_u64();
+    Tokens {
+        total: value["total_tokens"].as_u64().or_else(|| input.map(|p| p.saturating_add(output.unwrap_or_default()))),
+        input,
+        output,
+        cached: value["prompt_tokens_details"]["cached_tokens"].as_u64(),
+    }
 }
 
 /// Turn an HTTP error body (such as vLLM's 400 JSON error) into a concise,
@@ -630,15 +587,15 @@ impl StreamParser {
         };
         let chunk: Value = parsed.context(malformed)?;
         ensure!(chunk.is_object(), malformed);
+        if let Some(err) = chunk.get("error") {
+            let msg = err["message"].as_str().unwrap_or("stream error from server");
+            bail!("{msg}");
+        }
         if let Some(value) = chunk.get("usage").filter(|u| u.is_object()) {
             let tokens = usage(value);
             if tokens != Tokens::default() {
                 self.tokens = tokens;
             }
-        }
-        if let Some(err) = chunk.get("error") {
-            let msg = err["message"].as_str().unwrap_or("stream error from server");
-            bail!("{msg}");
         }
         let Some(choices) = chunk["choices"].as_array() else {
             ensure!(chunk["choices"].is_null(), malformed);
@@ -732,31 +689,6 @@ impl StreamParser {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn plain_errors_keep_reported_usage_and_the_context_retry_signal() {
-        let raw =
-            r#"{"error":{"message":"context_length_exceeded"},"usage":{"prompt_tokens":17,"completion_tokens":2}}"#;
-        for err in [stream(raw).unwrap_err(), completion_error("http://x", 400, raw)] {
-            assert!(window_exceeded(&err));
-            let tokens = err.downcast_ref::<InterruptedUsage>().unwrap().tokens;
-            assert_eq!((tokens.total, tokens.input, tokens.output), (Some(19), Some(17), Some(2)));
-        }
-        let partial = stream("data: {\"usage\":{\"completion_tokens\":2}}\n").unwrap_err();
-        assert_eq!(partial.downcast_ref::<InterruptedUsage>().unwrap().tokens.output, Some(2));
-        assert!(completion_error("http://x", 500, "down").downcast_ref::<InterruptedUsage>().is_none());
-    }
-
-    #[test]
-    fn a_failed_stream_retains_only_its_latest_usage_report() {
-        let err = stream(concat!(
-            "data: {\"usage\":{\"total_tokens\":5}}\n",
-            "data: {\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2},\"error\":{\"message\":\"lost\"}}\n"
-        ))
-        .unwrap_err();
-        assert!(err.to_string().contains("lost"));
-        assert_eq!(err.downcast_ref::<InterruptedUsage>().unwrap().tokens.total, Some(12));
-    }
 
     fn stream(body: &str) -> anyhow::Result<StepResponse> {
         read_stream(std::io::Cursor::new(body.as_bytes().to_vec()), 1, &Cancel::default(), "http://x", |_| {})
