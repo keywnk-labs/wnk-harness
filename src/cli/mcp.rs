@@ -1,13 +1,21 @@
 //! A CLI session keeps enable/disable choices, never a live server. Read the files again on each turn.
 
-use super::{Options, input::Connecting};
-use crate::mcp::{Config, Connection, Error, Launch, Server, Trust};
-use anyhow::{Context, ensure};
 mod commands;
 pub use commands::Operation;
 
+use super::{Options, input::Connecting};
+use crate::mcp::{Config, Connection, Error, Launch, Server, Trust};
+use anyhow::{Context, ensure};
 use std::collections::BTreeMap;
 use std::io::Write;
+
+fn summary(connection: &Connection) -> String {
+    let count = match connection.tools().len() {
+        1 => tr!("1 tool", "1 個工具").to_owned(),
+        n => trf!("{n} tools", "{n} 個工具"),
+    };
+    format!("{count} · {}", connection.version())
+}
 
 #[derive(Default)]
 pub(super) struct Session {
@@ -117,9 +125,7 @@ impl Session {
         for (name, result) in results {
             match result {
                 Ok(connection) => {
-                    let n = connection.tools().len();
-                    let version = connection.version();
-                    let message = trf!("{n} tools · {version}", "{n} 個工具 · {version}");
+                    let message = summary(&connection);
                     if only.is_none() {
                         writeln!(notes, "[MCP {name} · {message}]")?;
                     }

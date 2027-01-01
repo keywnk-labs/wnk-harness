@@ -76,12 +76,7 @@ impl Session {
             ensure!(!connections.is_empty(), "No available MCP servers");
             let mut lines = Vec::new();
             for connection in connections {
-                lines.push(format!(
-                    "{} · {} · {} tools",
-                    connection.name(),
-                    connection.version(),
-                    connection.tools().len()
-                ));
+                lines.push(format!("{} · {}", connection.name(), super::summary(&connection)));
                 if matches!(op, Operation::Tools(_)) {
                     for tool in connection.tools() {
                         lines.push(format!("  {}  {}", tool.name, tool.description.replace(['\n', '\t'], " ")));
