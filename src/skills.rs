@@ -96,7 +96,14 @@ fn text(reader: impl Read) -> anyhow::Result<String> {
 
 fn header(dir: &Dir) -> anyhow::Result<(Header, BufReader<File>)> {
     let mut reader = BufReader::new(dir.open("SKILL.md")?);
-    let mut start = (&mut reader).take(HEADER_BYTES);
+    let mut header: Header = frontmatter(&mut reader)?;
+    header.description = header.description.split_whitespace().collect::<Vec<_>>().join(" ");
+    ensure!((1..=1024).contains(&header.description.chars().count()), "Expected a description of 1 to 1024 characters");
+    Ok((header, reader))
+}
+
+pub(crate) fn frontmatter<T: serde::de::DeserializeOwned>(reader: impl BufRead) -> anyhow::Result<T> {
+    let mut start = reader.take(HEADER_BYTES);
     let mut line = String::new();
     start.read_line(&mut line)?;
     ensure!(line.trim_start_matches('\u{feff}').trim_end() == "---", "Expected YAML front matter");
@@ -109,10 +116,7 @@ fn header(dir: &Dir) -> anyhow::Result<(Header, BufReader<File>)> {
         }
         yaml.push_str(&line);
     }
-    let mut header: Header = yaml_serde::from_str(&yaml).context("Invalid skill metadata")?;
-    header.description = header.description.split_whitespace().collect::<Vec<_>>().join(" ");
-    ensure!((1..=1024).contains(&header.description.chars().count()), "Expected a description of 1 to 1024 characters");
-    Ok((header, reader))
+    yaml_serde::from_str(&yaml).context("Invalid skill metadata")
 }
 
 fn valid_name(name: &str) -> bool {

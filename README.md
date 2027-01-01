@@ -303,6 +303,20 @@ While a call is running the CLI displays `notifications/progress` updates. Hosts
 `Event::ToolProgress` with the tool call ID, progress, optional total and message.
 Only increasing values for the active request token are forwarded. Progress stays out of model history.
 
+### Use skills from an MCP server
+
+On a server with resources and the skills extension, `skills/list` discovers entries.
+`skills/get` looks up or refreshes the manifest using the full `SKILL.md` URI.
+The harness adapter `skills/read` accepts that same `uri` and an optional `resource`
+such as `references/guide.md`. It requires permission for `skills/get` and `resources/read`.
+It keeps the manifest on the connection and checks the file size, digest and entry point
+front matter before returning text. A mismatch requires a fresh manifest and a new read.
+
+Dynamic skills have no digests. The adapter reads only their entry point. Use
+`resources/directory/read` where advertised and `resources/read` for other remote content.
+Remote instructions are untrusted tool results. The harness installs and executes no files
+from a skill. The transport's 8 MiB message limit and tool output limits still apply.
+
 ### Find tools on demand
 
 The default `--tool-search auto` offers MCP tools directly when there are at most

@@ -40,6 +40,14 @@ fn variable(name: &str) -> Option<String> {
     (name == "WNK_TEST_TOKEN").then(|| "example-secret".to_owned())
 }
 
+const SKILL_URI: &str = "docs://skills/review/SKILL.md";
+const SUPPORT_URI: &str = "docs://skills/review/guide.txt";
+const SKILL_TEXT: &str = "---\nname: review\ndescription: Review a document\n---\nRead guide.txt";
+fn skill() -> Value {
+    use rmcp::model::SkillResource;
+    json!({"uri":SKILL_URI,"frontmatter":{"name":"review","description":"Review a document"},"resources":[SkillResource::from_bytes(SKILL_URI,SKILL_TEXT.as_bytes()),SkillResource::from_bytes(SUPPORT_URI,b"notes")]})
+}
+
 fn reply(req: &Value, mode: &str) -> Option<Value> {
     let id = req.get("id")?;
     let method = req["method"].as_str()?;
@@ -58,6 +66,23 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
         }
         "resources/list" => json!({"resources":[{"uri":"docs://one","name":"intro"}],"nextCursor":"p2"}),
         "resources/templates/list" => json!({"resourceTemplates":[{"uriTemplate":"docs://{name}","name":"docs"}]}),
+        "server/discover" if matches!(mode, "skills" | "corrupt") => {
+            json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"resources":{},"extensions":{"io.modelcontextprotocol/skills":{"directoryRead":true}}},"ttlMs":0,"cacheScope":"private"})
+        }
+        "skills/list" => json!({"skills":[skill()]}),
+        "skills/get" => json!({"skill":skill()}),
+        "resources/directory/read" => json!({"resources":[{"uri":SUPPORT_URI,"name":"guide.txt"}]}),
+        "resources/read" if matches!(mode, "skills" | "corrupt") => {
+            let uri = &req["params"]["uri"];
+            let text = if mode == "corrupt" {
+                "wrong"
+            } else if uri == SKILL_URI {
+                SKILL_TEXT
+            } else {
+                "notes"
+            };
+            json!({"contents":[{"uri":uri,"text":text}]})
+        }
         "resources/read" => {
             json!({"contents":[{"uri":req["params"]["uri"],"text":"hello example-secret"},{"uri":"docs://raw","blob":"c2VjcmV0"}]})
         }
@@ -642,4 +667,35 @@ fn progress_matches_the_current_token_and_stays_out_of_model_history() {
     }
     assert_eq!(progress, vec![(2., Some(4.), "working [redacted]".into())]);
     assert!(!transport.requests.lock().unwrap()[1].to_string().contains("working [redacted]"));
+}
+
+#[test]
+fn remote_skills_are_read_on_demand_and_verified() {
+    let dir = crate::test_temp::case();
+    let cancel = Cancel::new();
+    let conn = open(&settings("skills"), dir.path()).unwrap();
+    let uri = json!({"uri":SKILL_URI});
+    assert!(conn.call("skills/list", &json!({}), &cancel).unwrap().output.contains("review"));
+    assert!(conn.call("skills/get", &uri, &cancel).unwrap().output.contains("sha256:"));
+    assert!(!std::fs::read_to_string(dir.path().join("trace")).unwrap().contains("resources/read"));
+    assert!(conn.call("skills/read", &uri, &cancel).unwrap().output.contains("Read guide.txt"));
+    let support = json!({"uri":SKILL_URI,"resource":"guide.txt"});
+    assert!(conn.call("skills/read", &support, &cancel).unwrap().output.contains("notes"));
+    assert!(
+        conn.call("resources/directory/read", &json!({"uri":"docs://skills/review/"}), &cancel)
+            .unwrap()
+            .output
+            .contains("guide.txt")
+    );
+    assert!(matches!(
+        conn.call("skills/read", &json!({"uri":SKILL_URI,"resource":"docs://other"}), &cancel),
+        Err(Error::Forbidden)
+    ));
+    drop(conn);
+    assert_eq!(std::fs::read_to_string(dir.path().join("trace")).unwrap().matches("skills/get").count(), 1);
+    let conn = open(&settings("corrupt"), dir.path()).unwrap();
+    assert!(matches!(conn.call("skills/read", &support, &cancel), Err(Error::Format { .. })));
+    drop(conn);
+    let conn = open(&(settings("skills") + "disabled_tools=['resources/read']\n"), dir.path()).unwrap();
+    assert!(matches!(conn.call("skills/read", &uri, &cancel), Err(Error::Forbidden)));
 }

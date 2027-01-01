@@ -14,13 +14,14 @@ use tokio::sync::{oneshot, watch};
 
 pub(super) struct Handler {
     plan: Arc<Authorized>,
+    pub manifests: Mutex<std::collections::HashMap<String, Arc<Skill>>>,
     current: Mutex<Option<mpsc::Sender<Notice>>>,
     waiting: watch::Sender<usize>,
 }
 
 impl Handler {
     pub fn new(plan: Arc<Authorized>) -> Self {
-        Self { plan, current: Mutex::default(), waiting: watch::channel(0).0 }
+        Self { plan, manifests: Mutex::default(), current: Mutex::default(), waiting: watch::channel(0).0 }
     }
     pub fn observe<T>(self: &Arc<Self>, inner: T) -> Observed<T> {
         Observed { inner, handler: self.clone(), token: None, last: None }
