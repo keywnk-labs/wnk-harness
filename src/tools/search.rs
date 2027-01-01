@@ -132,7 +132,9 @@ impl Browse {
                 left -= 1;
                 continue;
             }
-            if !entry.metadata().is_ok_and(|m| m.len() <= super::files::READ_MAX_BYTES) {
+            if super::sensitive_file(&entry.file_name().to_string_lossy())
+                || !entry.metadata().is_ok_and(|m| m.len() <= super::files::READ_MAX_BYTES)
+            {
                 skipped += 1;
                 continue;
             }

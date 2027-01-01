@@ -8,11 +8,14 @@
 //!
 //! What it is told at its start is where a host would otherwise say:
 //! `--home` (one folder for everything), or `--models` and `--threads` each.
-//! A tool is asked about on the terminal before it runs, unless `--yes`.
+//! The CLI applies its permission mode to each tool approval.
 
 mod hooks;
 mod input;
 mod mcp;
+mod permissions;
+pub use permissions::Mode;
+use permissions::{Decision, Grants, Policy};
 mod sessions;
 mod skills;
 mod usage;
@@ -49,6 +52,7 @@ A turn:
   -m, --model <key>      provider/model-id (default: the one of models.toml)
   -C, --cwd <dir>        the folder it works in (default: this one)
   -r, --resume <thread>  go on with a conversation (its name is printed as it starts)
+      --mode <name>      default, read-only or auto-edit
   -y, --yes              run every tool without asking
       --allow-subagent-edits  allow explicit edit-mode delegation in this run
       --hooks <file>     run trusted before/after commands from this TOML file
@@ -116,6 +120,7 @@ pub struct Options {
     pub model: Option<String>,
     pub cwd: Option<PathBuf>,
     pub resume: Option<String>,
+    pub mode: Mode,
     pub yes: bool,
     pub thinking: bool,
     pub hooks: Option<PathBuf>,
@@ -235,6 +240,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "--check" => what = What::Check,
             "--list-models" => what = What::ListModels,
             "--init" => what = What::Init,
+            "--mode" => options.mode = Mode::parse(&value("--mode")?)?,
             "-y" | "--yes" => options.yes = true,
             "--thinking" => options.thinking = true,
             "--allow-subagent-edits" => options.allow_subagent_edits = true,
@@ -270,6 +276,17 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         What::Fork(_) if options.resume.is_none() => return Err("--fork needs --resume <id>".into()),
         _ => {}
     }
+    if options.yes && options.mode != Mode::Default {
+        return Err("--yes cannot be combined with a restricted or auto-edit mode".into());
+    }
+    if options.mode.restricted()
+        && (options.hooks.is_some()
+            || options.allow_subagent_edits
+            || matches!(what, What::Local(Local::Rollback))
+            || matches!(&what, What::Mcp(op) if op.connects()))
+    {
+        return Err("this mode disables hooks, subagent edits, rollback and MCP connections".into());
+    }
     Ok(Command { options, what })
 }
 
@@ -303,6 +320,12 @@ struct Ended {
     late: Option<String>,
 }
 
+#[derive(Default)]
+struct Session {
+    mcp: mcp::Session,
+    grants: Grants,
+}
+
 struct Turn<'a> {
     engine: &'a Engine,
     options: &'a Options,
@@ -314,15 +337,25 @@ struct Turn<'a> {
 impl Turn<'_> {
     /// Run it to its end: what the model says goes to `out`, everything about the turn (its
     /// thread, its tools, what is asked) to `notes`. `keyboard`: where it is answered and
-    /// steered. Without one nobody is there, and a tool runs only with `--yes`.
+    /// steered. Without one, decisions that require a question are denied.
     fn run(
         self,
-        mcp: &mut mcp::Session,
+        session: &mut Session,
         keyboard: Option<&Keyboard>,
         out: &mut dyn Write,
         notes: &mut dyn Write,
     ) -> std::io::Result<Ended> {
         let Self { engine, options, mut request, skill } = self;
+        let Session { mcp, grants } = session;
+        let mode = options.mode;
+        let policy = Policy::new(options, mode, request.workspace.as_deref());
+        let restricted;
+        let engine = if mode.restricted() {
+            restricted = engine.clone().with_project_readers();
+            &restricted
+        } else {
+            engine
+        };
         let mut tools = match skills::prepare(options, skill, &mut request, notes) {
             Ok(tools) => tools,
             Err(error) => {
@@ -330,12 +363,16 @@ impl Turn<'_> {
                 return Ok(Ended { failed: true, ..Ended::default() });
             }
         };
-        let mut steering = Steering::new(keyboard, options.yes);
-        let connections = match mcp.discover(options, None, &mut steering, notes) {
-            Ok(connected) => connected,
-            Err(problem) => {
-                writeln!(notes, "MCP: {problem:#}")?;
-                Vec::new()
+        let mut steering = Steering::new(keyboard);
+        let connections = if mode.restricted() {
+            Vec::new()
+        } else {
+            match mcp.discover(options, None, &mut steering, notes) {
+                Ok(connected) => connected,
+                Err(problem) => {
+                    writeln!(notes, "MCP: {problem:#}")?;
+                    Vec::new()
+                }
             }
         };
         if steering.stopped {
@@ -385,14 +422,19 @@ impl Turn<'_> {
                 Event::Steered(id) => steering.applied(&id, notes)?,
                 Event::Usage(used) => meter.requests.push(used),
                 Event::Context { .. } | Event::PlanUpdated(_) | Event::ToolImage { .. } => {}
-                Event::NeedsApproval(ask) if ask.is_plan_update() => running.answer(&ask.id, true),
-                Event::NeedsApproval(ask) => {
-                    end_line(&mut said, out)?;
-                    // A turn that is over does not take an answer: nothing to do about it.
-                    if let Some(allow) = steering.approve(&ask, notes)? {
-                        running.answer(&ask.id, allow);
+                Event::NeedsApproval(ask) => match policy.decide(&ask, grants) {
+                    Decision::Allow => running.answer(&ask.id, true),
+                    Decision::Deny => running.answer(&ask.id, false),
+                    Decision::Ask { remember } => {
+                        end_line(&mut said, out)?;
+                        if let Some(reply) = steering.approve(&ask, remember, notes)? {
+                            if reply == input::Grant::Session {
+                                grants.remember(&ask);
+                            }
+                            running.answer(&ask.id, reply != input::Grant::Deny);
+                        }
                     }
-                }
+                },
                 Event::ToolCall { summary, .. } => {
                     meter.tools += 1;
                     end_line(&mut said, out)?;
@@ -459,7 +501,7 @@ fn print_local(result: anyhow::Result<String>, out: &mut dyn Write, notes: &mut 
 }
 
 /// Do what `command` says with nobody at a keyboard. A turn takes the prompt of the command
-/// line or, without one, all that `input` holds, and its tools run only with `--yes`.
+/// line or, without one, all that `input` holds. Tools requiring a prompt are declined.
 /// What it returns is how the program ends (0: all went well).
 pub fn run(
     command: Command,
@@ -501,21 +543,26 @@ struct Talk<'a> {
     keyboard: &'a Keyboard,
     /// The thread the next turn goes on with.
     resume: Option<String>,
-    mcp: mcp::Session,
+    session: Session,
 }
 
 impl Talk<'_> {
     /// Every command of the prompt is told apart here, and nowhere else.
     fn read(&mut self, line: &str, notes: &mut dyn Write) -> anyhow::Result<Typed> {
-        let Self { engine, options, keyboard, resume, mcp } = self;
+        let Self { engine, options, keyboard, resume, session } = self;
         let (command, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let args = args.trim();
         Ok(match (Local::parse(command), command) {
             (None, "/exit" | "/quit") if args.is_empty() => Typed::Exit,
             (None, "/mcp") => {
                 // Connecting can ask about a server, and can be stopped like a turn.
-                let mut steering = Steering::new(Some(keyboard), false);
-                let said = McpCommand::interactive(args).and_then(|op| mcp.command(op, options, &mut steering, notes));
+                let mut steering = Steering::new(Some(keyboard));
+                let op = McpCommand::interactive(args)?;
+                anyhow::ensure!(
+                    !options.mode.restricted() || !op.connects(),
+                    "MCP connections are disabled in this mode"
+                );
+                let said = session.mcp.command(op, options, &mut steering, notes);
                 if steering.exit { Typed::Exit } else { Typed::Said(said?) }
             }
             (None, "/skills") => {
@@ -534,6 +581,9 @@ impl Talk<'_> {
                 Typed::Said(tr!("No active turn.", "目前沒有執行中的回合。").into())
             }
             (Some(_), _) | (None, "/continue") if !args.is_empty() => anyhow::bail!("unexpected argument"),
+            (Some(Local::Rollback), _) if options.mode.restricted() => {
+                anyhow::bail!("Rollback is disabled in this mode")
+            }
             (Some(local), _) => Typed::Said(local.run(engine, resume.as_deref(), options, notes)?),
             (None, "/continue") => Typed::Ask(resume_plan(engine.threads(), resume.as_deref())?, None),
             (None, "/repo-map") => Typed::Said(repo_map(options, args)?),
@@ -570,7 +620,7 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
                 Input::Keyboard(keyboard) => Some(keyboard),
                 Input::Pipe(_) => None,
             };
-            let mut controls = Steering::new(keyboard, false);
+            let mut controls = Steering::new(keyboard);
             let result = mcp::Session::default().command(operation, &options, &mut controls, notes);
             print_local(result, out, notes)
         }
@@ -647,7 +697,7 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
                 engine
             };
             let workspace = options.workspace();
-            let mut mcp = mcp::Session::default();
+            let mut session = Session::default();
             let turn = |prompt: String, resume: Option<String>, skill| Turn {
                 engine: &engine,
                 options: &options,
@@ -672,14 +722,14 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
                         writeln!(notes, "error: nothing to ask")?;
                         return Ok(1);
                     }
-                    let ended = turn(prompt, options.resume.clone(), None).run(&mut mcp, None, out, notes)?;
+                    let ended = turn(prompt, options.resume.clone(), None).run(&mut session, None, out, notes)?;
                     return Ok(i32::from(ended.failed));
                 }
                 Input::Keyboard(keyboard) => keyboard,
             };
             if !options.prompt.is_empty() {
                 let ended = turn(options.prompt.clone(), options.resume.clone(), None).run(
-                    &mut mcp,
+                    &mut session,
                     Some(&keyboard),
                     out,
                     notes,
@@ -687,8 +737,13 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
                 return Ok(i32::from(ended.failed));
             }
             // A conversation: a turn a line, until the input ends.
-            let mut talk =
-                Talk { engine: &engine, options: &options, keyboard: &keyboard, resume: options.resume.clone(), mcp };
+            let mut talk = Talk {
+                engine: &engine,
+                options: &options,
+                keyboard: &keyboard,
+                resume: options.resume.clone(),
+                session,
+            };
             let mut late: Option<String> = None;
             loop {
                 let (prompt, skill) = if let Some(instruction) = late.take() {
@@ -719,7 +774,8 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
                         }
                     }
                 };
-                let ended = turn(prompt, talk.resume.clone(), skill).run(&mut talk.mcp, Some(&keyboard), out, notes)?;
+                let ended =
+                    turn(prompt, talk.resume.clone(), skill).run(&mut talk.session, Some(&keyboard), out, notes)?;
                 if ended.exit {
                     return Ok(0);
                 }
@@ -856,7 +912,7 @@ mod tests {
             let request = Request { prompt: "write".into(), workspace: Some(dir.join("work")), ..Request::default() };
             let (mut out, mut notes) = (Vec::new(), Vec::new());
             let turn = Turn { engine, options: &options, request, skill: None };
-            let ended = turn.run(&mut mcp::Session::default(), keyboard, &mut out, &mut notes).unwrap();
+            let ended = turn.run(&mut Session::default(), keyboard, &mut out, &mut notes).unwrap();
             (ended, String::from_utf8(out).unwrap(), String::from_utf8(notes).unwrap())
         };
 

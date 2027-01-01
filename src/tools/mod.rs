@@ -28,6 +28,16 @@ pub use self::tool::{
     AgentTool, FileWriter, ToolContext, ToolOutcome, ToolPlan, openai_schemas, resolve_path, truncate_head_tail,
 };
 
+// Shared by automatic CLI grants and recursive text search. Read individual
+// matches with explicit permission instead of returning them in a directory scan.
+pub(crate) fn sensitive_file(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(name.as_str(), "id_rsa" | "id_ed25519" | "credentials" | "credentials.json" | "models.toml" | "mcp.toml")
+        || name.ends_with(".key")
+        || name.ends_with(".pem")
+        || name.ends_with(".pfx")
+}
+
 /// File access for hosts that offer only a reader.
 pub fn read_tool() -> Box<dyn AgentTool> {
     Box::new(ReadTool)

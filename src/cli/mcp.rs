@@ -256,7 +256,7 @@ mod tests {
             let request = Request { prompt: "go".into(), workspace: Some(home.into()), ..Default::default() };
             let turn = Turn { engine: &engine, options: &options, request, skill: None };
             let mut notes = Vec::new();
-            let ended = turn.run(&mut Session::default(), keyboard.as_ref(), &mut Vec::new(), &mut notes).unwrap();
+            let ended = turn.run(&mut Default::default(), keyboard.as_ref(), &mut Vec::new(), &mut notes).unwrap();
             let text = String::from_utf8(notes).unwrap();
             assert!(!ended.failed && text.contains("MCP missing") && !text.contains("example-secret"), "{text}");
             // Nobody is asked about a server of the home settings: it is only not found.
@@ -289,12 +289,12 @@ mod tests {
         let ended = || fs::remove_file(home.join("closed")).is_ok();
         let turn = |session: &mut Session| {
             let mut notes = Vec::new();
-            let found = session.discover(&options, None, &mut Steering::new(None, false), &mut notes).unwrap();
+            let found = session.discover(&options, None, &mut Steering::new(None), &mut notes).unwrap();
             (found.len(), String::from_utf8(notes).unwrap())
         };
         let switch = |session: &mut Session, on: bool| {
             let op = Operation::Enable("demo".into(), on);
-            session.command(op, &options, &mut Steering::new(None, false), &mut Vec::new()).unwrap();
+            session.command(op, &options, &mut Steering::new(None), &mut Vec::new()).unwrap();
         };
         let mut session = Session::default();
         assert!(turn(&mut session).1.contains("MCP demo · 2 tools"));
@@ -312,7 +312,7 @@ mod tests {
         switch(&mut session, true);
         assert_eq!((turn(&mut session).0, started(), ended()), (1, 3, false));
         // A look at one server leaves the others as they are, and uses one that is connected.
-        let mut nobody = Steering::new(None, false);
+        let mut nobody = Steering::new(None);
         assert!(session.discover(&options, Some("demo"), &mut nobody, &mut Vec::new()).is_ok());
         assert_eq!((started(), ended()), (3, false));
         drop(session);
@@ -331,7 +331,7 @@ mod tests {
         let request = Request { prompt: "go".into(), workspace: Some(home.into()), ..Default::default() };
         let engine = Engine::in_folder(home);
         let turn = Turn { engine: &engine, options: &options, request, skill: None };
-        let ended = turn.run(&mut Session::default(), Some(&keyboard), &mut Vec::new(), &mut notes).unwrap();
+        let ended = turn.run(&mut Default::default(), Some(&keyboard), &mut Vec::new(), &mut notes).unwrap();
         assert!(ended.failed && ended.session.is_none());
         assert!(String::from_utf8_lossy(&notes).contains("Stopped"));
         assert_eq!(keyboard.prompt().unwrap().as_deref(), Some("next"));

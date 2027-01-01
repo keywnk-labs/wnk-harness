@@ -60,10 +60,18 @@ impl Keyboard {
     }
 }
 
-fn answer(line: &str) -> Option<bool> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Grant {
+    Once,
+    Session,
+    Deny,
+}
+
+fn answer(line: &str) -> Option<Grant> {
     match line.trim().to_ascii_lowercase().as_str() {
-        "y" | "yes" => Some(true),
-        "" | "n" | "no" => Some(false),
+        "y" | "yes" => Some(Grant::Once),
+        "a" => Some(Grant::Session),
+        "" | "n" | "no" => Some(Grant::Deny),
         _ => None,
     }
 }
@@ -102,8 +110,6 @@ impl Drop for Waiter {
 pub(super) struct Steering<'a> {
     /// `None`: nobody is there.
     keyboard: Option<&'a Keyboard>,
-    /// Every tool runs without a question.
-    yes: bool,
     /// The turn, once it runs.
     running: Option<TurnHandle>,
     /// Stops what is done for the turn before it runs.
@@ -121,10 +127,9 @@ pub(super) struct Steering<'a> {
 }
 
 impl<'a> Steering<'a> {
-    pub fn new(keyboard: Option<&'a Keyboard>, yes: bool) -> Self {
+    pub fn new(keyboard: Option<&'a Keyboard>) -> Self {
         Self {
             keyboard,
-            yes,
             running: None,
             preparing: Cancel::new(),
             start: Instant::now(),
@@ -201,22 +206,32 @@ impl<'a> Steering<'a> {
 
     /// The answer to `ask`. `None`: the turn no longer waits for one, because it was stopped
     /// or an instruction took the place of the call.
-    pub fn approve(&mut self, ask: &crate::Approval, notes: &mut dyn Write) -> io::Result<Option<bool>> {
+    pub fn approve(
+        &mut self,
+        ask: &crate::Approval,
+        remember: bool,
+        notes: &mut dyn Write,
+    ) -> io::Result<Option<Grant>> {
         if self.stopped || self.instructed() {
             return Ok(None);
         }
-        if self.yes {
-            return Ok(Some(true));
-        }
         let Some(keyboard) = self.keyboard else {
             writeln!(notes, "? {} (refused: nobody to ask; pass --yes to run tools)", ask.summary)?;
-            return Ok(Some(false));
+            return Ok(Some(Grant::Deny));
         };
         writeln!(notes, "? {}", ask.summary)?;
         for line in ask.detail.lines() {
             writeln!(notes, "    {line}")?;
         }
-        self.reply(keyboard, "  allow? [y/N] ", notes)
+        let label = if remember {
+            tr!(
+                "  allow? [y/N] or [a] same tool and path or command this session: ",
+                "  允許嗎？[y/N] 或 [a] 本次對話允許相同工具與路徑或指令："
+            )
+        } else {
+            tr!("  allow? [y/N] ", "  允許嗎？[y/N] ")
+        };
+        self.reply(keyboard, label, remember, notes)
     }
 
     /// Whether the user allows what was just shown, and wants it remembered. Only a yes that is
@@ -224,21 +239,28 @@ impl<'a> Steering<'a> {
     pub fn allow(&mut self, notes: &mut dyn Write) -> io::Result<bool> {
         let Some(keyboard) = self.keyboard.filter(|_| !self.stopped && !self.instructed()) else { return Ok(false) };
         let label = tr!("  allow and remember? [y/N] ", "  允許並記住嗎？[y/N] ");
-        Ok(self.reply(keyboard, label, notes)? == Some(true))
+        Ok(self.reply(keyboard, label, false, notes)? == Some(Grant::Once))
     }
 
     /// Ask with `label`, and take the answer that is typed once the question shows. `None`: the
     /// turn was stopped or given an instruction meanwhile.
-    fn reply(&mut self, keyboard: &Keyboard, label: &str, notes: &mut dyn Write) -> io::Result<Option<bool>> {
+    fn reply(
+        &mut self,
+        keyboard: &Keyboard,
+        label: &str,
+        remember: bool,
+        notes: &mut dyn Write,
+    ) -> io::Result<Option<Grant>> {
         let id = keyboard.asked.get() + 1;
         keyboard.asked.set(id);
         keyboard.visible.store(id, Ordering::SeqCst);
         let reply = loop {
             write!(notes, "{label}")?;
             notes.flush()?;
-            let Ok(line) = keyboard.lines.recv() else { break Some(false) };
+            let Ok(line) = keyboard.lines.recv() else { break Some(Grant::Deny) };
             let line = line?;
             match answer(&line.text) {
+                Some(Grant::Session) if !remember => writeln!(notes, "{}", tr!("Use y or n.", "請輸入 y 或 n。"))?,
                 Some(allow) if line.approval == id => break Some(allow),
                 Some(_) => writeln!(
                     notes,
@@ -396,16 +418,16 @@ mod tests {
             detail: String::new(),
             action: Action::Read(vec![]),
         };
-        let mut steering = Steering::new(Some(&keyboard), false);
+        let mut steering = Steering::new(Some(&keyboard));
         steering.start(handle.clone(), &mut Vec::new()).unwrap();
         for (approval, text) in [(0, "y"), (1, "/status"), (1, "n"), (1, "y"), (2, "yes")] {
             tx.send(Ok(Line { approval, text: text.into() })).unwrap();
         }
         drop(tx);
         let mut notes = Vec::new();
-        assert_eq!(steering.approve(&ask, &mut notes).unwrap(), Some(false));
-        assert_eq!(steering.approve(&ask, &mut notes).unwrap(), Some(true));
-        assert_eq!(steering.approve(&ask, &mut notes).unwrap(), Some(false));
+        assert_eq!(steering.approve(&ask, false, &mut notes).unwrap(), Some(Grant::Deny));
+        assert_eq!(steering.approve(&ask, false, &mut notes).unwrap(), Some(Grant::Once));
+        assert_eq!(steering.approve(&ask, false, &mut notes).unwrap(), Some(Grant::Deny));
         let notes = String::from_utf8(notes).unwrap();
         assert_eq!(notes.matches("Reply ignored").count(), 2);
         assert!(notes.contains("Running"));
@@ -423,10 +445,10 @@ mod tests {
         assert!(matches!(recv(), Event::Usage(_)));
         let Event::NeedsApproval(ask) = recv() else { panic!() };
         let keyboard = Keyboard::start(&b"/steer explain instead\n"[..]);
-        let mut steering = Steering::new(Some(&keyboard), false);
+        let mut steering = Steering::new(Some(&keyboard));
         let mut notes = Vec::new();
         steering.start(handle.clone(), &mut notes).unwrap();
-        assert_eq!(steering.approve(&ask, &mut notes).unwrap(), None);
+        assert_eq!(steering.approve(&ask, false, &mut notes).unwrap(), None);
         assert!(String::from_utf8_lossy(&notes).contains("Queued #1"));
         assert!(!String::from_utf8_lossy(&notes).contains("Applied"));
         while let Some(event) = steering.next(&rx, &mut notes).unwrap() {
@@ -453,9 +475,9 @@ mod tests {
         assert!(matches!(recv(), Event::Usage(_)));
         let Event::NeedsApproval(ask) = recv() else { panic!() };
         let keyboard = Keyboard::start(&b"/stop\nnext prompt\n"[..]);
-        let mut steering = Steering::new(Some(&keyboard), false);
+        let mut steering = Steering::new(Some(&keyboard));
         steering.start(handle, &mut Vec::new()).unwrap();
-        assert_eq!(steering.approve(&ask, &mut Vec::new()).unwrap(), None);
+        assert_eq!(steering.approve(&ask, false, &mut Vec::new()).unwrap(), None);
         assert!(steering.stopped && !steering.exit);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected));
         assert_eq!(keyboard.prompt().unwrap().as_deref(), Some("next prompt"));
@@ -466,7 +488,7 @@ mod tests {
         let (engine, request, _) = fixture();
         // Each line is typed after a while: the first during the work, the second at the question.
         let keyboard = Keyboard::start(io::BufReader::new(Late(b"explain first\n")));
-        let mut steering = Steering::new(Some(&keyboard), false);
+        let mut steering = Steering::new(Some(&keyboard));
         let mut notes = Vec::new();
         // The work goes on to its end, long enough for the line: an instruction is not a stop.
         let worked = steering.wait(&mut notes, |cancel| {
@@ -486,7 +508,7 @@ mod tests {
         {}
 
         let keyboard = Keyboard::start(io::BufReader::new(Late(b"/stop\n")));
-        let mut steering = Steering::new(Some(&keyboard), false);
+        let mut steering = Steering::new(Some(&keyboard));
         let stopped = steering.wait(&mut Vec::new(), |cancel| {
             while !cancel.is_cancelled() {
                 std::thread::sleep(Duration::from_millis(5));
@@ -519,7 +541,7 @@ mod tests {
             let handle = engine.start(request, sink);
             // The turn asks and then says nothing, and nothing is typed yet.
             let keyboard = Keyboard::start(io::BufReader::new(Late(b"/stop\n")));
-            let mut steering = Steering::new(Some(&keyboard), false);
+            let mut steering = Steering::new(Some(&keyboard));
             steering.start(handle.clone(), &mut Vec::new()).unwrap();
             let mut seen = Vec::new();
             while let Some(event) = steering.next(&received, &mut Vec::new()).unwrap() {
@@ -533,7 +555,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(100));
                 drop(sink);
             });
-            let gone = Steering::new(Some(&silent), false).next(&received, &mut Vec::new()).unwrap();
+            let gone = Steering::new(Some(&silent)).next(&received, &mut Vec::new()).unwrap();
             done.send((seen, steering.stopped, gone)).unwrap();
         });
         let (seen, stopped, gone) = finished.recv_timeout(Duration::from_secs(5)).expect("nothing ended the wait");

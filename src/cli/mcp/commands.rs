@@ -190,7 +190,7 @@ mod tests {
         let mut session = Session::default();
         let mut run = |line| {
             session
-                .command(Operation::interactive(line).unwrap(), &opts, &mut Steering::new(None, false), &mut Vec::new())
+                .command(Operation::interactive(line).unwrap(), &opts, &mut Steering::new(None), &mut Vec::new())
                 .unwrap()
         };
         assert!(run("").contains("example"));

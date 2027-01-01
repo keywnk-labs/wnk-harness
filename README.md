@@ -44,9 +44,27 @@ Run `wnk-harness` without a prompt for an interactive conversation. The CLI prin
 at the start of a turn. Use `wnk-harness --resume ID` with that ID to continue later.
 Run `wnk-harness --help` for all options.
 
-By default, the CLI asks before running tools and automatically accepts internal plan updates.
-Without an interactive terminal, it refuses calls that require confirmation. The `--yes` flag
-approves every tool call, including file changes and shell commands.
+### Choose permissions
+
+| CLI mode | Ordinary project reads | Ordinary project writes | Shell and MCP tools |
+|---|---|---|---|
+| `--mode default` | Allow | Ask | Ask |
+| `--mode read-only` | Allow | Disabled | Disabled |
+| `--mode auto-edit` | Allow | Allow | Ask |
+
+The default covers `read`, `list`, `search` and `repo_map` under the working directory.
+Writes cover `write`, `edit` and `patch`. Direct access outside it, to dot paths or common
+credential files needs a separate decision and is refused in read-only mode. Search skips
+common key and credential files. These checks apply at the tool level. They provide no OS sandbox.
+Use a trusted workspace. Tools can send file content to the configured model.
+With `--hooks` even ordinary file calls ask first. Read-only mode disables hooks, rollback,
+edit delegation and MCP connections. Internal progress updates are automatic when available.
+
+Use `y` once, or `a` when offered to allow the same native tool on the same project file
+(including different content) or the exact same shell command for this CLI session.
+Check a command's inputs each time if they can change. These grants stay in memory only.
+In a pipe, calls that need a question are refused. The separate `--yes` flag approves
+all tools, including writes and shell commands. It does not grant project MCP launch consent.
 
 Only one process can write to a conversation at a time. A second `--resume` request reports that the conversation is busy.
 Retry after the current turn ends. You can still inspect completed turns, fork one, or work in a different conversation.

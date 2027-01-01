@@ -398,7 +398,7 @@ pub(crate) mod tests {
         assert_eq!(server.0.load(Ordering::SeqCst), 2);
     }
 
-    pub(in crate::turn) fn scripted(streams: Vec<String>) -> (Engine, Arc<ScriptedTransport>, Request) {
+    pub(crate) fn scripted(streams: Vec<String>) -> (Engine, Arc<ScriptedTransport>, Request) {
         let dir = crate::test_temp::path("agent-scripted");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
@@ -424,11 +424,11 @@ pub(crate) mod tests {
         events
     }
 
-    fn answer(delta: Value, reason: &str) -> String {
+    pub(crate) fn answer(delta: Value, reason: &str) -> String {
         format!("data: {}\n\ndata: [DONE]\n", json!({"choices":[{"delta":delta,"finish_reason":reason}]}))
     }
 
-    fn tool(name: &str, args: Value) -> String {
+    pub(crate) fn tool(name: &str, args: Value) -> String {
         answer(
             json!({"tool_calls":[{"index":0,"id":"call","function":{"name":name,"arguments":args.to_string()}}]}),
             "tool_calls",
