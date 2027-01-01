@@ -282,7 +282,7 @@ async fn serve(
     mut closing: watch::Receiver<bool>,
     _alive: mpsc::Sender<Infallible>,
 ) {
-    let mut subscriptions = tokio::task::JoinSet::new();
+    let mut changes = Changes::default();
     let mut active = None;
     let discover = async {
         // The time to connect begins when its turn to start comes.
@@ -291,7 +291,7 @@ async fn serve(
             let service = active.insert(plan.negotiate().await?);
             let config = service.response_cache_config().await.with_serve_stale_on_error(false);
             service.set_response_cache_config(config).await;
-            discover_tools(service, &plan, &mut subscriptions).await
+            discover_tools(service, &plan, &mut changes).await
         };
         tokio::time::timeout(Duration::from_secs(plan.server.connect_timeout), found)
             .await
@@ -329,7 +329,7 @@ async fn serve(
                         _ = stopped(&cancel) => Err(Error::Stopped),
                         result = tokio::time::timeout(
                             Duration::from_secs(plan.server.connect_timeout),
-                            discover_tools(&service, &plan, &mut subscriptions)
+                            discover_tools(&service, &plan, &mut changes)
                         ) => result.unwrap_or(Err(Error::Timeout)),
                     };
                     // A list can be asked for again, and nothing was changed by asking. One that
@@ -378,7 +378,7 @@ async fn serve(
                 }
             }
         }
-        subscriptions.shutdown().await;
+        changes.stream.shutdown().await;
         // How long a server at an address has to end its session. A program has less: see `Pipes::close`.
         let _ = service.close_with_timeout(Duration::from_secs(2)).await;
     }
@@ -387,16 +387,28 @@ async fn serve(
     tokio::task::yield_now().await;
 }
 
+/// The most that a server has to take a subscription.
+const SUBSCRIBE_WAIT: Duration = Duration::from_secs(2);
+
+/// How a connection hears that its lists changed.
+#[derive(Default)]
+struct Changes {
+    /// The subscription, while the server keeps it. One that ended is asked for again.
+    stream: tokio::task::JoinSet<()>,
+    /// The server said that it tells of changes, and did not take the subscription.
+    refused: bool,
+}
+
 // The SDK invalidates the appropriate cached pages before routing each notification.
 // Modern peers deliver these through a subscription. Legacy peers send them directly.
-async fn listen(service: &Service, plan: &Authorized, subscriptions: &mut tokio::task::JoinSet<()>) {
+async fn listen(service: &Service, plan: &Authorized, changes: &mut Changes) {
     use rmcp::model::SubscriptionFilter;
     let Some(info) = service.peer_info() else { return };
-    if info.protocol_version != ProtocolVersion::V_2026_07_28 {
+    if changes.refused || info.protocol_version != ProtocolVersion::V_2026_07_28 {
         return;
     }
-    while subscriptions.try_join_next().is_some() {}
-    if !subscriptions.is_empty() {
+    while changes.stream.try_join_next().is_some() {}
+    if !changes.stream.is_empty() {
         return;
     }
     let caps = &info.capabilities;
@@ -407,24 +419,25 @@ async fn listen(service: &Service, plan: &Authorized, subscriptions: &mut tokio:
     if filter == SubscriptionFilter::default() {
         return;
     }
-    // Failure to acknowledge an optional subscription leaves ordinary discovery available.
-    let budget = Duration::from_millis(plan.server.connect_timeout.saturating_mul(250).min(2000));
-    if let Ok(Ok(mut stream)) = tokio::time::timeout(budget, service.listen(filter)).await {
-        let peer = service.peer().clone();
-        subscriptions.spawn(async move {
-            while let Ok(Some(_)) = stream.next().await {}
-            // The server may have changed while the stream was down.
-            peer.clear_response_cache().await;
-        });
+    // The wait is part of the time to connect, so it takes a quarter of that at most.
+    let wait = (Duration::from_secs(plan.server.connect_timeout) / 4).min(SUBSCRIBE_WAIT);
+    match tokio::time::timeout(wait, service.listen(filter)).await {
+        Ok(Ok(mut stream)) => {
+            let peer = service.peer().clone();
+            changes.stream.spawn(async move {
+                while let Ok(Some(_)) = stream.next().await {}
+                // The server may have changed while the stream was down.
+                peer.clear_response_cache().await;
+            });
+        }
+        // A subscription is optional, and the lists are still read again when their time is
+        // over. A server that did not take it is not made to keep every turn waiting for it.
+        _ => changes.refused = true,
     }
 }
 
-async fn discover_tools(
-    service: &Service,
-    plan: &Authorized,
-    subscriptions: &mut tokio::task::JoinSet<()>,
-) -> Discovery {
-    listen(service, plan, subscriptions).await;
+async fn discover_tools(service: &Service, plan: &Authorized, changes: &mut Changes) -> Discovery {
+    listen(service, plan, changes).await;
     let info = service.peer_info().ok_or_else(|| Error::Handshake("the server said nothing of itself".into()))?;
     if !ProtocolVersion::KNOWN_VERSIONS.contains(&info.protocol_version) {
         return Err(Error::Version);

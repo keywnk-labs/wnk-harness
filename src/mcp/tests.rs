@@ -99,7 +99,7 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
             assert_eq!(req["params"]["taskId"], "task-1");
             json!({"resultType":"complete"})
         }
-        "server/discover" if mode == "changes" => {
+        "server/discover" if matches!(mode, "changes" | "deaf") => {
             json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true}},"ttlMs":60000,"cacheScope":"private"})
         }
         "server/discover" if mode == "legacy" => {
@@ -227,6 +227,9 @@ fn stdio_fixture() {
                 std::thread::sleep(Duration::from_millis(10));
             }
             assert!(Path::new(other).exists(), "both requests must be sent before either can finish");
+        }
+        if mode == "deaf" && req["method"] == "subscriptions/listen" {
+            continue;
         }
         if req["method"] == "subscriptions/listen" {
             subscription = json!({"io.modelcontextprotocol/subscriptionId":req["id"]});
@@ -721,6 +724,17 @@ fn list_change_invalidates_a_fresh_page_at_the_next_turn() {
     let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
     assert_eq!(trace.matches("subscriptions/listen").count(), 1);
     assert_eq!(trace.matches("tools/list").count(), 2);
+}
+
+#[test]
+fn a_server_that_takes_no_subscription_is_asked_for_one_once() {
+    let dir = crate::test_temp::case();
+    let first = open(&settings("deaf"), dir.path()).unwrap();
+    let cancel = Cancel::new();
+    let next = first.refreshed(&cancel).unwrap().refreshed(&cancel).unwrap();
+    assert!(next.call("echo.2", &json!({}), &cancel).is_ok());
+    let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+    assert_eq!(trace.matches("subscriptions/listen").count(), 1);
 }
 
 #[test]
