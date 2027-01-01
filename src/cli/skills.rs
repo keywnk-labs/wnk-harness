@@ -25,8 +25,7 @@ fn discover(options: &Options, workspace: Option<&Path>, notes: &mut dyn Write) 
 }
 
 pub(super) fn list(options: &Options, notes: &mut dyn Write) -> anyhow::Result<String> {
-    let cwd = options.cwd.clone().or_else(|| std::env::current_dir().ok());
-    let catalog = discover(options, cwd.as_deref(), notes)?;
+    let catalog = discover(options, options.workspace().as_deref(), notes)?;
     let mut rows = catalog
         .iter()
         .map(|s| format!("{} [{}] · {}", s.name(), s.source().label(), s.description()))

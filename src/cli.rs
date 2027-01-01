@@ -242,6 +242,11 @@ impl Options {
     fn home(&self) -> PathBuf {
         self.home.clone().unwrap_or_else(default_home)
     }
+
+    /// The folder a turn works in: that of `-C`, or the one the program was started in.
+    fn workspace(&self) -> Option<PathBuf> {
+        self.cwd.clone().or_else(|| std::env::current_dir().ok())
+    }
 }
 
 pub fn engine(options: &Options) -> Engine {
@@ -376,10 +381,8 @@ fn resume_plan(store: &ThreadStore, id: Option<&str>) -> anyhow::Result<String> 
 }
 
 fn repo_map(options: &Options, query: &str) -> anyhow::Result<String> {
-    let dir = match &options.cwd {
-        Some(dir) => dir.clone(),
-        None => std::env::current_dir()?,
-    };
+    use anyhow::Context;
+    let dir = options.workspace().context("No project directory")?;
     crate::tools::repository_map(&dir, query, &crate::Cancel::new())
 }
 
@@ -560,7 +563,7 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
             } else {
                 engine
             };
-            let workspace = options.cwd.clone().or_else(|| std::env::current_dir().ok());
+            let workspace = options.workspace();
             let turn = |prompt: String, resume: Option<String>, skill| Turn {
                 engine: &engine,
                 options: &options,
