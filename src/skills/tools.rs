@@ -81,7 +81,6 @@ impl SkillTool {
                 Some(offset) => usize::try_from(offset.as_u64().context("Expected a non-negative offset")?)?,
                 None => 0,
             };
-            ensure!(offset <= self.skills.iter().len(), "Invalid skills offset");
             return Ok(self.skills.page(offset));
         }
         let skill = self.skills.get(args["name"].as_str().context("Missing skill name")?)?;
@@ -140,10 +139,7 @@ impl AgentTool for SkillTool {
         }
     }
 
-    fn execute(&self, args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
-        if ctx.cancel.is_cancelled() {
-            return ToolOutcome::failed(tr!("Stopped", "已停止"));
-        }
+    fn execute(&self, args: &Value, _: &ToolContext<'_>) -> ToolOutcome {
         match self.read(args) {
             Ok(output) => ToolOutcome { output, failed: false },
             Err(error) => ToolOutcome::failed(format!("{error}")),
@@ -198,8 +194,6 @@ mod tests {
             matches!(tools[2].describe(&args, ctx.workspace).action, Action::Tool{source, ..} if source=="wnk-harness/skills")
         );
         assert_eq!(tools[2].execute(&args, &ctx).output, "echo output");
-        ctx.cancel.cancel();
-        assert!(tools[2].execute(&args, &ctx).failed);
     }
 
     #[test]

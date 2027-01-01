@@ -1,5 +1,8 @@
 //! Trusted directories of Agent Skills. Hosts select the roots for each turn.
 //! Discovery reads YAML metadata. Instructions and supporting text are loaded on demand.
+//!
+//! What a root holds is trusted as the host trusts the root. Only the model is not: a name or a
+//! path that it gives is checked as text, and an open directory keeps the file it reads inside its skill.
 
 mod tools;
 
@@ -59,10 +62,9 @@ impl Skill {
         self.source
     }
 
-    /// Read only this skill's instructions. Reject metadata changes since discovery.
+    /// Read only this skill's instructions, as they are now.
     pub fn instructions(&self) -> anyhow::Result<String> {
-        let (header, reader) = header(&self.dir)?;
-        ensure!(header.name == self.name() && header.description == self.description(), "Skill metadata changed");
+        let (_, reader) = header(&self.dir)?;
         let body = text(reader)?;
         ensure!(!body.trim().is_empty(), "Empty skill instructions");
         Ok(body)
@@ -70,37 +72,18 @@ impl Skill {
 
     /// Read a bounded UTF-8 resource. Scripts are returned as text and never launched.
     pub fn read_file(&self, path: &str) -> anyhow::Result<String> {
-        ensure!(path.len() <= 1024 && !path.contains(['\\', ':']), "Expected a relative skill file");
         let parts: Vec<_> = path.split('/').collect();
         ensure!(
-            matches!(parts[0], "references" | "assets" | "scripts") && (2..=16).contains(&parts.len()),
+            parts.len() > 1 && matches!(parts[0], "references" | "assets" | "scripts"),
             "Use references/, assets/ or scripts/ inside the skill"
         );
+        // A backslash or a colon makes a name a path of its own on Windows.
         ensure!(
-            parts.iter().all(|p| !p.is_empty()
-                && !p.starts_with('.')
-                && !p.ends_with(['.', ' '])
-                && !p.chars().any(char::is_control)),
+            parts.iter().all(|p| !p.is_empty() && !p.starts_with('.') && !p.contains(['\\', ':'])),
             "Invalid skill file path"
         );
-        let mut dir = directory(&self.dir, parts[0])?;
-        for part in &parts[1..parts.len() - 1] {
-            dir = directory(&dir, part)?;
-        }
-        text(regular_file(&dir, parts[parts.len() - 1])?)
+        text(self.dir.open(path)?)
     }
-}
-
-fn directory(parent: &Dir, name: &str) -> anyhow::Result<Dir> {
-    ensure!(parent.symlink_metadata(name)?.is_dir(), "Expected a regular directory");
-    Ok(parent.open_dir(name)?)
-}
-
-fn regular_file(parent: &Dir, name: &str) -> anyhow::Result<File> {
-    ensure!(parent.symlink_metadata(name)?.is_file(), "Expected a regular file");
-    let file = parent.open(name)?;
-    ensure!(file.metadata()?.is_file(), "Expected a regular file");
-    Ok(file)
 }
 
 fn text(reader: impl Read) -> anyhow::Result<String> {
@@ -112,7 +95,7 @@ fn text(reader: impl Read) -> anyhow::Result<String> {
 }
 
 fn header(dir: &Dir) -> anyhow::Result<(Header, BufReader<File>)> {
-    let mut reader = BufReader::new(regular_file(dir, "SKILL.md")?);
+    let mut reader = BufReader::new(dir.open("SKILL.md")?);
     let mut start = (&mut reader).take(HEADER_BYTES);
     let mut line = String::new();
     start.read_line(&mut line)?;
@@ -128,10 +111,7 @@ fn header(dir: &Dir) -> anyhow::Result<(Header, BufReader<File>)> {
     }
     let mut header: Header = yaml_serde::from_str(&yaml).context("Invalid skill metadata")?;
     header.description = header.description.split_whitespace().collect::<Vec<_>>().join(" ");
-    ensure!(
-        (1..=1024).contains(&header.description.chars().count()) && !header.description.chars().any(char::is_control),
-        "Expected a description of 1 to 1024 characters"
-    );
+    ensure!((1..=1024).contains(&header.description.chars().count()), "Expected a description of 1 to 1024 characters");
     Ok((header, reader))
 }
 
@@ -160,28 +140,17 @@ impl Skills {
     }
 
     fn scan(&mut self, source: Source, root: &Path) -> anyhow::Result<()> {
-        let mut dir = match Dir::open_ambient_dir(root, cap_std::ambient_authority()) {
+        let folder = match source {
+            Source::Home => root.join("skills"),
+            Source::Project | Source::Shared => root.join(".agents/skills"),
+        };
+        let dir = match Dir::open_ambient_dir(folder, cap_std::ambient_authority()) {
             Ok(dir) => dir,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
         };
-        let folders: &[&str] = match source {
-            Source::Home => &["skills"],
-            Source::Project | Source::Shared => &[".agents", "skills"],
-        };
-        for name in folders {
-            match dir.symlink_metadata(name) {
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-                result => ensure!(result?.is_dir(), "Expected a regular directory for {name}"),
-            }
-            dir = dir.open_dir(name)?;
-        }
         let mut names = Vec::new();
-        for (index, entry) in dir.entries()?.enumerate() {
-            if index == 1024 {
-                self.warnings.push("Skill directory scan limit reached".into());
-                break;
-            }
+        for entry in dir.entries()? {
             let entry = entry?;
             if entry.file_type()?.is_dir()
                 && let Ok(name) = entry.file_name().into_string()
@@ -208,7 +177,7 @@ impl Skills {
         if let Some(other) = self.entries.get(name) {
             bail!("Already loaded from {}", other.source.label());
         }
-        let dir = directory(root, name)?;
+        let dir = root.open_dir(name)?;
         let (header, _) = header(&dir)?;
         ensure!(header.name == name, "Skill name must match its directory");
         self.entries.insert(name.into(), Skill { header, dir, source });
@@ -268,8 +237,9 @@ mod tests {
         assert_eq!(skill.description(), "Review a patch");
         assert_eq!(skill.source(), Source::Home);
         assert_eq!(skill.instructions().unwrap(), "Check tests.");
-        fs::write(root.join("skills/review/SKILL.md"), "---\nname: new\ndescription: test\n---\nchanged").unwrap();
-        assert!(skill.instructions().is_err());
+        // What is read is the file as it is now.
+        fs::write(root.join("skills/review/SKILL.md"), "---\nname: review\ndescription: test\n---\nchanged").unwrap();
+        assert_eq!(skill.instructions().unwrap(), "changed");
     }
 
     #[test]
