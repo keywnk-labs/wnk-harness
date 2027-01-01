@@ -1,10 +1,5 @@
 //! Poll a server-created tool task without replaying the original tool call.
-use super::{
-    Error,
-    client::Service,
-    operations::{failure, required},
-    trust::Secrets,
-};
+use super::{Error, client::Service, operations::failure, trust::Secrets};
 use rmcp::model::*;
 use serde_json::{Value, json};
 use std::{collections::HashSet, time::Duration};
@@ -30,6 +25,23 @@ async fn answer(service: &Service, requests: InputRequests) -> Result<InputRespo
     Ok(responses)
 }
 
+/// Ask the server to end a task. Its answer says only that it heard.
+pub(super) async fn cancel(service: &Service, id: &str, secrets: &Secrets) -> Result<(), Error> {
+    service.cancel_task(CancelTaskParams::new(id)).await.map_err(|e| failure(e, secrets))?;
+    Ok(())
+}
+
+/// Wait again for a task that an earlier call made.
+pub(super) async fn resume(
+    service: &Service,
+    id: &str,
+    secrets: &Secrets,
+    active: &mut Option<String>,
+) -> Result<CallToolResult, Error> {
+    *active = Some(id.to_owned());
+    follow(service, id.to_owned(), Duration::ZERO, secrets).await
+}
+
 pub(super) async fn call(
     service: &Service,
     name: String,
@@ -38,22 +50,6 @@ pub(super) async fn call(
     active: &mut Option<String>,
 ) -> Result<CallToolResult, Error> {
     let fail = |e| failure(e, secrets);
-    match name.as_str() {
-        "tasks/cancel" => {
-            let id = required(&args, "taskId")?;
-            service.cancel_task(CancelTaskParams::new(id)).await.map_err(fail)?;
-            return Ok(CallToolResult::success(vec![ContentBlock::text(
-                "Cancellation requested. The server may still be working.",
-            )]));
-        }
-        "tasks/get" => {
-            let id = required(&args, "taskId")?.to_owned();
-            *active = Some(id.clone());
-            return follow(service, id, Duration::ZERO, secrets).await;
-        }
-        _ => {}
-    }
-
     // A server with the extension may return an ordinary result or an MRTR round
     // before materializing a task. Only input_required permits a continuation.
     let mut params = CallToolRequestParams::new(name).with_arguments(args);

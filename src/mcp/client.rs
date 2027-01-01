@@ -6,7 +6,12 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
-use super::{Authorized, Error, Server, handler::Handler, trust::Secrets};
+use super::{
+    Authorized, Error, Server,
+    handler::Handler,
+    operations::{Image, Operation},
+    trust::Secrets,
+};
 use crate::{
     Cancel,
     tools::{OUTPUT_CHAR_CAP, ToolOutcome, truncate_head_tail},
@@ -27,6 +32,8 @@ pub struct Tool {
     pub name: String,
     pub description: String,
     pub schema: Value,
+    /// The method of the protocol that it stands for. None for a tool of the server itself.
+    pub(super) operation: Option<Operation>,
 }
 
 type Output = (ToolOutcome, Option<Vec<u8>>);
@@ -43,6 +50,7 @@ enum Request {
 
 struct Call {
     name: String,
+    operation: Option<Operation>,
     args: serde_json::Map<String, Value>,
     cancel: Cancel,
     reply: mpsc::Sender<Notice>,
@@ -109,13 +117,11 @@ impl Connection {
         cancel: &Cancel,
         host: &mut dyn FnMut(crate::tools::ToolEvent) -> Option<String>,
     ) -> Result<Output, Error> {
-        if !self.tools.iter().any(|t| t.name == tool) {
-            return Err(Error::Forbidden);
-        }
+        let Some(found) = self.tools.iter().find(|t| t.name == tool) else { return Err(Error::Forbidden) };
         let object = || Error::Format { what: "tool arguments", reason: "expected an object".into() };
         let args = args.as_object().ok_or_else(object)?.clone();
         let (reply, rx) = mpsc::channel();
-        let call = Call { name: tool.into(), args, cancel: cancel.clone(), reply };
+        let call = Call { name: tool.into(), operation: found.operation, args, cancel: cancel.clone(), reply };
         self.link.calls.send(Request::Invoke(call)).map_err(|_| Error::Closed)?;
         loop {
             match rx.recv().map_err(|_| Error::Call("the connection ended before an answer".into()))? {
@@ -329,7 +335,7 @@ async fn serve(
             };
             service.service().begin(call.reply.clone());
             let mut task = None;
-            let response = invoke(&service, call.name, call.args, &plan.secrets, &mut task);
+            let response = invoke(&service, call.name, call.operation, call.args, &plan.secrets, &mut task);
             let result = tokio::select! {
                 biased;
                 _ = closing.changed() => Err(Error::Stopped),
@@ -458,7 +464,7 @@ async fn catalog(service: &Service, server: &Server, secrets: &Secrets) -> Resul
             if size > CATALOG_BYTES {
                 return Err(Error::Limit);
             }
-            tools.push(Tool { name, description, schema });
+            tools.push(Tool { name, description, schema, operation: None });
         }
         let Some(next) = page.next_cursor else { return Ok(tools) };
         if !seen.insert(next.clone()) {
@@ -471,20 +477,29 @@ async fn catalog(service: &Service, server: &Server, secrets: &Secrets) -> Resul
 async fn invoke(
     service: &Service,
     name: String,
+    operation: Option<Operation>,
     args: serde_json::Map<String, Value>,
     secrets: &Secrets,
     active_task: &mut Option<String>,
 ) -> Result<Output, Error> {
-    let mut image = super::operations::Image::default();
-    if let Some(result) = super::operations::run(service, &name, &args, secrets, &mut image).await? {
-        return Ok((result, image.0));
-    }
-    let result = if service.peer_info().is_some_and(|i| i.capabilities.supports_tasks()) {
-        super::tasks::call(service, name, args, secrets, active_task).await?
-    } else {
-        let request = CallToolRequestParams::new(name).with_arguments(args);
-        service.call_tool(request).await.map_err(|error| super::operations::failure(error, secrets))?
+    let mut image = Image::default();
+    let outcome = match operation {
+        Some(operation) => super::operations::run(service, operation, &args, secrets, &mut image, active_task).await?,
+        None => {
+            let result = if service.peer_info().is_some_and(|i| i.capabilities.supports_tasks()) {
+                super::tasks::call(service, name, args, secrets, active_task).await?
+            } else {
+                let request = CallToolRequestParams::new(name).with_arguments(args);
+                service.call_tool(request).await.map_err(|error| super::operations::failure(error, secrets))?
+            };
+            render(result, secrets, &mut image)
+        }
     };
+    Ok((outcome, image.0))
+}
+
+/// The result of a tool as text. Its first picture is kept beside it.
+pub(super) fn render(result: rmcp::model::CallToolResult, secrets: &Secrets, image: &mut Image) -> ToolOutcome {
     let mut parts = Vec::new();
     for block in result.content {
         match block {
@@ -501,5 +516,5 @@ async fn invoke(
     }
     // As much as a command may say, and its end as well as its beginning: that is where a result or a failure is.
     let output = truncate_head_tail(&secrets.clean(&parts.join("\n")), OUTPUT_CHAR_CAP);
-    Ok((ToolOutcome { output, failed: result.is_error.unwrap_or(false) }, image.0))
+    ToolOutcome { output, failed: result.is_error.unwrap_or(false) }
 }
