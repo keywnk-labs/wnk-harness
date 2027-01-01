@@ -1,0 +1,196 @@
+//! All commands here work without a model. Only Test and Tools contact a server.
+
+use super::{Connecting, Options, Session, load};
+use anyhow::{bail, ensure};
+use std::io::Write;
+
+const TEMPLATE: &str = r#"# Enable only servers you have reviewed. Use environment variables for credentials.
+# Run wnk-harness --mcp-list, then wnk-harness --mcp-test docs.
+#
+# [servers.docs]
+# enabled = false
+# url = "https://example.com/mcp"
+# headers = { Authorization = "Bearer ${DOCS_TOKEN}" }
+# connect_timeout = 20
+# call_timeout = 300
+# allowed_tools = ["search"]
+# disabled_tools = ["delete"]
+#
+# [servers.local]
+# enabled = false
+# command = "my-mcp-server"
+# args = ["stdio"]
+# env = { API_KEY = "${MY_SERVICE_KEY}" }
+"#;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Operation {
+    Init,
+    List,
+    Reload,
+    Test(String),
+    Tools(Option<String>),
+    Enable(String, bool),
+}
+
+impl Operation {
+    pub(in crate::cli) fn interactive(args: &str) -> anyhow::Result<Self> {
+        let args: Vec<_> = args.split_whitespace().collect();
+        Ok(match args.as_slice() {
+            [] | ["list"] => Self::List,
+            ["reload"] => Self::Reload,
+            ["test", name] => Self::Test((*name).to_owned()),
+            ["tools"] => Self::Tools(None),
+            ["tools", name] => Self::Tools(Some((*name).to_owned())),
+            [action @ ("enable" | "disable"), name] => Self::Enable((*name).to_owned(), *action == "enable"),
+            _ => bail!("/mcp [list | reload | tools [name] | test <name> | enable <name> | disable <name>]"),
+        })
+    }
+}
+
+impl Session {
+    pub(in crate::cli) fn command(
+        &mut self,
+        op: Operation,
+        options: &Options,
+        input: &mut Connecting<'_>,
+        notes: &mut dyn Write,
+    ) -> anyhow::Result<String> {
+        if op == Operation::Init {
+            let path = options.home().join("mcp.toml");
+            std::fs::create_dir_all(options.home())?;
+            match std::fs::File::create_new(&path) {
+                Ok(mut file) => file.write_all(TEMPLATE.as_bytes())?,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => {}
+                Err(error) => return Err(error.into()),
+            }
+            return Ok(path.display().to_string());
+        }
+        if matches!(op, Operation::Test(_) | Operation::Tools(_)) {
+            let name = match &op {
+                Operation::Test(name) | Operation::Tools(Some(name)) => Some(name.as_str()),
+                _ => None,
+            };
+            let connections = self.discover(options, name, input, notes)?;
+            ensure!(!input.stopped, "MCP discovery stopped");
+            ensure!(!connections.is_empty(), "No available MCP servers");
+            let mut lines = Vec::new();
+            for connection in connections {
+                lines.push(format!(
+                    "{} · {} · {} tools",
+                    connection.name(),
+                    connection.version(),
+                    connection.tools().len()
+                ));
+                if matches!(op, Operation::Tools(_)) {
+                    for tool in connection.tools() {
+                        lines.push(format!("  {}  {}", tool.name, tool.description.replace(['\n', '\t'], " ")));
+                    }
+                }
+            }
+            return Ok(lines.join("\n"));
+        }
+        let config = load(options)?;
+        match op {
+            Operation::Reload => self.status.clear(),
+            Operation::Enable(name, enabled) => {
+                ensure!(config.servers().contains_key(&name), "Unknown MCP server");
+                self.status.remove(&name);
+                self.overrides.insert(name, enabled);
+            }
+            _ => {}
+        }
+        let mut lines = Vec::new();
+        for (name, server) in config.servers() {
+            let state =
+                if self.enabled(name, server) { tr!("enabled", "已啟用") } else { tr!("disabled", "已停用") };
+            let source = if server.from_project() { ".mcp.json" } else { "mcp.toml" };
+            let mut line = format!("{name} · {} · {state} · {source}", server.transport());
+            if let Some(last) = self.status.get(name) {
+                line.push_str(&trf!(" · last: {last}", " · 上次：{last}"));
+            }
+            lines.push(line);
+        }
+        if lines.is_empty() {
+            lines.push(
+                tr!(
+                    "No MCP servers. Run --mcp-init to create mcp.toml.",
+                    "沒有 MCP 伺服器。使用 --mcp-init 建立 mcp.toml。"
+                )
+                .into(),
+            );
+        }
+        Ok(lines.join("\n"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{parse, run};
+    use crate::mcp::{Trust, tests::settings};
+    use std::fs;
+
+    #[test]
+    fn init_and_diagnostics_do_not_need_models_or_call_tools() {
+        let dir = crate::test_temp::case();
+        let path = dir.path();
+        let home = path.to_str().unwrap();
+        let run_cmd = |flags: &[&str]| {
+            let command =
+                parse(["--home", home, "-C", home].into_iter().chain(flags.iter().copied()).map(String::from)).unwrap();
+            let (mut out, mut notes) = (Vec::new(), Vec::new());
+            let code = run(command, &mut &b""[..], &mut out, &mut notes).unwrap();
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(notes).unwrap())
+        };
+        assert_eq!(run_cmd(&["--mcp-init"]).0, 0);
+        assert!(run_cmd(&["--mcp-list"]).1.contains("No MCP servers"));
+        let config = path.join("mcp.toml");
+        fs::write(&config, settings("modern")).unwrap();
+        assert_eq!(run_cmd(&["--mcp-init"]).0, 0);
+        assert_eq!(fs::read_to_string(config).unwrap(), settings("modern"));
+        assert!(run_cmd(&["--mcp-list"]).1.contains("demo"));
+        assert_eq!(run_cmd(&["--yes", "--mcp-test", "demo"]).0, 1);
+        assert!(!path.join("trace").exists());
+        let opts = Options { home: Some(path.into()), cwd: Some(path.into()), ..Options::default() };
+        load(&opts)
+            .unwrap()
+            .authorize("demo", path, |l| Trust::at(path.join("mcp-trust.json")).remember(l).is_ok())
+            .unwrap();
+        for args in [&["--mcp-test", "demo"][..], &["--mcp-tools", "demo"], &["--mcp-tools"]] {
+            let (code, out, notes) = run_cmd(args);
+            assert_eq!(code, 0, "{notes}");
+            assert!(out.contains("2 tools"));
+            assert_eq!(out.contains("echo.2"), args[0] == "--mcp-tools");
+            assert!(!out.contains("example-secret"));
+        }
+        assert!(!fs::read_to_string(path.join("trace")).unwrap().contains("tools/call"));
+        assert!(!path.join("threads").exists());
+        assert!(parse(["--usage", "--mcp-init"].map(String::from)).is_err());
+        assert!(parse(["--mcp-test"].map(String::from)).is_err());
+        assert!(parse(["--mcp-tools", "a", "b"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn interactive_switches_are_session_only_and_project_servers_are_opt_in() {
+        let dir = crate::test_temp::case();
+        let path = dir.path();
+        fs::write(path.join(".mcp.json"), r#"{"mcpServers":{"example":{"command":"demo"}}}"#).unwrap();
+        let mut opts = Options { home: Some(path.into()), cwd: Some(path.into()), ..Options::default() };
+        assert!(load(&opts).unwrap().servers().is_empty());
+        opts.trust_project_mcp = true;
+        let mut session = Session::default();
+        let mut run = |line| {
+            session
+                .command(Operation::interactive(line).unwrap(), &opts, &mut Connecting::default(), &mut Vec::new())
+                .unwrap()
+        };
+        assert!(run("").contains("example"));
+        assert!(run("disable example").contains("disabled"));
+        assert!(run("reload").contains("disabled"));
+        assert!(run("enable example").contains("enabled"));
+        assert!(run("list").contains(".mcp.json"));
+        assert!(!path.join("mcp.toml").exists());
+        assert!(Operation::interactive("test").is_err());
+    }
+}

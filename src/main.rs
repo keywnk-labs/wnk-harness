@@ -16,7 +16,11 @@ fn main() -> ExitCode {
     let stdin = std::io::stdin();
     let terminal = stdin.is_terminal();
     let (mut out, mut notes) = (std::io::stdout(), std::io::stderr());
-    let result = if terminal && matches!(command.what, cli::What::Run | cli::What::Continue) {
+    let result = if terminal
+        && matches!(
+            command.what,
+            cli::What::Run | cli::What::Continue | cli::What::Mcp(cli::McpCommand::Test(_) | cli::McpCommand::Tools(_))
+        ) {
         cli::run_terminal(command, &mut out, &mut notes)
     } else {
         cli::run(command, &mut stdin.lock(), &mut out, &mut notes)

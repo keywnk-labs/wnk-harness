@@ -17,6 +17,8 @@ mod sessions;
 mod skills;
 mod usage;
 
+pub use mcp::Operation as McpCommand;
+
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
@@ -58,6 +60,10 @@ A turn:
       --lang <en|zh-TW>  the language of its errors and notes
 
 Instead of a turn:
+      --mcp-init         create a commented mcp.toml if missing
+      --mcp-list         list configured servers offline
+      --mcp-test <name>  connect and list tools without invoking them
+      --mcp-tools [name] show tools from one server or all enabled servers
       --skills           list available skills offline
       --usage [scope]    show usage offline (all, today, week, month, models; --resume filters)
       --repo-map [query] list project files and symbols under -C (default: here)
@@ -75,6 +81,11 @@ Instead of a turn:
   -V, --version
 
 In a conversation:
+  /mcp [list|reload]    show configured servers and last results or refresh settings
+  /mcp test <name>      verify one server
+  /mcp tools [name]     inspect the available tools
+  /mcp enable <name>    enable a server for this CLI session
+  /mcp disable <name>   disable a server for this CLI session
   /skills               list enabled skills and their sources
   /skill <name> <task>  use a skill for this task
   /usage, /cost         show this thread's usage and estimated cost
@@ -134,6 +145,7 @@ pub enum What {
     RepoMap(String),
     Usage(String),
     Skills,
+    Mcp(McpCommand),
     Local(Local),
     Continue,
     Tree,
@@ -180,7 +192,8 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "-h" | "--help" => return Ok(Command { options: Options::default(), what: What::Help }),
             "-V" | "--version" => return Ok(Command { options: Options::default(), what: What::Version }),
             "--check" | "--list-models" | "--init" | "--tree" | "--fork" | "--repo-map" | "--checkpoints"
-            | "--rollback" | "--plan" | "--continue" | "--compact" | "--usage" | "--skills"
+            | "--rollback" | "--plan" | "--continue" | "--compact" | "--usage" | "--skills" | "--mcp-test"
+            | "--mcp-list" | "--mcp-init" | "--mcp-tools"
                 if what != What::Run =>
             {
                 return Err("choose one command at a time".into());
@@ -188,6 +201,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "--repo-map" => what = What::RepoMap(String::new()),
             "--usage" => what = What::Usage(String::new()),
             "--skills" => what = What::Skills,
+            "--mcp-init" => what = What::Mcp(McpCommand::Init),
+            "--mcp-list" => what = What::Mcp(McpCommand::List),
+            "--mcp-test" => what = What::Mcp(McpCommand::Test(value("--mcp-test")?)),
+            "--mcp-tools" => what = What::Mcp(McpCommand::Tools(None)),
             "--skill" => options.skills.push(value("--skill")?),
             "--trust-project-skills" => options.trust_project_skills = true,
             "--trust-project-mcp" => options.trust_project_mcp = true,
@@ -232,7 +249,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     match &mut what {
         What::Run => options.prompt = words.join(" "),
         What::RepoMap(query) | What::Usage(query) => *query = words.join(" "),
-        What::Tree | What::Fork(_) | What::Local(_) | What::Continue | What::Skills if !words.is_empty() => {
+        What::Mcp(McpCommand::Tools(name)) if words.len() <= 1 => *name = words.pop(),
+        What::Tree | What::Fork(_) | What::Local(_) | What::Continue | What::Skills | What::Mcp(_)
+            if !words.is_empty() =>
+        {
             return Err("this command does not take a prompt".into());
         }
         What::Fork(_) if options.resume.is_none() => return Err("--fork needs --resume <id>".into()),
@@ -523,6 +543,15 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
         }
         What::RepoMap(query) => print_local(repo_map(&options, &query), out, notes),
         What::Skills => print_local(skills::list(&options, notes), out, notes),
+        What::Mcp(operation) => {
+            let keyboard = match &input {
+                Input::Keyboard(keyboard) => Some(keyboard),
+                Input::Pipe(_) => None,
+            };
+            let mut controls = input::Connecting::new(keyboard);
+            let result = mcp::Session::default().command(operation, &options, &mut controls, notes);
+            print_local(result, out, notes)
+        }
         What::Usage(scope) => {
             print_local(usage::report(&options.home(), options.resume.as_deref(), &scope), out, notes)
         }
@@ -656,6 +685,19 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
                     }
                     if matches!(line, "/exit" | "/quit") {
                         return Ok(0);
+                    }
+                    if line.split_whitespace().next() == Some("/mcp") {
+                        let mut controls = input::Connecting::new(Some(&keyboard));
+                        let result = McpCommand::interactive(&line[4..])
+                            .and_then(|op| mcp.command(op, &options, &mut controls, notes));
+                        if controls.exit {
+                            return Ok(0);
+                        }
+                        match result {
+                            Ok(message) => writeln!(notes, "{message}")?,
+                            Err(error) => writeln!(notes, "error: {error:#}")?,
+                        }
+                        continue;
                     }
                     match Typed::read(line, &engine, &options, &mut resume, notes) {
                         Ok(Typed::Ask(prompt, skill)) => (prompt, skill),

@@ -3,6 +3,9 @@
 use super::{Options, input::Connecting};
 use crate::mcp::{Config, Connection, Error, Launch, Server, Trust};
 use anyhow::{Context, ensure};
+mod commands;
+pub use commands::Operation;
+
 use std::collections::BTreeMap;
 use std::io::Write;
 
