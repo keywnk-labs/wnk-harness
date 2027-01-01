@@ -143,6 +143,8 @@ fn a_dropped_connection_does_not_repeat_a_call() {
     let dir = crate::test_temp::case();
     let conn = open(&settings("disconnect"), dir.path()).unwrap();
     assert!(matches!(conn.call("echo", &json!({}), &Cancel::new()), Err(Error::Call(_))));
+    // Nothing more is sent on a connection that ended, and that is said for what it is.
+    assert!(matches!(conn.call("echo", &json!({}), &Cancel::new()), Err(Error::Closed)));
     assert_eq!(std::fs::read_to_string(dir.path().join("trace")).unwrap().matches("tools/call").count(), 1);
 }
 

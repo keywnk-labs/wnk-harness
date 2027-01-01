@@ -239,7 +239,8 @@ env = { API_KEY = "${SERVICE_KEY}" }
 | `/mcp enable NAME` or `/mcp disable NAME` | Override the setting for this CLI session only. |
 | `/mcp reload` | Reread settings and clear previous results. Session overrides stay in effect. |
 
-Each turn reads the files again. The CLI asks about a project's servers in order, then connects in batches of up to eight.
+Each turn reads the files again. The CLI asks about a project's servers in order, then connects to all of them together
+and starts at most eight at a time.
 One unavailable server leaves the others usable. Connections close at the end of the turn.
 Use `/stop` during discovery, approval or a call. Check remote state before retrying a timed-out operation.
 The client never resends a tool call automatically.

@@ -12,11 +12,15 @@ pub(super) fn transport(
     if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .build()
-        .map_err(|error| Error::Start(error.to_string()))?;
+    // One client for every address: its settings are the same, and each server has its own headers.
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    let client = CLIENT
+        .get_or_init(|| {
+            let builder = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+            builder.retry(reqwest::retry::never()).build().map_err(|error| error.to_string())
+        })
+        .clone()
+        .map_err(Error::Start)?;
     let mut custom = std::collections::HashMap::new();
     for (key, text) in headers {
         let refused = || Error::Header(crate::util::cut(key, 64));

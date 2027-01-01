@@ -130,30 +130,14 @@ impl Session {
         if plans.is_empty() {
             return Ok(Vec::new());
         }
-        // Prompt serially, then limit concurrent server startups. Keep config order for stable tool names.
-        let results = input.wait(notes, move |cancel| {
-            let mut results = Vec::new();
-            let mut pending = plans.into_iter();
-            while pending.len() != 0 && !cancel.is_cancelled() {
-                std::thread::scope(|scope| {
-                    let handles: Vec<_> = pending
-                        .by_ref()
-                        .take(8)
-                        .map(|(name, plan)| (name, scope.spawn(move || plan.connect(cancel))))
-                        .collect();
-                    for (name, handle) in handles {
-                        let ended = |_| Err(Error::Start("the connection worker ended".into()));
-                        results.push((name, handle.join().unwrap_or_else(ended)));
-                    }
-                });
-            }
-            results
-        })?;
+        // Prompt serially, then connect together. Keep config order for stable tool names.
+        let (names, plans): (Vec<_>, Vec<_>) = plans.into_iter().unzip();
+        let results = input.wait(notes, move |cancel| crate::mcp::connect(plans, cancel))?;
         if input.stopped {
             return Ok(Vec::new());
         }
         let mut connections = Vec::new();
-        for (name, result) in results {
+        for (name, result) in names.into_iter().zip(results) {
             match result {
                 Ok(connection) => {
                     let message = summary(&connection);

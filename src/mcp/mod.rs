@@ -2,7 +2,8 @@
 //!
 //! The CLI reads settings from its home. Library hosts explicitly select every server and supply a
 //! launch policy. [Connection::into_tools] preserves the engine's normal approval flow.
-//! Discovery and calls block the caller. The transport runs on a worker with its own Tokio runtime.
+//! Discovery and calls block the caller. One worker thread with its own Tokio runtime serves
+//! every connection, so several servers connect together ([connect]).
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -43,7 +44,7 @@ mod tools;
 mod trust;
 
 const MESSAGE_BYTES: usize = 8 * 1024 * 1024;
-pub use client::{Connection, Tool};
+pub use client::{Connection, Tool, connect};
 
 pub use config::{Config, Server};
 pub use trust::{Authorized, Launch, Pending, Target, Trust};

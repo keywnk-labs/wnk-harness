@@ -1,13 +1,17 @@
-//! One worker owns a connection for one turn. Synchronous hosts need no Tokio runtime.
+//! One worker thread serves every connection of the process. Synchronous hosts need no Tokio runtime.
 //! A failed discovery never exposes a partial catalog. Tool calls are never replayed.
 
 use std::collections::HashSet;
-use std::sync::mpsc;
-use std::thread::JoinHandle;
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
 use super::{Authorized, Error, Server, trust::Secrets};
-use crate::{Cancel, tools::ToolOutcome, util::cut};
+use crate::{
+    Cancel,
+    tools::ToolOutcome,
+    util::{cut, lock},
+};
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, RoleClient,
     model::{
@@ -16,6 +20,7 @@ use rmcp::{
     service::RunningService,
 };
 use serde_json::Value;
+use tokio::sync::{Notify, Semaphore, mpsc::unbounded_channel, watch};
 
 type Service = RunningService<RoleClient, ClientConfig>;
 
@@ -33,27 +38,27 @@ struct Call {
     reply: mpsc::Sender<Result<ToolOutcome, Error>>,
 }
 
-/// Dropping the last owner closes the transport and joins its worker.
+/// A server that is connected. Closing it, or dropping it, ends the program it started and
+/// waits until that is done.
 pub struct Connection {
-    pub(super) name: String,
+    plan: Arc<Authorized>,
     version: String,
     tools: Vec<Tool>,
-    send: Option<tokio::sync::mpsc::UnboundedSender<Call>>,
-    worker: Option<JoinHandle<()>>,
+    calls: tokio::sync::mpsc::UnboundedSender<Call>,
+    closing: watch::Sender<bool>,
+    // Disconnected when its task is over: the transport is closed by then.
+    ended: Mutex<mpsc::Receiver<Infallible>>,
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.send.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        self.close();
     }
 }
 
 impl Connection {
     pub fn name(&self) -> &str {
-        &self.name
+        &self.plan.name
     }
     pub fn version(&self) -> &str {
         &self.version
@@ -64,9 +69,6 @@ impl Connection {
 
     /// Low-level operation for a host that has already obtained tool approval.
     pub fn call(&self, tool: &str, args: &Value, cancel: &Cancel) -> Result<ToolOutcome, Error> {
-        if cancel.is_cancelled() {
-            return Err(Error::Stopped);
-        }
         if !self.tools.iter().any(|t| t.name == tool) {
             return Err(Error::Forbidden);
         }
@@ -74,9 +76,41 @@ impl Connection {
         let args = args.as_object().ok_or_else(object)?.clone();
         let (reply, rx) = mpsc::channel();
         let call = Call { name: tool.into(), args, cancel: cancel.clone(), reply };
-        self.send.as_ref().ok_or(Error::Closed)?.send(call).map_err(|_| Error::Closed)?;
+        self.calls.send(call).map_err(|_| Error::Closed)?;
         rx.recv().map_err(|_| Error::Call("the connection ended before an answer".into()))?
     }
+
+    /// End it, and wait until its program is gone. A call that is under way fails as stopped.
+    pub fn close(&self) {
+        let _ = self.closing.send(true);
+        let _ = lock(&self.ended).recv();
+    }
+}
+
+/// The thread that drives every connection. It starts with the first of them and lasts as long
+/// as the process: a host connects again for each conversation, and a thread for each server
+/// would be one more to start and to end every time.
+fn worker() -> Result<&'static tokio::runtime::Handle, Error> {
+    static WORKER: OnceLock<Result<tokio::runtime::Handle, String>> = OnceLock::new();
+    let started = WORKER.get_or_init(|| {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
+        let handle = runtime.handle().clone();
+        let forever = move || runtime.block_on(std::future::pending::<()>());
+        std::thread::Builder::new().name("mcp".into()).spawn(forever).map_err(|e| e.to_string())?;
+        Ok(handle)
+    });
+    started.as_ref().map_err(|why| Error::Start(why.clone()))
+}
+
+/// Programs that start all at once slow each other past the time each has to start.
+static STARTING: Semaphore = Semaphore::const_new(8);
+
+/// Over when `cancel` is. The stop is told to this wait, which does not look for it again and again.
+async fn stopped(cancel: &Cancel) {
+    let told = Arc::new(Notify::new());
+    let tell = told.clone();
+    cancel.on_cancel(move || tell.notify_one());
+    told.notified().await
 }
 
 async fn limited<T>(
@@ -84,49 +118,59 @@ async fn limited<T>(
     seconds: u64,
     operation: impl Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
-    // The stop is told to this wait. It is not looked for again and again.
-    let stopped = std::sync::Arc::new(tokio::sync::Notify::new());
-    let tell = stopped.clone();
-    cancel.on_cancel(move || tell.notify_one());
     tokio::select! {
         biased;
-        () = stopped.notified() => Err(Error::Stopped),
+        () = stopped(cancel) => Err(Error::Stopped),
         result = tokio::time::timeout(Duration::from_secs(seconds), operation) => result.map_err(|_| Error::Timeout)?,
     }
 }
 
 type Discovery = Result<(String, Vec<Tool>), Error>;
 
-impl Authorized {
-    /// Start the approved transport, negotiate a revision and list tools, without calling any of them.
-    pub fn connect(self, cancel: &Cancel) -> Result<Connection, Error> {
-        if cancel.is_cancelled() {
-            return Err(Error::Stopped);
-        }
-        let name = self.name.clone();
-        let cancel = cancel.clone();
-        let (ready, wait) = mpsc::channel();
-        let (send, incoming) = tokio::sync::mpsc::unbounded_channel();
-        let start = |error: std::io::Error| Error::Start(error.to_string());
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(start)?;
-        let worker = std::thread::Builder::new()
-            .name(format!("mcp-{name}"))
-            .spawn(move || {
-                runtime.block_on(async move {
-                    self.serve(&cancel, ready, incoming).await;
-                    // On a cancelled startup, the transport schedules child cleanup as it drops.
-                    tokio::task::yield_now().await;
-                });
-                runtime.shutdown_timeout(Duration::from_secs(1));
-            })
-            .map_err(start)?;
-        match wait.recv().unwrap_or_else(|_| Err(Error::Start("the connection worker ended".into()))) {
-            Ok((version, tools)) => Ok(Connection { name, version, tools, send: Some(send), worker: Some(worker) }),
+/// A connection that is being made on the worker.
+struct Starting {
+    plan: Arc<Authorized>,
+    ready: mpsc::Receiver<Discovery>,
+    calls: tokio::sync::mpsc::UnboundedSender<Call>,
+    closing: watch::Sender<bool>,
+    ended: mpsc::Receiver<Infallible>,
+}
+
+impl Starting {
+    fn wait(self) -> Result<Connection, Error> {
+        let Self { plan, ready, calls, closing, ended } = self;
+        match ready.recv().unwrap_or_else(|_| Err(Error::Start("the connection ended as it began".into()))) {
+            Ok((version, tools)) => Ok(Connection { plan, version, tools, calls, closing, ended: Mutex::new(ended) }),
             Err(error) => {
-                let _ = worker.join();
+                // What it started is gone before the failure is told.
+                let _ = ended.recv();
                 Err(error)
             }
         }
+    }
+}
+
+/// Connect these servers together. Each starts its transport, negotiates a revision and lists
+/// its tools, without calling any of them. The results are in the order of the plans.
+pub fn connect(plans: Vec<Authorized>, cancel: &Cancel) -> Vec<Result<Connection, Error>> {
+    let starting: Vec<_> = plans.into_iter().map(|plan| plan.start(cancel)).collect();
+    starting.into_iter().map(|starting| starting?.wait()).collect()
+}
+
+impl Authorized {
+    /// [connect] for one server.
+    pub fn connect(self, cancel: &Cancel) -> Result<Connection, Error> {
+        self.start(cancel)?.wait()
+    }
+
+    fn start(self, cancel: &Cancel) -> Result<Starting, Error> {
+        let plan = Arc::new(self);
+        let (tell, ready) = mpsc::channel();
+        let (calls, incoming) = unbounded_channel();
+        let (closing, closed) = watch::channel(false);
+        let (alive, ended) = mpsc::channel();
+        worker()?.spawn(serve(plan.clone(), cancel.clone(), tell, incoming, closed, alive));
+        Ok(Starting { plan, ready, calls, closing, ended })
     }
 
     async fn negotiate(&self) -> Result<Service, Error> {
@@ -153,45 +197,79 @@ impl Authorized {
             _ => Error::Handshake(super::reason(error, &self.secrets)),
         })
     }
+}
 
-    async fn serve(
-        &self,
-        cancel: &Cancel,
-        ready: mpsc::Sender<Discovery>,
-        mut incoming: tokio::sync::mpsc::UnboundedReceiver<Call>,
-    ) {
-        let mut active = None;
-        let discover = async {
-            let service = active.insert(self.negotiate().await?);
+/// One connection, from its start to its end. `_alive` is dropped with it, which is how its end is seen.
+async fn serve(
+    plan: Arc<Authorized>,
+    cancel: Cancel,
+    ready: mpsc::Sender<Discovery>,
+    mut calls: tokio::sync::mpsc::UnboundedReceiver<Call>,
+    mut closing: watch::Receiver<bool>,
+    _alive: mpsc::Sender<Infallible>,
+) {
+    let mut active = None;
+    let discover = async {
+        // The time to connect begins when its turn to start comes.
+        let _turn = STARTING.acquire().await;
+        let found = async {
+            let service = active.insert(plan.negotiate().await?);
             let info =
                 service.peer_info().ok_or_else(|| Error::Handshake("the server said nothing of itself".into()))?;
             if !ProtocolVersion::KNOWN_VERSIONS.contains(&info.protocol_version) {
                 return Err(Error::Version);
             }
             let tools = if info.capabilities.tools.is_some() {
-                catalog(service, &self.server, &self.secrets).await?
+                catalog(service, &plan.server, &plan.secrets).await?
             } else {
                 Vec::new()
             };
             Ok((info.protocol_version.to_string(), tools))
         };
-        let result = limited(cancel, self.server.connect_timeout, discover).await;
-        let available = result.is_ok();
-        let listening = ready.send(result).is_ok();
-        let Some(mut service) = active else { return };
-        if available && listening {
-            while let Some(call) = incoming.recv().await {
-                let response = invoke(&service, call.name, call.args, &self.secrets);
-                let result = limited(&call.cancel, self.server.call_timeout, response).await;
-                let interrupted = matches!(result, Err(Error::Stopped | Error::Timeout));
-                let _ = call.reply.send(result);
-                if interrupted {
-                    break;
-                }
-            }
+        tokio::time::timeout(Duration::from_secs(plan.server.connect_timeout), found)
+            .await
+            .map_err(|_| Error::Timeout)?
+    };
+    let result = tokio::select! {
+        biased;
+        () = stopped(&cancel) => Err(Error::Stopped),
+        result = discover => result,
+    };
+    let available = result.is_ok();
+    let listening = ready.send(result).is_ok();
+    if let Some(mut service) = active {
+        // Nobody calls a server that gave no catalog, or whose catalog nobody waited for.
+        let mut open = available && listening;
+        while open {
+            let call = tokio::select! {
+                biased;
+                _ = closing.changed() => break,
+                call = calls.recv() => match call {
+                    Some(call) => call,
+                    None => break,
+                },
+            };
+            let response = invoke(&service, call.name, call.args, &plan.secrets);
+            let result = tokio::select! {
+                biased;
+                _ = closing.changed() => Err(Error::Stopped),
+                result = limited(&call.cancel, plan.server.call_timeout, response) => result,
+            };
+            // A server that did not answer in time, or was stopped, is not asked again.
+            open = !matches!(result, Err(Error::Stopped | Error::Timeout)) && !service.is_transport_closed();
+            let _ = call.reply.send(result);
         }
+        // A call that comes from here on was never sent, and is told so.
+        calls.close();
+        while let Ok(call) = calls.try_recv() {
+            let _ = call.reply.send(Err(Error::Closed));
+        }
+        // How long a server at an address has to end its session. A program has less: see `Pipes::close`.
         let _ = service.close_with_timeout(Duration::from_secs(2)).await;
     }
+    // A transport that is dropped ends its program in a task of its own. Let that begin before
+    // this connection counts as over.
+    tokio::task::yield_now().await;
 }
 
 async fn catalog(service: &Service, server: &Server, secrets: &Secrets) -> Result<Vec<Tool>, Error> {
