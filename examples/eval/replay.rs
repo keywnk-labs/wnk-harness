@@ -27,7 +27,7 @@ impl Transport for Case {
         let mut reply =
             StepResponse { text: String::new(), tool_calls: Vec::new(), tokens: Default::default(), cut_off: false };
         if let Some(call) = self.calls.get(step - 1) {
-            let offered = body.fields.get("tools").and_then(|v| v.as_array());
+            let offered = body.tools.and_then(|v| v.as_array());
             ensure!(
                 offered.is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == call.tool)),
                 "Missing tool in request"
