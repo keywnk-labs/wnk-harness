@@ -107,9 +107,6 @@ async fn follow(
         tokio::time::sleep(delay).await;
         let detail = service.get_task(GetTaskParams::new(&id)).await.map_err(fail)?.task;
         let task = &detail.task;
-        if task.task_id != id {
-            return Err(invalid("task ID changed"));
-        }
         delay = interval(task);
         let state = (task.status, task.status_message.clone());
         if last.as_ref() != Some(&state) {

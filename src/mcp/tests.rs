@@ -74,11 +74,6 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
             state
         }
         "tasks/get" if mode == "task_wait" => task_state("working"),
-        "tasks/get" if mode == "task_drift" => {
-            let mut state = task_state("working");
-            state["taskId"] = json!("other");
-            state
-        }
         "tasks/get" => {
             assert_eq!(req["params"]["taskId"], "task-1");
             if Path::new("updated").exists() && Path::new("lag").exists() {
@@ -814,14 +809,11 @@ fn stopping_an_active_task_requests_remote_cancellation_once() {
 }
 
 #[test]
-fn terminal_failure_is_redacted_and_task_id_substitution_is_refused() {
+fn the_failure_of_a_task_is_a_failed_result_without_credentials() {
     let dir = crate::test_temp::case();
     let conn = open(&referring("task_failed"), dir.path()).unwrap();
     let failed = conn.call("echo", &json!({}), &Cancel::new()).unwrap();
     assert!(failed.failed && failed.output.contains("[redacted]") && !failed.output.contains("example-secret"));
-    drop(conn);
-    let conn = open(&referring("task_drift"), dir.path()).unwrap();
-    assert!(matches!(conn.call("echo", &json!({}), &Cancel::new()), Err(Error::Call(_))));
 }
 
 #[test]

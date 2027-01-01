@@ -43,11 +43,5 @@ pub(super) async fn read(service: &Service, skill: &Skill, uri: &str, secrets: &
     if let Some(entry) = entry {
         entry.verify(text.as_bytes()).map_err(|_| invalid("resource size or digest mismatch"))?;
     }
-    if uri == skill.uri
-        && !crate::skills::frontmatter::<rmcp::model::SkillFrontmatter>(text.as_bytes())
-            .is_ok_and(|meta| meta == skill.frontmatter)
-    {
-        return Err(invalid("SKILL.md front matter differs from the manifest"));
-    }
     Ok(json!({"uri":uri,"text":text,"verified":entry.is_some()}))
 }

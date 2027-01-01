@@ -322,8 +322,8 @@ On a server with resources and the skills extension, `skills/list` discovers ent
 `skills/get` looks up or refreshes the manifest using the full `SKILL.md` URI.
 The harness adapter `skills/read` accepts that same `uri` and an optional `resource`
 such as `references/guide.md`. It requires permission for `skills/get` and `resources/read`.
-It keeps the manifest on the connection and checks the file size, digest and entry point
-front matter before returning text. A mismatch requires a fresh manifest and a new read.
+It keeps the manifest on the connection and checks the file size and digest before
+returning text. A mismatch requires a fresh manifest and a new read.
 
 Dynamic skills have no digests. The adapter reads only their entry point. Use
 `resources/directory/read` where advertised and `resources/read` for other remote content.
