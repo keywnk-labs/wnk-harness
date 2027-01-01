@@ -33,6 +33,7 @@ fn summary(connection: &Connection) -> String {
 
 #[derive(Default)]
 pub(super) struct Session {
+    credentials: BTreeMap<String, crate::mcp::oauth::Credentials>,
     overrides: BTreeMap<String, bool>,
     status: BTreeMap<String, String>,
     /// The servers that are connected, by name.
@@ -136,7 +137,18 @@ impl Session {
                 return Ok(Vec::new());
             }
             match allowed {
-                true => wanted.push((name, pending.allow())),
+                true => {
+                    let mut plan = pending.allow();
+                    if let Some(credentials) = self.credentials.get(name)
+                        && let Err(error) = input.wait(notes, |cancel| {
+                            crate::mcp::oauth::wait(cancel, 30, credentials.authorize(&mut plan))
+                        })?
+                    {
+                        self.report(name, error, only, notes)?;
+                        continue;
+                    }
+                    wanted.push((name, plan));
+                }
                 false => self.report(name, Error::Denied, only, notes)?,
             }
         }

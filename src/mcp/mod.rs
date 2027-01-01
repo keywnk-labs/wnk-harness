@@ -41,6 +41,7 @@ mod client;
 mod config;
 mod handler;
 mod http;
+pub mod oauth;
 mod operations;
 mod search;
 pub(crate) use search::Search;
@@ -90,6 +91,8 @@ pub enum Error {
     Handshake(String),
     #[error("MCP server requires authorization. Check credentials and permissions.")]
     Auth,
+    #[error("MCP OAuth failed during {0}")]
+    OAuth(&'static str),
     #[error("no compatible MCP protocol version")]
     Version,
     #[error("MCP server did not return a valid tool list: {0}")]

@@ -16,13 +16,13 @@ globset = "0.4"
 ignore = "0.4"
 log = "0.4"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
-rmcp = { version = "3.17", default-features = false, features = ["transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
+rmcp = { version = "3.17", default-features = false, features = ["auth", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
 thiserror = "2"
-tokio = { version = "1", features = ["rt", "net", "process", "time", "macros", "sync"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "process", "time", "macros", "sync"] }
 url = "2"
 which = "8"
 toml = "1"

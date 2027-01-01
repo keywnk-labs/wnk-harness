@@ -1,4 +1,4 @@
-//! All commands here work without a model. Only Test and Tools contact a server.
+//! All commands here work without a model. Login, Test and Tools contact a server.
 
 use super::{Options, Session, Steering, load};
 use anyhow::{bail, ensure};
@@ -28,6 +28,8 @@ pub enum Operation {
     Init,
     List,
     Reload,
+    Login(String, Option<String>),
+    Logout(String),
     Test(String),
     Tools(Option<String>),
     Enable(String, bool),
@@ -36,7 +38,7 @@ pub enum Operation {
 impl Operation {
     /// Whether it reaches a server. The others only read the settings.
     pub fn connects(&self) -> bool {
-        matches!(self, Self::Test(_) | Self::Tools(_))
+        matches!(self, Self::Test(_) | Self::Tools(_) | Self::Login(..))
     }
 
     pub(in crate::cli) fn interactive(args: &str) -> anyhow::Result<Self> {
@@ -44,11 +46,16 @@ impl Operation {
         Ok(match args.as_slice() {
             [] | ["list"] => Self::List,
             ["reload"] => Self::Reload,
+            ["login", name] => Self::Login((*name).into(), None),
+            ["login", name, id] => Self::Login((*name).into(), Some((*id).into())),
+            ["logout", name] => Self::Logout((*name).into()),
             ["test", name] => Self::Test((*name).to_owned()),
             ["tools"] => Self::Tools(None),
             ["tools", name] => Self::Tools(Some((*name).to_owned())),
             [action @ ("enable" | "disable"), name] => Self::Enable((*name).to_owned(), *action == "enable"),
-            _ => bail!("/mcp [list | reload | tools [name] | test <name> | enable <name> | disable <name>]"),
+            _ => bail!(
+                "/mcp [list | reload | login <name> [client-id] | logout <name> | tools [name] | test <name> | enable <name> | disable <name>]"
+            ),
         })
     }
 }
@@ -71,6 +78,41 @@ impl Session {
                 Err(error) => return Err(error.into()),
             }
             return Ok(path.display().to_string());
+        }
+        if let Operation::Logout(name) = &op {
+            self.credentials.remove(name);
+            self.status.remove(name);
+            if let Some(connection) = self.live.remove(name) {
+                connection.close();
+            }
+            return Ok(trf!("Cleared local OAuth credentials for {name}", "已清除 {name} 的本機 OAuth 憑證"));
+        }
+        if let Operation::Login(name, id) = &op {
+            use crate::mcp::{Trust, oauth};
+            let config = load(options)?;
+            let folder = options.workspace().ok_or_else(|| anyhow::anyhow!("No workspace for MCP"))?;
+            let pending = config.resolve(name, &folder, &|key| std::env::var(key).ok())?;
+            if pending.launch().project {
+                let mut trust = Trust::at(options.mcp_dir().join("mcp-trust.json"));
+                ensure!(super::approve(&pending.launch(), &mut trust, input, notes)?, "MCP launch was not approved");
+            }
+            let plan = pending.allow();
+            let login =
+                input.wait(notes, |cancel| oauth::wait(cancel, 45, oauth::Login::start(&plan, id.as_deref())))??;
+            writeln!(
+                notes,
+                "{}\n{}",
+                tr!("Open this link to sign in. Use /stop to cancel.", "請開啟連結登入，輸入 /stop 可取消。"),
+                login.url()
+            )?;
+            notes.flush()?;
+            let credentials = input.wait(notes, move |cancel| oauth::wait(cancel, 300, login.finish()))??;
+            self.credentials.insert(name.clone(), credentials);
+            self.status.remove(name);
+            if let Some(connection) = self.live.remove(name) {
+                connection.close();
+            }
+            return Ok(trf!("Signed in to {name} for this session", "本次工作階段已登入 {name}"));
         }
         if op.connects() {
             let name = match &op {

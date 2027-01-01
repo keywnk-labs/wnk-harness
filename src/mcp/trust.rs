@@ -73,6 +73,11 @@ pub(super) struct Secrets(Vec<String>);
 const SECRET_MIN: usize = 8;
 
 impl Secrets {
+    pub(super) fn credential(&mut self, token: String) {
+        self.0.push(token);
+        self.0.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    }
+
     fn expand(&mut self, values: &Variables, get: &dyn Fn(&str) -> Option<String>) -> Result<Variables, Error> {
         let mut resolved = Variables::new();
         for (key, value) in values {

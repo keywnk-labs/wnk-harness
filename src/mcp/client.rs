@@ -137,7 +137,7 @@ pub fn close(connections: &[Arc<Connection>]) {
 /// The thread that drives every connection. It starts with the first of them and lasts as long
 /// as the process: a host connects again for each conversation, and a thread for each server
 /// would be one more to start and to end every time.
-fn worker() -> Result<&'static tokio::runtime::Handle, Error> {
+pub(super) fn worker() -> Result<&'static tokio::runtime::Handle, Error> {
     static WORKER: OnceLock<Result<tokio::runtime::Handle, String>> = OnceLock::new();
     let started = WORKER.get_or_init(|| {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|e| e.to_string())?;
@@ -153,7 +153,7 @@ fn worker() -> Result<&'static tokio::runtime::Handle, Error> {
 static STARTING: Semaphore = Semaphore::const_new(8);
 
 /// Over when `cancel` is. The stop is told to this wait, which does not look for it again and again.
-async fn stopped(cancel: &Cancel) {
+pub(super) async fn stopped(cancel: &Cancel) {
     let told = Arc::new(Notify::new());
     let tell = told.clone();
     cancel.on_cancel(move || tell.notify_one());

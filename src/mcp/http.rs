@@ -4,14 +4,17 @@ use super::{Error, trust::Variables};
 use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::transport::streamable_http_client::{StreamableHttpClientTransport, StreamableHttpClientTransportConfig};
 
+pub(super) fn install_tls() {
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
 pub(super) fn transport(
     url: &str,
     headers: &Variables,
 ) -> Result<StreamableHttpClientTransport<reqwest::Client>, Error> {
-    // Use the embedding application's provider if it already selected one.
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-    }
+    install_tls();
     // One client for every address: its settings are the same, and each server has its own headers.
     static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
     let client = CLIENT

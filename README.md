@@ -263,6 +263,19 @@ env = { API_KEY = "${SERVICE_KEY}" }
   The MIME type must match the signature. The engine applies the turn's image budget and keeps
   bytes out of history. Text-only runs retain the text and image marker. External changes have no harness rollback.
 
+### Sign in to an HTTP server
+
+Configure the server URL without a static Authorization header. In the interactive CLI,
+use `/mcp login docs` for dynamic client registration or `/mcp login docs CLIENT_ID` for
+a registered public client. Review the printed link and open it in a browser on this machine.
+The redirect uses `http://127.0.0.1:<port>/callback` with an ephemeral port.
+Login uses the SDK's discovery, authorization code and PKCE flow. Use `/stop` to cancel.
+
+Tokens stay in memory for this CLI session and are scoped to the configured URL and
+settings source. Discovery checks expiry on each turn and refreshes when possible.
+`/mcp logout docs` closes the connection and forgets local credentials.
+To revoke a grant, use the provider's account settings.
+
 ### Read server content
 
 When a server advertises resources, the model can use `demo__resources_list`,
