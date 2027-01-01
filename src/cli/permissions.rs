@@ -27,6 +27,18 @@ impl Mode {
         matches!(self, Self::ReadOnly | Self::Plan)
     }
 
+    /// Why a run with `options` cannot be in this mode. Where the run starts and where the mode
+    /// changes both ask here, so that they refuse the same.
+    pub(super) fn conflict(self, options: &super::Options) -> Option<&'static str> {
+        if options.yes && self != Self::Default {
+            Some("--yes cannot be combined with a restricted or auto-edit mode")
+        } else if self.restricted() && (options.hooks.is_some() || options.allow_subagent_edits) {
+            Some("this mode cannot be combined with --hooks or --allow-subagent-edits")
+        } else {
+            None
+        }
+    }
+
     pub(super) fn name(self) -> &'static str {
         match self {
             Self::Default => "default",
@@ -209,6 +221,15 @@ mod tests {
     fn read_only_omits_writers_shell_and_servers_even_when_a_model_invents_a_call() {
         for arg in ["--yes", "--allow-subagent-edits", "--rollback", "--mcp-tools", "--hooks hooks.toml"] {
             assert!(parse(format!("--mode read-only {arg}").split_whitespace().map(String::from)).is_err());
+        }
+        // What a run cannot start with, it cannot change to either.
+        for options in [
+            Options { yes: true, ..Default::default() },
+            Options { hooks: Some("hooks.toml".into()), ..Default::default() },
+            Options { allow_subagent_edits: true, ..Default::default() },
+        ] {
+            assert!(Session::default().change_mode(Mode::ReadOnly, &options).is_err());
+            assert_eq!(Session::default().change_mode(Mode::AutoEdit, &options).is_err(), options.yes);
         }
         let (engine, transport, request) = scripted(vec![
             tool("write", json!({"path":"never","content":"oops"})),

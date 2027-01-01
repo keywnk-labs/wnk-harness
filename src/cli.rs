@@ -290,16 +290,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         What::Fork(_) if options.resume.is_none() => return Err("--fork needs --resume <id>".into()),
         _ => {}
     }
-    if options.yes && options.mode != Mode::Default {
-        return Err("--yes cannot be combined with a restricted or auto-edit mode".into());
+    if let Some(conflict) = options.mode.conflict(&options) {
+        return Err(conflict.into());
     }
     if options.mode.restricted()
-        && (options.hooks.is_some()
-            || options.allow_subagent_edits
-            || matches!(what, What::Local(Local::Rollback) | What::Continue)
+        && (matches!(what, What::Local(Local::Rollback) | What::Continue)
             || matches!(&what, What::Mcp(op) if op.connects()))
     {
-        return Err("this mode disables hooks, subagent edits, --continue, rollback and MCP connections".into());
+        return Err("this mode disables --continue, rollback and MCP connections".into());
     }
     Ok(Command { options, what })
 }
@@ -344,11 +342,9 @@ struct Session {
 
 impl Session {
     fn change_mode(&mut self, mode: Mode, options: &Options) -> anyhow::Result<()> {
-        anyhow::ensure!(!options.yes, "Restart without --yes to change modes");
-        anyhow::ensure!(
-            !mode.restricted() || (options.hooks.is_none() && !options.allow_subagent_edits),
-            "Restart without --hooks or --allow-subagent-edits to use this mode"
-        );
+        if let Some(conflict) = mode.conflict(options) {
+            anyhow::bail!("{conflict}. Restart without it to use this mode");
+        }
         self.grants = Grants::default();
         self.proposal = None;
         if mode.restricted() {
