@@ -35,6 +35,7 @@ This repository builds one Rust package with the `wnk_harness` library and the `
   to steering and cancellation. Enable questions only for a host that handles `Event::NeedsInput`.
 - Describe each tool call with `AgentTool::describe` before execution. Wait for the host to
   answer `Event::NeedsApproval`. Identify external tools with `Action::Tool` and their source.
+  Only a tool that changes nothing outside the conversation runs without it (`AgentTool::needs_approval`).
   Cancellation must also interrupt approval waits.
 - Only load CLI hook commands from an explicit `--hooks` file. Keep subagents one level deep.
   Share the parent approval channel, cancellation and checkpoints.

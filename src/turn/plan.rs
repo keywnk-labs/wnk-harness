@@ -118,6 +118,11 @@ impl AgentTool for UpdatePlan {
         }
     }
 
+    // It only adds a tool result to this conversation.
+    fn needs_approval(&self) -> bool {
+        false
+    }
+
     fn execute(&self, args: &Value, _: &ToolContext<'_>) -> ToolOutcome {
         match Plan::parse(args) {
             Ok(plan) if matches!(self, Self::Proposal) && plan.steps.iter().any(|s| s.status != Status::Pending) => {

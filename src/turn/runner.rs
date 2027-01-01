@@ -780,6 +780,8 @@ impl Calls<'_> {
             Some(UNSEEN_RULES)
         } else if self.denied.contains(key) {
             Some(DENIED)
+        } else if !tool.needs_approval() {
+            None
         } else {
             let id = format!("wnk-harness-approve-{thread_id}-{step}-{ix}");
             events(Event::NeedsApproval(Approval {

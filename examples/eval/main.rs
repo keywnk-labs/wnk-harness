@@ -233,14 +233,13 @@ impl Case {
             };
             match event {
                 Event::NeedsApproval(ask) => {
-                    let allowed = ask.is_tool_search()
-                        || match ask.action {
-                            Action::Read(paths) | Action::Write(paths) => {
-                                !paths.is_empty() && paths.iter().all(|p| p.starts_with(&project))
-                            }
-                            Action::Tool { source, name } => connection.is_some() && source == "demo" && name == "echo",
-                            Action::Run(_) => false,
-                        };
+                    let allowed = match ask.action {
+                        Action::Read(paths) | Action::Write(paths) => {
+                            !paths.is_empty() && paths.iter().all(|p| p.starts_with(&project))
+                        }
+                        Action::Tool { source, name } => connection.is_some() && source == "demo" && name == "echo",
+                        Action::Run(_) => false,
+                    };
                     run.denied += usize::from(!allowed);
                     turn.answer(&ask.id, allowed);
                 }

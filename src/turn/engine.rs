@@ -1048,7 +1048,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn plan_progress_survives_resume_fork_and_a_denied_update() {
+    fn plan_progress_survives_resume_fork_and_an_invalid_update() {
         use crate::turn::plan::Status;
         let update = |status| {
             tool(
@@ -1063,12 +1063,14 @@ pub(crate) mod tests {
         let (engine, _, mut req) = scripted(vec![
             update("in_progress"),
             done.clone(),
-            update("completed"),
+            tool("update_plan", json!({"steps":[]})),
             done.clone(),
             update("completed"),
             done,
         ]);
-        let first = run(&engine, req.clone(), true);
+        // The host is not asked about a record of progress: it is kept with every other call refused.
+        let first = run(&engine, req.clone(), false);
+        assert!(!first.iter().any(|event| matches!(event, Event::NeedsApproval(_))));
         let Event::Started { session, .. } = &first[0] else { panic!() };
         let store = engine.threads();
         let plan = store.plan(session).unwrap().unwrap();
@@ -1076,8 +1078,8 @@ pub(crate) mod tests {
         assert_eq!(plan.next_step().unwrap().status, Status::InProgress);
         req.resume = Some(session.clone());
         req.prompt = plan.resume_prompt().unwrap();
-        let refused = run(&engine, req.clone(), false);
-        assert!(!refused.iter().any(|event| matches!(event, Event::PlanUpdated(_))));
+        let invalid = run(&engine, req.clone(), true);
+        assert!(!invalid.iter().any(|event| matches!(event, Event::PlanUpdated(_))));
         assert_eq!(store.plan(session).unwrap().unwrap(), plan);
         run(&engine, req, true);
         assert!(store.plan(session).unwrap().unwrap().resume_prompt().is_err());

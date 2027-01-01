@@ -100,21 +100,6 @@ pub enum Action {
     Tool { source: String, name: String },
 }
 
-impl Approval {
-    /// A local lookup in the already approved catalog. Actual calls on
-    /// matching servers have their own [`Action::Tool`] and approval.
-    pub fn is_tool_search(&self) -> bool {
-        self.tool == "search_tools"
-            && matches!(&self.action, Action::Tool {source, name} if source=="wnk-harness" && name==&self.tool)
-    }
-
-    /// The built-in progress recorder only adds a tool result to this conversation.
-    pub fn is_plan_update(&self) -> bool {
-        self.tool == "update_plan"
-            && matches!(&self.action, Action::Tool { source, name } if source == "wnk-harness" && name == &self.tool)
-    }
-}
-
 /// The agent wants to use a tool, and waits to be told it may.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Approval {

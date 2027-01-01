@@ -349,7 +349,7 @@ fn only_a_later_batch_can_call_a_match_and_it_still_needs_original_tool_approval
         loop {
             match rx.recv_timeout(Duration::from_secs(8)).unwrap() {
                 Event::NeedsApproval(ask) => {
-                    turn.answer(&ask.id, ask.is_tool_search() || allow);
+                    turn.answer(&ask.id, allow);
                     approvals.push(ask);
                 }
                 Event::Failed(error) => panic!("{error}"),
@@ -357,9 +357,9 @@ fn only_a_later_batch_can_call_a_match_and_it_still_needs_original_tool_approval
                 _ => {}
             }
         }
-        assert_eq!(approvals.len(), 2);
-        assert!(approvals[0].is_tool_search());
-        assert_eq!(approvals[1].action, Action::Tool { source: "demo".into(), name: "create.ticket".into() });
+        // The lookup is not asked about. The call of what it found is.
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].action, Action::Tool { source: "demo".into(), name: "create.ticket".into() });
         let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
         assert_eq!(trace.matches("tools/call").count(), usize::from(allow));
         let sent = transport.requests.lock().unwrap();

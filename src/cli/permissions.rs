@@ -117,7 +117,7 @@ impl Policy {
 
     pub fn decide(&self, ask: &Approval, grants: &Grants) -> Decision {
         use Decision::*;
-        if ask.is_plan_update() || !self.mode.restricted() && (self.yes || ask.is_tool_search()) {
+        if self.yes && !self.mode.restricted() {
             return Allow;
         }
         let ordinary = |paths: &[PathBuf]| !paths.is_empty() && paths.iter().all(|p| self.ordinary(p));

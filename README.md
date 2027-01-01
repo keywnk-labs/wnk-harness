@@ -59,7 +59,7 @@ credential files needs a separate decision and is refused in read-only mode. Sea
 of common key and credential files and says how many. These checks apply at the tool level. They provide no OS sandbox.
 Use a trusted workspace. Tools can send file content to the configured model.
 Hooks run around each call that is allowed, with or without a question. Read-only mode disables
-hooks, rollback, edit delegation and MCP connections. Internal progress updates are automatic when available.
+hooks, rollback, edit delegation and MCP connections.
 
 Use `y` once, or `a` when offered to allow the same native tool on the same project file
 (including different content) or the exact same shell command for this CLI session.
@@ -275,7 +275,7 @@ request to a server. It matches keywords against tool aliases and descriptions.
 For instance, `{"query":"echo","limit":1}` loads the best match. Use `*` and
 the returned `next_offset` to browse. Each page returns up to eight tools.
 Use the returned aliases in the **next** model step. Calling one requires
-normal tool approval. The CLI automatically accepts the local lookup.
+normal tool approval. The local lookup itself needs none.
 
 Up to 16 recent matches stay available within an estimated 20% of the model
 context. A narrower query can help if results appear in `over_schema_budget`.
@@ -284,7 +284,7 @@ search off if the full catalog fits. Selections reset each turn. The CLI
 `/mcp tools` diagnostic still lists the allowed catalog without using a model.
 
 Rust hosts select `Engine::with_tool_search(mcp::ToolSearch::Auto)`,
-`Always` or `Off`. Handle the local lookup via `Approval::is_tool_search()`.
+`Always` or `Off`. The local lookup asks for no approval. Each call of a match does.
 Results are ordinary OpenAI-compatible function calls and tool messages.
 
 ### Inspect and control servers
@@ -411,7 +411,7 @@ or `wnk-harness --resume ID --continue`. The first command works offline.
 
 The latest successful update in the transcript is the source of progress. A fork inherits the plan at the selected turn.
 `ThreadStore::plan` returns this state. Use `Plan::resume_prompt()` as the prompt and set `Request::resume` to the same thread ID.
-Hosts receive a tool approval for each update. The CLI accepts this internal progress record automatically.
+An update is only a record in the conversation, so no host is asked to approve it.
 Each action in the plan still requires its usual permissions.
 
 ## Undo a file change

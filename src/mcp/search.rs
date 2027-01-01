@@ -196,6 +196,11 @@ impl AgentTool for Search<'_> {
         }
     }
 
+    // A lookup in the tools the host already gave. Each call of a match is asked about as its own tool.
+    fn needs_approval(&self) -> bool {
+        false
+    }
+
     fn execute(&self, args: &Value, _: &ToolContext<'_>) -> ToolOutcome {
         match self.find(args) {
             Ok(output) => ToolOutcome { output, failed: false },

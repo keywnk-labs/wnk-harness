@@ -79,6 +79,11 @@ pub trait AgentTool: Send + Sync {
     }
     /// Describe the call for UI and approval before running.
     fn describe(&self, args: &Value, workspace: &Path) -> ToolPlan;
+    /// Whether the host is asked before the tool runs. Only a tool that changes nothing outside
+    /// the conversation says no: a record of progress, or a lookup in what the host already gave.
+    fn needs_approval(&self) -> bool {
+        true
+    }
     /// Execute the tool after approval. A file change goes through [`ToolContext::write`].
     fn execute(&self, args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome;
     /// Whether the tool saves a deliverable. The note of a turn says when its last save failed.
