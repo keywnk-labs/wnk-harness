@@ -96,6 +96,8 @@ mod tests {
             }
         }
         let sent = transport.requests.lock().unwrap();
+        // The call beside the question is told why it did not run, and the user gave no new instruction.
+        assert_eq!(sent[1]["messages"][3]["content"], crate::turn::threads::BESIDE_QUESTION);
         assert_eq!(sent[1]["messages"][4]["content"], "User answer: other,\nin two lines");
     }
 

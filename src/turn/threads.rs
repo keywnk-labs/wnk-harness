@@ -74,12 +74,14 @@ pub(super) const OUTSIDE: &str = "Subagent access is limited to the project dire
 pub(super) const UNSEEN_RULES: &str =
     "Not applied. Check the newly loaded project guidance before proposing the edit again.";
 pub(super) const SUPERSEDED: &str = "Skipped because the user supplied new instructions. Reconsider the next step.";
+pub(super) const BESIDE_QUESTION: &str = "Skipped because ask_user is answered before anything else is done. Propose this call again if the answer still calls for it.";
 pub(super) const BLOCKED: &str = "Blocked by before hook";
 pub(super) const STOPPED: &str = "Stopped";
 
 /// Whether `result` is of a tool that did not run, or of which it is not known.
 pub(super) fn not_run(result: &str) -> bool {
-    [DENIED, OUTSIDE, UNSEEN_RULES, SUPERSEDED, STOPPED, NO_RESULT].contains(&result) || result.starts_with(BLOCKED)
+    [DENIED, OUTSIDE, UNSEEN_RULES, SUPERSEDED, BESIDE_QUESTION, STOPPED, NO_RESULT].contains(&result)
+        || result.starts_with(BLOCKED)
 }
 
 /// What a folded tool result starts with.

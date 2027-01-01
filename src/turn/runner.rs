@@ -487,23 +487,21 @@ pub(super) fn run_turn(
             let ran = match question {
                 Some(i) if i == ix => calls.ask(asked, parsed, events),
                 Some(_) => {
-                    events(Event::ToolCall {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        summary: format!("Skipped {} alongside ask_user", call.name),
-                    });
-                    Some(Ran::skipped())
+                    let name = &call.name;
+                    let summary = trf!("Skipped {name}: a question comes first", "略過 {name}：先等待提問的回答");
+                    events(Event::ToolCall { id: call.id.clone(), name: name.clone(), summary });
+                    Some(Ran::skipped(threads::BESIDE_QUESTION))
                 }
                 None => calls.run(asked, parsed, events),
             };
-            let Some(Ran { mut outcome, warning, superseded }) = ran else {
+            let Some(Ran { mut outcome, warning, skipped }) = ran else {
                 return Ok(());
             };
             if shared.is_stopped() {
                 return Ok(());
             }
-            // A call that new input replaced did not fail.
-            let stop = !superseded && failures.record(key, &mut outcome);
+            // A call that new input or a question replaced did not fail.
+            let stop = !skipped && failures.record(key, &mut outcome);
             let output = cut(&outcome.output, UI_OUTPUT_MAX);
             events(Event::ToolResult { id: call.id.clone(), output, failed: outcome.failed, warning });
 
@@ -652,13 +650,18 @@ struct Ran {
     outcome: tools::ToolOutcome,
     /// A host callback failed after the tool ran.
     warning: Option<String>,
-    /// New input from the user took its place.
-    superseded: bool,
+    /// It was not run and was not refused: new input from the user or a question took its place.
+    skipped: bool,
 }
 
 impl Ran {
-    fn skipped() -> Self {
-        Self { outcome: tools::ToolOutcome::failed(threads::SUPERSEDED), warning: None, superseded: true }
+    /// `why` is what the model is told of a call that was not run.
+    fn skipped(why: &str) -> Self {
+        Self { outcome: tools::ToolOutcome::failed(why), warning: None, skipped: true }
+    }
+
+    fn failed(why: String) -> Self {
+        Self { outcome: tools::ToolOutcome::failed(why), warning: None, skipped: false }
     }
 }
 
@@ -698,7 +701,7 @@ impl Calls<'_> {
             summary: tr!("Ask user", "詢問使用者").into(),
         });
         if self.shared.interrupted() {
-            return Some(Ran::skipped());
+            return Some(Ran::skipped(threads::SUPERSEDED));
         }
         let id = format!("wnk-harness-input-{}-{step}-{ix}", self.thread_id);
         let question = (|| {
@@ -707,22 +710,16 @@ impl Calls<'_> {
         })();
         let question = match question {
             Ok(q) => q,
-            Err(error) => {
-                return Some(Ran {
-                    outcome: tools::ToolOutcome::failed(error.to_string()),
-                    warning: None,
-                    superseded: false,
-                });
-            }
+            Err(error) => return Some(Ran::failed(error.to_string())),
         };
         lock(&self.shared.replies.0).question = Some(question.id.clone());
         events(Event::NeedsInput(question));
-        let reply = self.shared.wait_for(Ran::skipped(), |replies| {
+        let reply = self.shared.wait_for(Ran::skipped(threads::SUPERSEDED), |replies| {
             let output = match replies.input.take()? {
                 Some(text) => format!("User answer: {text}"),
                 None => "The user skipped this question. No decision was made.".to_owned(),
             };
-            Some(Ran { outcome: tools::ToolOutcome { output, failed: false }, warning: None, superseded: false })
+            Some(Ran { outcome: tools::ToolOutcome { output, failed: false }, warning: None, skipped: false })
         });
         lock(&self.shared.replies.0).question = None;
         reply
@@ -755,7 +752,7 @@ impl Calls<'_> {
             Ok(ready) => ready,
             Err(error) => {
                 events(Event::ToolCall { id: call.id.clone(), name: call.name.clone(), summary: cut(&error, 120) });
-                return Some(Ran { outcome: tools::ToolOutcome::failed(error), warning: None, superseded: false });
+                return Some(Ran::failed(error));
             }
         };
         let plan = tool.describe(&args, self.context.workspace);
@@ -810,7 +807,7 @@ impl Calls<'_> {
             return None;
         }
         if let Some(why) = refusal {
-            return Some(Ran { outcome: tools::ToolOutcome::failed(why), warning: None, superseded });
+            return Some(Ran { outcome: tools::ToolOutcome::failed(why), warning: None, skipped: superseded });
         }
         let threads = engine.threads();
         // A tool resolves its path again as it runs. A link may have changed since the approval.
@@ -867,7 +864,7 @@ impl Calls<'_> {
         } else {
             self.progress.record(&call.name, &args, &plan.action, &result);
         }
-        Some(Ran { outcome: result, warning, superseded: false })
+        Some(Ran { outcome: result, warning, skipped: false })
     }
 
     /// The model learns how a save went only before its next answer. Thus a save in a later answer replaces a
