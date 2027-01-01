@@ -10,6 +10,7 @@ use super::{
     Authorized, Error, Server,
     handler::Handler,
     operations::{Image, Operation},
+    skills::Manifests,
     trust::Secrets,
 };
 use crate::{
@@ -301,6 +302,7 @@ async fn serve(
     if let Some(mut service) = active {
         // Nobody calls a server that gave no catalog, or whose catalog nobody waited for.
         let mut open = available && listening;
+        let mut manifests = Manifests::new();
         while open {
             let call = tokio::select! {
                 biased;
@@ -335,7 +337,8 @@ async fn serve(
             };
             service.service().begin(call.reply.clone());
             let mut task = None;
-            let response = invoke(&service, call.name, call.operation, call.args, &plan.secrets, &mut task);
+            let response =
+                invoke(&service, call.name, call.operation, call.args, &plan.secrets, &mut task, &mut manifests);
             let result = tokio::select! {
                 biased;
                 _ = closing.changed() => Err(Error::Stopped),
@@ -481,10 +484,13 @@ async fn invoke(
     args: serde_json::Map<String, Value>,
     secrets: &Secrets,
     active_task: &mut Option<String>,
+    manifests: &mut Manifests,
 ) -> Result<Output, Error> {
     let mut image = Image::default();
     let outcome = match operation {
-        Some(operation) => super::operations::run(service, operation, &args, secrets, &mut image, active_task).await?,
+        Some(operation) => {
+            super::operations::run(service, operation, &args, secrets, &mut image, active_task, manifests).await?
+        }
         None => {
             let result = if service.peer_info().is_some_and(|i| i.capabilities.supports_tasks()) {
                 super::tasks::call(service, name, args, secrets, active_task).await?

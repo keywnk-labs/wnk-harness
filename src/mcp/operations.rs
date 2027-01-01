@@ -1,5 +1,5 @@
 //! Protocol methods exposed through the same approval and filtering path as tools.
-use super::{Error, Server, Tool, trust::Secrets};
+use super::{Error, Server, Tool, skills::Manifests, trust::Secrets};
 use crate::tools::{OUTPUT_CHAR_CAP, ToolOutcome, truncate_head_tail};
 use rmcp::{
     model::{GetPromptRequestParams, PaginatedRequestParams, ReadResourceRequestParams, ServerCapabilities},
@@ -208,6 +208,7 @@ pub(super) async fn run(
     secrets: &Secrets,
     image: &mut Image,
     active_task: &mut Option<String>,
+    manifests: &mut Manifests,
 ) -> Result<ToolOutcome, Error> {
     let page = || -> Result<_, Error> {
         args.get("cursor")
@@ -229,11 +230,11 @@ pub(super) async fn run(
         }
         // Asking for the manifest reads it anew. Reading a file goes by the one that is kept.
         Operation::SkillsGet => {
-            json!(super::skills::get(service, required(args, "uri")?, secrets, true).await?.as_ref())
+            json!(super::skills::get(service, required(args, "uri")?, secrets, true, manifests).await?.as_ref())
         }
         Operation::SkillsRead => {
             let uri = required(args, "uri")?;
-            let skill = super::skills::get(service, uri, secrets, false).await?;
+            let skill = super::skills::get(service, uri, secrets, false, manifests).await?;
             let resource = if args.contains_key("resource") { required(args, "resource")? } else { uri };
             super::skills::read(service, &skill, resource, secrets).await?
         }

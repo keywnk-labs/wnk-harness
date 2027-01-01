@@ -1,6 +1,5 @@
 //! Keep remote skills scoped to their server. No files are installed or executed.
 use super::{Error, client::Service, operations::failure, trust::Secrets};
-use crate::util::lock;
 use rmcp::model::{GetSkillRequestParams, ReadResourceRequestParams, ResourceContents, Skill, SkillResources};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -9,17 +8,26 @@ fn invalid(reason: &str) -> Error {
     Error::Format { what: "remote skill", reason: reason.into() }
 }
 
-pub(super) async fn get(service: &Service, uri: &str, secrets: &Secrets, refresh: bool) -> Result<Arc<Skill>, Error> {
-    let manifests = &service.service().manifests;
-    if !refresh && let Some(skill) = lock(manifests).get(uri).cloned() {
-        return Ok(skill);
+/// The manifests that a connection has read, by the address of their skill. A file of a skill
+/// is checked against the one that is kept here.
+pub(super) type Manifests = std::collections::HashMap<String, Arc<Skill>>;
+
+pub(super) async fn get(
+    service: &Service,
+    uri: &str,
+    secrets: &Secrets,
+    refresh: bool,
+    manifests: &mut Manifests,
+) -> Result<Arc<Skill>, Error> {
+    if !refresh && let Some(skill) = manifests.get(uri) {
+        return Ok(skill.clone());
     }
     let skill = service.get_skill(GetSkillRequestParams::new(uri)).await.map_err(|e| failure(e, secrets))?.skill;
     if skill.uri != uri || skill.validate().is_err() {
         return Err(invalid("mismatched URI or invalid manifest"));
     }
     let skill = Arc::new(skill);
-    lock(manifests).insert(uri.into(), skill.clone());
+    manifests.insert(uri.into(), skill.clone());
     Ok(skill)
 }
 
