@@ -9,7 +9,7 @@ use std::time::Duration;
 use super::{Authorized, Error, Server, trust::Secrets};
 use crate::{
     Cancel,
-    tools::ToolOutcome,
+    tools::{OUTPUT_CHAR_CAP, ToolOutcome, truncate_head_tail},
     util::{cut, lock},
 };
 use rmcp::{
@@ -342,6 +342,7 @@ async fn invoke(
             parts.push(json)
         }
     }
-    let output = cut(&secrets.clean(&parts.join("\n")), 12000);
+    // As much as a command may say, and its end as well as its beginning: that is where a result or a failure is.
+    let output = truncate_head_tail(&secrets.clean(&parts.join("\n")), OUTPUT_CHAR_CAP);
     Ok(ToolOutcome { output, failed: result.is_error.unwrap_or(false) })
 }

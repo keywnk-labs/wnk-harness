@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 use crate::Action;
 use crate::util::{Cancel, cut};
 
-/// Maximum characters returned by `read` or `shell` in a single tool result.
-pub(super) const OUTPUT_CHAR_CAP: usize = 12_000;
+/// Maximum characters returned by `read`, `shell` or a tool of a connector in a single tool result.
+pub(crate) const OUTPUT_CHAR_CAP: usize = 12_000;
 /// Lines of new/edited content shown in the approval preview.
 const PREVIEW_LINES: usize = 16;
 pub(super) const PREVIEW_MAX_CHARS: usize = 2_000;

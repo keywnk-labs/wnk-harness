@@ -153,8 +153,10 @@ fn large_unicode_results_fit_the_tool_budget() {
     let dir = crate::test_temp::case();
     let conn = open(&settings("oversize"), dir.path()).unwrap();
     let reply = conn.call("echo", &json!({}), &Cancel::new()).unwrap();
-    assert_eq!(reply.output.chars().count(), 12001);
-    assert!(reply.output.ends_with('…'));
+    // Both ends are kept, as those of a command are.
+    assert!(reply.output.starts_with('字') && reply.output.ends_with('字'));
+    assert!(reply.output.contains("[... omitted 8000 chars ...]"));
+    assert_eq!(reply.output.matches('字').count(), 12000);
 }
 
 #[test]
