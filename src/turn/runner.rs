@@ -465,54 +465,32 @@ pub(super) fn run_turn(
             continue;
         }
         if response.tool_calls.is_empty() {
-            let retry = response.cut_off || response.text.trim().is_empty();
-            if parent.is_none() {
-                let input = shared.take_input(!retry);
-                if !input.is_empty() {
-                    let follow_up = json!({"role":"user","content":format!("{}{}", threads::NOTICE, guidance(&input))});
-                    messages.push(steered(&writer, follow_up, input, events)?);
+            // Only the turn of the user takes what the user adds. A delegated one leaves it to its parent.
+            let user = parent.is_none().then_some(shared);
+            match after_answer(response, finishing, user, &writer, &mut messages, events)? {
+                Follows::Input => {
                     // A fresh answer, still subject to an exhausted tool budget.
                     phase = if limit_note.is_some() { Phase::Finishing } else { Phase::Working };
                     batch_size = 0;
-                    continue;
+                }
+                Follows::Again(next) => phase = next,
+                Follows::Done => {
+                    let mut note = took(started.elapsed());
+                    if let Some(reason) = limit_note {
+                        note = format!("{note} · {reason}");
+                    }
+                    if calls.unsaved.is_some() {
+                        note = format!("{note} · {}", tr!("Last save failed", "最後一次儲存失敗"));
+                    }
+                    drop(writer);
+                    if let Some(plan) = super::plan::latest(&messages[window.turn_start..]) {
+                        events(Event::PlanUpdated(plan));
+                    }
+                    events(Event::Done { note });
+                    return Ok(());
                 }
             }
-            if retry {
-                if finishing {
-                    let why = if response.cut_off {
-                        tr!(
-                            "Reply still truncated at max_tokens. Ask to continue.",
-                            "回覆仍達輸出上限，請要求接續回答。"
-                        )
-                    } else {
-                        tr!("The model returned no final answer.", "模型未提供最終回答。")
-                    };
-                    bail!("{why}");
-                }
-                let (prompt, next) = if response.text.trim().is_empty() {
-                    (threads::EMPTY_RETRY, Phase::Finishing)
-                } else {
-                    (threads::CONTINUE_RETRY, Phase::Continuing(response.text))
-                };
-                let follow_up = json!({"role":"user","content":prompt});
-                writer.append(&follow_up)?;
-                messages.push(follow_up);
-                phase = next;
-                continue;
-            }
-            let mut note = took(started.elapsed());
-            if let Some(reason) = limit_note {
-                note = format!("{note} · {reason}");
-            }
-            if calls.unsaved.is_some() {
-                note = format!("{note} · {}", tr!("Last save failed", "最後一次儲存失敗"));
-            }
-            drop(writer);
-            if let Some(plan) = super::plan::latest(&messages[window.turn_start..]) {
-                events(Event::PlanUpdated(plan));
-            }
-            events(Event::Done { note });
-            return Ok(());
+            continue;
         }
 
         // A summary may have replaced an earlier notice since the last batch.
@@ -618,6 +596,55 @@ pub(super) fn run_turn(
             messages.push(steered(&writer, follow_up, input, events)?);
         }
     }
+}
+
+/// What follows an answer in which the model called no tool.
+enum Follows {
+    /// The user added input while the model answered. It answers anew, with that input.
+    Input,
+    /// The answer was empty or cut off. The model is asked once more, for this.
+    Again(Phase),
+    /// The answer stands, and the turn is over.
+    Done,
+}
+
+/// Say what follows such an answer, and put what the model is asked next into the conversation.
+/// `user`: where the input of the user is taken from, in the turn that takes it.
+fn after_answer(
+    response: client::StepResponse,
+    finishing: bool,
+    user: Option<&Shared>,
+    writer: &threads::Writer,
+    messages: &mut Vec<Value>,
+    events: Emit<'_>,
+) -> anyhow::Result<Follows> {
+    let retry = response.cut_off || response.text.trim().is_empty();
+    let input = user.map(|shared| shared.take_input(!retry)).unwrap_or_default();
+    if !input.is_empty() {
+        let follow_up = json!({"role":"user","content":format!("{}{}", threads::NOTICE, guidance(&input))});
+        messages.push(steered(writer, follow_up, input, events)?);
+        return Ok(Follows::Input);
+    }
+    if !retry {
+        return Ok(Follows::Done);
+    }
+    if finishing {
+        let why = if response.cut_off {
+            tr!("Reply still truncated at max_tokens. Ask to continue.", "回覆仍達輸出上限，請要求接續回答。")
+        } else {
+            tr!("The model returned no final answer.", "模型未提供最終回答。")
+        };
+        bail!("{why}");
+    }
+    let (prompt, next) = if response.text.trim().is_empty() {
+        (threads::EMPTY_RETRY, Phase::Finishing)
+    } else {
+        (threads::CONTINUE_RETRY, Phase::Continuing(response.text))
+    };
+    let follow_up = json!({"role":"user","content":prompt});
+    writer.append(&follow_up)?;
+    messages.push(follow_up);
+    Ok(Follows::Again(next))
 }
 
 /// The first `piece` of an answer, apart from what earlier answers of the turn said.
