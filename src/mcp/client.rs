@@ -84,14 +84,13 @@ async fn limited<T>(
     seconds: u64,
     operation: impl Future<Output = Result<T, Error>>,
 ) -> Result<T, Error> {
-    let cancelled = async {
-        while !cancel.is_cancelled() {
-            tokio::time::sleep(Duration::from_millis(35)).await;
-        }
-    };
+    // The stop is told to this wait. It is not looked for again and again.
+    let stopped = std::sync::Arc::new(tokio::sync::Notify::new());
+    let tell = stopped.clone();
+    cancel.on_cancel(move || tell.notify_one());
     tokio::select! {
         biased;
-        () = cancelled => Err(Error::Stopped),
+        () = stopped.notified() => Err(Error::Stopped),
         result = tokio::time::timeout(Duration::from_secs(seconds), operation) => result.map_err(|_| Error::Timeout)?,
     }
 }

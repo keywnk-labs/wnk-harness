@@ -5,14 +5,24 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+/// What is called once, when something is cancelled.
+type Tell = Box<dyn FnOnce() + Send>;
+
 /// Stops a turn from another thread: what reads a stream or runs a command
-/// looks at it.
-#[derive(Debug, Clone, Default)]
+/// looks at it, and what waits in a way of its own is told.
+#[derive(Clone, Default)]
 pub struct Cancel {
     flag: Arc<AtomicBool>,
     // All steps in this turn may reuse connections. Other turns need their own
     // pool so stopping a blocked read here leaves their streams alone.
     http: Arc<OnceLock<ureq::Agent>>,
+    told: Arc<Mutex<Vec<Tell>>>,
+}
+
+impl std::fmt::Debug for Cancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cancel").field("cancelled", &self.is_cancelled()).finish()
+    }
 }
 
 impl Cancel {
@@ -24,6 +34,21 @@ impl Cancel {
         self.flag.store(true, Ordering::SeqCst);
         if let Some(agent) = self.http.get() {
             agent.clone().shutdown();
+        }
+        // Taken out first: one of them may be dropped with what would lock this again.
+        let told = std::mem::take(&mut *lock(&self.told));
+        told.into_iter().for_each(|tell| tell());
+    }
+
+    /// Call `tell` when it is cancelled, or now if it already is: for what sleeps until then
+    /// and cannot look. Kept until it is cancelled or dropped, so one for each wait is enough.
+    pub fn on_cancel(&self, tell: impl FnOnce() + Send + 'static) {
+        let mut told = lock(&self.told);
+        if self.is_cancelled() {
+            drop(told);
+            tell();
+        } else {
+            told.push(Box::new(tell));
         }
     }
 
@@ -134,6 +159,19 @@ pub(crate) fn short_path(path: &str, workspace: Option<&Path>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_waits_for_a_stop_is_told_once_also_when_it_asks_late() {
+        let cancel = Cancel::new();
+        let (tx, told) = std::sync::mpsc::channel();
+        let early = tx.clone();
+        cancel.clone().on_cancel(move || early.send("early").unwrap());
+        assert!(told.try_recv().is_err());
+        cancel.cancel();
+        cancel.cancel();
+        cancel.on_cancel(move || tx.send("late").unwrap());
+        assert_eq!(told.iter().collect::<Vec<_>>(), ["early", "late"]);
+    }
 
     #[test]
     fn texts_are_cut_filled_in_and_made_base64() {
