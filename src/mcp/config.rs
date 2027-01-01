@@ -111,7 +111,7 @@ impl Server {
     }
 }
 
-fn valid_variable(name: &str) -> bool {
+pub(super) fn valid_variable(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn project_is_opt_in_and_cannot_override_home() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_temp::case();
         std::fs::write(
             dir.path().join(".mcp.json"),
             r#"{"mcpServers":{"local":{"command":"other"},"docs":{"type":"http","url":"https://example.org/mcp"}}}"#,

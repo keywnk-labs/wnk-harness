@@ -1,0 +1,180 @@
+//! Resolve variables only for selected servers. Approval binds the actual program, arguments, folder and environment.
+
+use super::{Config, Error, Server};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+
+/// Details a host can show without revealing credentials.
+pub struct Launch<'a> {
+    pub name: &'a str,
+    pub project: bool,
+    pub program: &'a Path,
+    pub args: &'a [String],
+    pub folder: &'a Path,
+    pub variables: Vec<&'a str>,
+    fingerprint: String,
+}
+
+/// Persistent approvals contain only digests. The host selects the trusted store, outside the project.
+pub struct Trust(PathBuf);
+
+impl Trust {
+    pub fn at(path: PathBuf) -> Self {
+        Self(path)
+    }
+    fn entries(&self) -> BTreeSet<String> {
+        std::fs::read(&self.0).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
+    }
+    pub fn allows(&self, launch: &Launch<'_>) -> bool {
+        self.entries().contains(&launch.fingerprint)
+    }
+    pub fn remember(&self, launch: &Launch<'_>) -> Result<(), Error> {
+        let mut entries = self.entries();
+        entries.insert(launch.fingerprint.clone());
+        if let Some(dir) = self.0.parent() {
+            std::fs::create_dir_all(dir).map_err(|_| Error::Trust)?;
+        }
+        let data = serde_json::to_vec(&entries).map_err(|_| Error::Trust)?;
+        std::fs::write(&self.0, data).map_err(|_| Error::Trust)
+    }
+}
+
+pub(super) type Variables = BTreeMap<String, String>;
+
+/// Credentials and their bare variable values, longest first. Never derive Debug.
+#[derive(Default)]
+pub(super) struct Secrets(Vec<String>);
+
+impl Secrets {
+    fn expand(&mut self, values: &Variables, get: impl Fn(&str) -> Option<String>) -> Result<Variables, Error> {
+        let mut resolved = Variables::new();
+        for (key, value) in values {
+            let mut rest = value.as_str();
+            let mut text = String::new();
+            while let Some((before, after)) = rest.split_once("${") {
+                let (name, tail) = after.split_once('}').ok_or(Error::Environment)?;
+                if !super::config::valid_variable(name) {
+                    return Err(Error::Environment);
+                }
+                let secret = get(name).filter(|v| !v.is_empty()).ok_or(Error::Environment)?;
+                text.push_str(before);
+                text.push_str(&secret);
+                self.0.push(secret);
+                rest = tail;
+            }
+            text.push_str(rest);
+            if !text.is_empty() {
+                self.0.push(text.clone());
+                if let Some((_, token)) = text.split_once(' ')
+                    && !token.is_empty()
+                {
+                    self.0.push(token.into());
+                }
+            }
+            resolved.insert(key.clone(), text);
+        }
+        self.0.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        self.0.dedup();
+        Ok(resolved)
+    }
+
+    pub(super) fn clean(&self, text: &str) -> String {
+        let mut out = text.to_owned();
+        for secret in &self.0 {
+            if out.contains(secret) {
+                out = out.replace(secret, "[redacted]");
+            }
+        }
+        out.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+        out
+    }
+}
+
+/// An approved connection plan. No program runs until the caller connects.
+pub struct Authorized<'a> {
+    pub(super) name: &'a str,
+    pub(super) server: &'a Server,
+    pub(super) local: Option<(PathBuf, PathBuf)>,
+    pub(super) variables: Variables,
+    pub(super) secrets: Secrets,
+}
+
+impl Config {
+    /// Explicitly select a server. For automatic selection check [Server::enabled] first.
+    pub fn authorize<'a>(
+        &'a self,
+        name: &str,
+        folder: &Path,
+        approve: impl FnOnce(&Launch<'_>) -> bool,
+    ) -> Result<Authorized<'a>, Error> {
+        let (name, server) = self.servers().get_key_value(name).ok_or(Error::Unknown)?;
+        let mut secrets = Secrets::default();
+        let get = |k: &str| std::env::var(k).ok();
+        let values = if server.command.is_some() { &server.env } else { &server.headers };
+        let variables = secrets.expand(values, get)?;
+        let local = if let Some(command) = &server.command {
+            let folder = folder.canonicalize().map_err(|_| Error::Program)?;
+            let program = which::which_in(command, std::env::var_os("PATH"), &folder).map_err(|_| Error::Program)?;
+            let program = std::path::absolute(program).map_err(|_| Error::Program)?;
+            let identity = (name, server.from_project(), command, &program, &server.args, &folder, values, &variables);
+            let bytes = serde_json::to_vec(&identity).map_err(|_| Error::Program)?;
+            let launch = Launch {
+                name,
+                project: server.from_project(),
+                program: &program,
+                args: &server.args,
+                folder: &folder,
+                variables: values.keys().map(String::as_str).collect(),
+                fingerprint: crate::util::base64(&Sha256::digest(bytes)),
+            };
+            if !approve(&launch) {
+                return Err(Error::Denied);
+            }
+            Some((program, folder))
+        } else {
+            None
+        };
+        Ok(Authorized { name, server, local, variables, secrets })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_both_embedded_and_bare_credentials() {
+        let mut secrets = Secrets::default();
+        let vars = Variables::from([("Authorization".into(), "Bearer ${TOKEN}".into())]);
+        assert!(secrets.expand(&vars, |_| None).is_err());
+        let output = secrets.expand(&vars, |_| Some("secret-value".into())).unwrap();
+        assert_eq!(output["Authorization"], "Bearer secret-value");
+        assert_eq!(secrets.clean("Bearer secret-value and secret-value"), "[redacted] and [redacted]");
+    }
+
+    #[test]
+    fn trust_is_scoped_and_does_not_record_credentials() {
+        let dir = crate::test_temp::case();
+        let file = dir.path().join("trust.json");
+        let trust = Trust::at(file.clone());
+        let cfg = |arg: &str| {
+            Config::parse(&format!(
+                "[servers.local]\ncommand='{}'\nargs=['{}']\nenv={{KEY='secret-value'}}",
+                std::env::current_exe().unwrap().display(),
+                arg
+            ))
+            .unwrap()
+        };
+        let first = cfg("a");
+        assert!(matches!(first.authorize("local", dir.path(), |_| false), Err(Error::Denied)));
+        first.authorize("local", dir.path(), |launch| trust.remember(launch).is_ok()).unwrap();
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("secret-value"));
+        let check = |config: &Config, folder: &Path| {
+            config.authorize("local", folder, |l| Trust::at(file.clone()).allows(l)).is_ok()
+        };
+        assert!(check(&first, dir.path()));
+        assert!(!check(&cfg("b"), dir.path()));
+        assert!(!check(&first, dir.path().parent().unwrap()));
+    }
+}
