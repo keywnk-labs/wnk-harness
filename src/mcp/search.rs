@@ -61,7 +61,10 @@ impl Entry<'_> {
 
 #[derive(Default)]
 struct Selection {
-    indices: Vec<usize>,
+    /// The tools that are loaded, the latest found first: the last of them goes first when room is short.
+    recent: Vec<usize>,
+    /// The same tools in the order the model is sent them.
+    sent: Vec<usize>,
     changed: bool,
 }
 
@@ -112,7 +115,7 @@ impl<'a> Search<'a> {
     /// as a search cannot bypass discovery or the original tool's approval.
     pub fn take_update(&self) -> Option<Vec<&'a dyn AgentTool>> {
         let mut state = lock(&self.selection);
-        std::mem::take(&mut state.changed).then(|| state.indices.iter().map(|&i| self.catalog[i].tool).collect())
+        std::mem::take(&mut state.changed).then(|| state.sent.iter().map(|&i| self.catalog[i].tool).collect())
     }
 
     fn find(&self, args: &Value) -> Result<String> {
@@ -153,17 +156,20 @@ impl<'a> Search<'a> {
             .collect();
         let mut state = lock(&self.selection);
         // Recent matches have priority. Keep previous tools while they fit.
-        for &i in &state.indices {
+        for &i in &state.recent {
             let weight = self.catalog[i].weight;
             if selected.len() < MAX_ACTIVE && weight <= left && !selected.contains(&i) {
                 selected.push(i);
                 left -= weight;
             }
         }
-        if state.indices != selected {
-            state.indices = selected;
-            state.changed = true;
-        }
+        // A tool that stays keeps its place, and the new ones follow. The same tools are then the
+        // same request, and a server keeps what it cached of the request up to the first new tool.
+        let mut sent: Vec<_> = state.sent.iter().copied().filter(|i| selected.contains(i)).collect();
+        sent.extend(selected.iter().copied().filter(|i| !state.sent.contains(i)));
+        state.changed |= state.sent != sent;
+        state.sent = sent;
+        state.recent = selected;
         let next = offset.saturating_add(limit);
         Ok(json!({"loaded":loaded,"total_matches":total,
             "next_offset":(next<total).then_some(next),"over_schema_budget":omitted})
@@ -259,5 +265,22 @@ mod tests {
         assert_eq!(result["over_schema_budget"].as_array().unwrap().len(), 2);
         assert!(tiny.take_update().is_none());
         assert!(!std::fs::read_to_string(dir.path().join("trace")).unwrap().contains("tools/call"));
+    }
+
+    #[test]
+    fn a_tool_that_stays_keeps_its_place_and_the_same_tools_are_no_change() {
+        let dir = crate::test_temp::case();
+        let connection = Arc::new(open(&settings("catalog"), dir.path()).unwrap());
+        let tools = connection.agent_tools(&mut Default::default());
+        let all: Vec<_> = tools.iter().map(|t| t.as_ref()).collect();
+        let search = Search::new(ToolSearch::Auto, &all, 32768).unwrap().unwrap();
+        let loaded = |name: &str| {
+            search.find(&json!({"query":name,"limit":1})).unwrap();
+            search.take_update().map(|tools| tools.iter().map(|t| t.name().to_owned()).collect::<Vec<_>>())
+        };
+        assert_eq!(loaded("demo__lookup_01").unwrap(), ["demo__lookup_01"]);
+        assert_eq!(loaded("demo__lookup_02").unwrap(), ["demo__lookup_01", "demo__lookup_02"]);
+        // Found again: the model is sent the tools it already has, in the order it has them.
+        assert_eq!(loaded("demo__lookup_01"), None);
     }
 }
