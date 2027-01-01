@@ -1,11 +1,8 @@
 //! The keyboard of a terminal, read on one thread for the lifetime of the process, and what is
-//! typed at it while a turn runs. A pipe has no keyboard: it is read once, for its prompt.
+//! typed at it for a turn. A pipe has no keyboard: it is read once, for its prompt.
 //!
-//! One thread waits for both a line and an event of the turn. It sleeps until one of them
-//! arrives: the keyboard and the turn each wake it after they send.
-
-mod connecting;
-pub(super) use connecting::Connecting;
+//! One thread waits for both a line and what the turn sends, or what is found for the turn
+//! before it runs. It sleeps until one of them arrives: each wakes it after it sends.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -15,7 +12,7 @@ use std::sync::{Arc, mpsc};
 use std::thread::Thread;
 use std::time::Instant;
 
-use crate::{Event, Sink, TurnHandle};
+use crate::{Cancel, Event, Sink, TurnHandle};
 
 struct Line {
     text: String,
@@ -74,20 +71,20 @@ fn answer(line: &str) -> Option<bool> {
 /// Where a turn sends its events, and where the thread that calls this reads them. Each event
 /// wakes that thread, and so does the end of a turn that says no more.
 pub(super) fn events() -> (Sink, mpsc::Receiver<Event>) {
-    let (events, received) = mpsc::channel();
-    let report = Report { events, waiter: Waiter(std::thread::current()) };
+    let (items, received) = mpsc::channel();
+    let report = Report { items, waiter: Waiter(std::thread::current()) };
     (Box::new(move |event| report.send(event)), received)
 }
 
-struct Report {
-    events: mpsc::Sender<Event>,
-    // Dropped after `events`, as the fields are in this order: the thread that it wakes must find the channel closed.
+struct Report<T> {
+    items: mpsc::Sender<T>,
+    // Dropped after `items`, as the fields are in this order: the thread that it wakes must find the channel closed.
     waiter: Waiter,
 }
 
-impl Report {
-    fn send(&self, event: Event) {
-        drop(self.events.send(event));
+impl<T> Report<T> {
+    fn send(&self, item: T) {
+        drop(self.items.send(item));
         self.waiter.0.unpark();
     }
 }
@@ -100,17 +97,22 @@ impl Drop for Waiter {
     }
 }
 
-/// What the user does about a running turn: its questions are answered here and, at a
-/// keyboard, it is given instructions and stopped.
+/// What the user does about a turn, from before it runs. Its questions, and those about what is
+/// connected for it, are answered here and, at a keyboard, it is given instructions and stopped.
 pub(super) struct Steering<'a> {
     /// `None`: nobody is there.
     keyboard: Option<&'a Keyboard>,
     /// Every tool runs without a question.
     yes: bool,
-    running: TurnHandle,
+    /// The turn, once it runs.
+    running: Option<TurnHandle>,
+    /// Stops what is done for the turn before it runs.
+    preparing: Cancel,
     start: Instant,
     serial: usize,
     pending: VecDeque<(String, String)>,
+    /// Instructions that were typed before the turn ran. It is given them when it starts.
+    early: Vec<String>,
     pub stopped: bool,
     /// The user asked to leave the terminal.
     pub exit: bool,
@@ -119,38 +121,76 @@ pub(super) struct Steering<'a> {
 }
 
 impl<'a> Steering<'a> {
-    pub fn new(keyboard: Option<&'a Keyboard>, yes: bool, running: TurnHandle) -> Self {
+    pub fn new(keyboard: Option<&'a Keyboard>, yes: bool) -> Self {
         Self {
             keyboard,
             yes,
-            running,
+            running: None,
+            preparing: Cancel::new(),
             start: Instant::now(),
             serial: 0,
             pending: VecDeque::new(),
+            early: Vec::new(),
             stopped: false,
             exit: false,
             late: None,
         }
     }
 
+    /// The turn runs now: what was typed for it so far is given to it.
+    pub fn start(&mut self, running: TurnHandle, notes: &mut dyn Write) -> io::Result<()> {
+        self.running = Some(running);
+        for instruction in std::mem::take(&mut self.early) {
+            self.instruct(&instruction, notes)?;
+        }
+        Ok(())
+    }
+
+    /// Do `work` before the turn runs, and hear the keyboard meanwhile. A stop reaches the work
+    /// through what it is given, and is waited for: nothing of it goes on afterwards.
+    pub fn wait<T: Send>(&mut self, notes: &mut dyn Write, work: impl FnOnce(&Cancel) -> T + Send) -> io::Result<T> {
+        let cancel = self.preparing.clone();
+        if self.keyboard.is_none() {
+            return Ok(work(&cancel));
+        }
+        std::thread::scope(|scope| {
+            let (items, received) = mpsc::channel();
+            let report = Report { items, waiter: Waiter(std::thread::current()) };
+            let stop = cancel.clone();
+            scope.spawn(move || report.send(work(&stop)));
+            let done = self.until(&received, notes);
+            if done.is_err() {
+                // The scope waits for the work, which would go on to its own end.
+                cancel.cancel();
+            }
+            done?.ok_or_else(|| io::Error::other("the work ended without a result"))
+        })
+    }
+
     /// The next event of the turn, after what was typed before it. `None`: the turn is over.
     /// `events` are those of [`events`], made on this thread like the keyboard.
     pub fn next(&mut self, events: &mpsc::Receiver<Event>, notes: &mut dyn Write) -> io::Result<Option<Event>> {
+        self.until(events, notes)
+    }
+
+    /// What `source` sends next, with each line that is typed before it dealt with. `None`: it
+    /// sends no more. Its sender wakes this thread, as [`Report`] does.
+    fn until<T>(&mut self, source: &mpsc::Receiver<T>, notes: &mut dyn Write) -> io::Result<Option<T>> {
         loop {
             // What is typed once the turn takes no more input is the next prompt.
             let Some(keyboard) = self.keyboard.filter(|_| !self.stopped && self.late.is_none()) else {
-                return Ok(events.recv().ok());
+                return Ok(source.recv().ok());
             };
             match keyboard.lines.try_recv() {
                 Ok(line) => {
                     self.line(line?, notes)?;
                     continue;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => return Ok(events.recv().ok()),
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(source.recv().ok()),
                 Err(mpsc::TryRecvError::Empty) => {}
             }
-            match events.try_recv() {
-                Ok(event) => return Ok(Some(event)),
+            match source.try_recv() {
+                Ok(item) => return Ok(Some(item)),
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
                 // Neither has anything. Each wakes this thread after it sends, so one that sent
                 // since the two looks above ends this wait at once.
@@ -162,7 +202,7 @@ impl<'a> Steering<'a> {
     /// The answer to `ask`. `None`: the turn no longer waits for one, because it was stopped
     /// or an instruction took the place of the call.
     pub fn approve(&mut self, ask: &crate::Approval, notes: &mut dyn Write) -> io::Result<Option<bool>> {
-        if self.stopped || !self.pending.is_empty() {
+        if self.stopped || self.instructed() {
             return Ok(None);
         }
         if self.yes {
@@ -176,11 +216,25 @@ impl<'a> Steering<'a> {
         for line in ask.detail.lines() {
             writeln!(notes, "    {line}")?;
         }
+        self.reply(keyboard, "  allow? [y/N] ", notes)
+    }
+
+    /// Whether the user allows what was just shown, and wants it remembered. Only a yes that is
+    /// typed counts: `--yes` is about tools, and a stop or an instruction is no answer.
+    pub fn allow(&mut self, notes: &mut dyn Write) -> io::Result<bool> {
+        let Some(keyboard) = self.keyboard.filter(|_| !self.stopped && !self.instructed()) else { return Ok(false) };
+        let label = tr!("  allow and remember? [y/N] ", "  允許並記住嗎？[y/N] ");
+        Ok(self.reply(keyboard, label, notes)? == Some(true))
+    }
+
+    /// Ask with `label`, and take the answer that is typed once the question shows. `None`: the
+    /// turn was stopped or given an instruction meanwhile.
+    fn reply(&mut self, keyboard: &Keyboard, label: &str, notes: &mut dyn Write) -> io::Result<Option<bool>> {
         let id = keyboard.asked.get() + 1;
         keyboard.asked.set(id);
         keyboard.visible.store(id, Ordering::SeqCst);
         let reply = loop {
-            write!(notes, "  allow? [y/N] ")?;
+            write!(notes, "{label}")?;
             notes.flush()?;
             let Ok(line) = keyboard.lines.recv() else { break Some(false) };
             let line = line?;
@@ -193,7 +247,7 @@ impl<'a> Steering<'a> {
                 )?,
                 None => {
                     self.line(line, notes)?;
-                    if self.stopped || !self.pending.is_empty() {
+                    if self.stopped || self.instructed() {
                         break None;
                     }
                 }
@@ -203,6 +257,11 @@ impl<'a> Steering<'a> {
         Ok(reply)
     }
 
+    /// An instruction waits to be applied, or to be given to a turn that does not run yet.
+    fn instructed(&self) -> bool {
+        !self.pending.is_empty() || !self.early.is_empty()
+    }
+
     fn line(&mut self, line: Line, notes: &mut dyn Write) -> io::Result<()> {
         let text = line.text.trim();
         let (command, args) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
@@ -210,17 +269,20 @@ impl<'a> Steering<'a> {
             "/stop" | "/exit" | "/quit" if args.is_empty() => {
                 self.exit = command != "/stop";
                 self.stopped = true;
-                self.running.stop();
+                match &self.running {
+                    Some(running) => running.stop(),
+                    None => self.preparing.cancel(),
+                }
                 return writeln!(notes, "{}", tr!("[Stopping]", "[正在停止]"));
             }
             "/status" if args.is_empty() => {
                 let elapsed = crate::util::took(self.start.elapsed());
                 let n = self.pending.len();
-                return writeln!(
-                    notes,
-                    "{}",
-                    trf!("[Running · {elapsed} · pending {n}]", "[執行中 · {elapsed} · 待套用 {n}]")
-                );
+                let state = match self.running {
+                    Some(_) => trf!("[Running · {elapsed} · pending {n}]", "[執行中 · {elapsed} · 待套用 {n}]"),
+                    None => trf!("[Connecting MCP servers · {elapsed}]", "[正在連線 MCP 伺服器 · {elapsed}]"),
+                };
+                return writeln!(notes, "{state}");
             }
             "/steer" if !args.trim().is_empty() => args.trim(),
             "" => return Ok(()),
@@ -237,9 +299,17 @@ impl<'a> Steering<'a> {
             }
             _ => text,
         };
+        self.instruct(instruction, notes)
+    }
+
+    fn instruct(&mut self, instruction: &str, notes: &mut dyn Write) -> io::Result<()> {
+        let Some(running) = &self.running else {
+            self.early.push(instruction.to_owned());
+            return Ok(());
+        };
         self.serial += 1;
         let id = self.serial.to_string();
-        if self.running.steer(&id, instruction) {
+        if running.steer(&id, instruction) {
             writeln!(notes, "{}", trf!("[Queued #{id}]", "[已排入 #{id}]"))?;
             self.pending.push_back((id, instruction.to_owned()));
         } else {
@@ -326,7 +396,8 @@ mod tests {
             detail: String::new(),
             action: Action::Read(vec![]),
         };
-        let mut steering = Steering::new(Some(&keyboard), false, handle.clone());
+        let mut steering = Steering::new(Some(&keyboard), false);
+        steering.start(handle.clone(), &mut Vec::new()).unwrap();
         for (approval, text) in [(0, "y"), (1, "/status"), (1, "n"), (1, "y"), (2, "yes")] {
             tx.send(Ok(Line { approval, text: text.into() })).unwrap();
         }
@@ -352,8 +423,9 @@ mod tests {
         assert!(matches!(recv(), Event::Usage(_)));
         let Event::NeedsApproval(ask) = recv() else { panic!() };
         let keyboard = Keyboard::start(&b"/steer explain instead\n"[..]);
-        let mut steering = Steering::new(Some(&keyboard), false, handle.clone());
+        let mut steering = Steering::new(Some(&keyboard), false);
         let mut notes = Vec::new();
+        steering.start(handle.clone(), &mut notes).unwrap();
         assert_eq!(steering.approve(&ask, &mut notes).unwrap(), None);
         assert!(String::from_utf8_lossy(&notes).contains("Queued #1"));
         assert!(!String::from_utf8_lossy(&notes).contains("Applied"));
@@ -381,11 +453,47 @@ mod tests {
         assert!(matches!(recv(), Event::Usage(_)));
         let Event::NeedsApproval(ask) = recv() else { panic!() };
         let keyboard = Keyboard::start(&b"/stop\nnext prompt\n"[..]);
-        let mut steering = Steering::new(Some(&keyboard), false, handle);
+        let mut steering = Steering::new(Some(&keyboard), false);
+        steering.start(handle, &mut Vec::new()).unwrap();
         assert_eq!(steering.approve(&ask, &mut Vec::new()).unwrap(), None);
         assert!(steering.stopped && !steering.exit);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected));
         assert_eq!(keyboard.prompt().unwrap().as_deref(), Some("next prompt"));
+    }
+
+    #[test]
+    fn before_the_turn_runs_a_stop_ends_the_work_for_it_and_an_instruction_waits_for_it() {
+        let (engine, request, _) = fixture();
+        // Each line is typed after a while: the first during the work, the second at the question.
+        let keyboard = Keyboard::start(io::BufReader::new(Late(b"explain first\n")));
+        let mut steering = Steering::new(Some(&keyboard), false);
+        let mut notes = Vec::new();
+        // The work goes on to its end, long enough for the line: an instruction is not a stop.
+        let worked = steering.wait(&mut notes, |cancel| {
+            std::thread::sleep(Duration::from_millis(300));
+            cancel.is_cancelled()
+        });
+        assert!(!worked.unwrap());
+        assert!(!steering.allow(&mut notes).unwrap(), "an instruction is no yes to a question");
+        assert!(notes.is_empty());
+        let (sink, received) = events();
+        steering.start(engine.start(request, sink), &mut notes).unwrap();
+        assert!(String::from_utf8_lossy(&notes).contains("Queued #1"));
+        while steering
+            .next(&received, &mut notes)
+            .unwrap()
+            .is_some_and(|event| !matches!(event, Event::NeedsApproval(_)))
+        {}
+
+        let keyboard = Keyboard::start(io::BufReader::new(Late(b"/stop\n")));
+        let mut steering = Steering::new(Some(&keyboard), false);
+        let stopped = steering.wait(&mut Vec::new(), |cancel| {
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            true
+        });
+        assert!(stopped.unwrap() && steering.stopped && !steering.exit);
     }
 
     /// Input that is typed after a while.
@@ -411,7 +519,8 @@ mod tests {
             let handle = engine.start(request, sink);
             // The turn asks and then says nothing, and nothing is typed yet.
             let keyboard = Keyboard::start(io::BufReader::new(Late(b"/stop\n")));
-            let mut steering = Steering::new(Some(&keyboard), false, handle.clone());
+            let mut steering = Steering::new(Some(&keyboard), false);
+            steering.start(handle.clone(), &mut Vec::new()).unwrap();
             let mut seen = Vec::new();
             while let Some(event) = steering.next(&received, &mut Vec::new()).unwrap() {
                 seen.push(event);
@@ -424,7 +533,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(100));
                 drop(sink);
             });
-            let gone = Steering::new(Some(&silent), false, handle).next(&received, &mut Vec::new()).unwrap();
+            let gone = Steering::new(Some(&silent), false).next(&received, &mut Vec::new()).unwrap();
             done.send((seen, steering.stopped, gone)).unwrap();
         });
         let (seen, stopped, gone) = finished.recv_timeout(Duration::from_secs(5)).expect("nothing ended the wait");

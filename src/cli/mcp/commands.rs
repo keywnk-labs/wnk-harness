@@ -1,6 +1,6 @@
 //! All commands here work without a model. Only Test and Tools contact a server.
 
-use super::{Connecting, Options, Session, load};
+use super::{Options, Session, Steering, load};
 use anyhow::{bail, ensure};
 use std::io::Write;
 
@@ -53,7 +53,7 @@ impl Session {
         &mut self,
         op: Operation,
         options: &Options,
-        input: &mut Connecting<'_>,
+        input: &mut Steering<'_>,
         notes: &mut dyn Write,
     ) -> anyhow::Result<String> {
         if op == Operation::Init {
@@ -185,7 +185,7 @@ mod tests {
         let mut session = Session::default();
         let mut run = |line| {
             session
-                .command(Operation::interactive(line).unwrap(), &opts, &mut Connecting::default(), &mut Vec::new())
+                .command(Operation::interactive(line).unwrap(), &opts, &mut Steering::new(None, false), &mut Vec::new())
                 .unwrap()
         };
         assert!(run("").contains("example"));

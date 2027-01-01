@@ -5,7 +5,7 @@
 mod commands;
 pub use commands::Operation;
 
-use super::{Options, input::Connecting};
+use super::{Options, input::Steering};
 use crate::mcp::{Authorized, Config, Connection, Error, Launch, Server, Target, Trust};
 use anyhow::{Context, ensure};
 use std::collections::BTreeMap;
@@ -57,7 +57,7 @@ fn load(options: &Options) -> anyhow::Result<Config> {
 fn approve(
     launch: &Launch<'_>,
     trust: &Trust,
-    input: &mut Connecting<'_>,
+    input: &mut Steering<'_>,
     notes: &mut dyn Write,
 ) -> anyhow::Result<bool> {
     if trust.allows(launch) {
@@ -96,7 +96,7 @@ impl Session {
         &mut self,
         options: &Options,
         only: Option<&str>,
-        input: &mut Connecting<'_>,
+        input: &mut Steering<'_>,
         notes: &mut dyn Write,
     ) -> anyhow::Result<Vec<Arc<Connection>>> {
         let config = load(options)?;
@@ -289,12 +289,12 @@ mod tests {
         let ended = || fs::remove_file(home.join("closed")).is_ok();
         let turn = |session: &mut Session| {
             let mut notes = Vec::new();
-            let found = session.discover(&options, None, &mut Connecting::default(), &mut notes).unwrap();
+            let found = session.discover(&options, None, &mut Steering::new(None, false), &mut notes).unwrap();
             (found.len(), String::from_utf8(notes).unwrap())
         };
         let switch = |session: &mut Session, on: bool| {
             let op = Operation::Enable("demo".into(), on);
-            session.command(op, &options, &mut Connecting::default(), &mut Vec::new()).unwrap();
+            session.command(op, &options, &mut Steering::new(None, false), &mut Vec::new()).unwrap();
         };
         let mut session = Session::default();
         assert!(turn(&mut session).1.contains("MCP demo · 2 tools"));
@@ -312,7 +312,8 @@ mod tests {
         switch(&mut session, true);
         assert_eq!((turn(&mut session).0, started(), ended()), (1, 3, false));
         // A look at one server leaves the others as they are, and uses one that is connected.
-        assert!(session.discover(&options, Some("demo"), &mut Connecting::default(), &mut Vec::new()).is_ok());
+        let mut nobody = Steering::new(None, false);
+        assert!(session.discover(&options, Some("demo"), &mut nobody, &mut Vec::new()).is_ok());
         assert_eq!((started(), ended()), (3, false));
         drop(session);
         assert!(ended());

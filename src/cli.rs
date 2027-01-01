@@ -318,16 +318,17 @@ impl Turn<'_> {
                 return Ok(Ended { failed: true, ..Ended::default() });
             }
         };
-        let mut connecting = input::Connecting::new(keyboard);
-        let connections = match mcp.discover(options, None, &mut connecting, notes) {
+        let mut steering = Steering::new(keyboard, options.yes);
+        let connections = match mcp.discover(options, None, &mut steering, notes) {
             Ok(connected) => connected,
             Err(problem) => {
                 writeln!(notes, "MCP: {problem:#}")?;
                 Vec::new()
             }
         };
-        if connecting.stopped {
-            return Ok(Ended { failed: true, exit: connecting.exit, ..Default::default() });
+        if steering.stopped {
+            writeln!(notes, "{}", tr!("[Stopped]", "[已停止]"))?;
+            return Ok(Ended { failed: true, exit: steering.exit, ..Default::default() });
         }
         if !connections.is_empty() {
             let mut taken = engine.tool_names().chain(tools.iter().map(|t| t.name())).map(String::from).collect();
@@ -338,8 +339,7 @@ impl Turn<'_> {
         let mut meter = usage::Meter::begin();
         let (sink, received) = input::events();
         let running = engine.start_with(request, tools, sink);
-        let mut steering = Steering::new(keyboard, options.yes, running.clone());
-        connecting.forward(&mut steering, notes)?;
+        steering.start(running.clone(), notes)?;
         let (mut session, mut failed, mut said) = (None, false, false);
         // The line of what the model says is ended before anything about the turn.
         let end_line = |said: &mut bool, out: &mut dyn Write| -> std::io::Result<()> {
@@ -543,7 +543,7 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
                 Input::Keyboard(keyboard) => Some(keyboard),
                 Input::Pipe(_) => None,
             };
-            let mut controls = input::Connecting::new(keyboard);
+            let mut controls = Steering::new(keyboard, false);
             let result = mcp::Session::default().command(operation, &options, &mut controls, notes);
             print_local(result, out, notes)
         }
@@ -682,7 +682,7 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
                         return Ok(0);
                     }
                     if line.split_whitespace().next() == Some("/mcp") {
-                        let mut controls = input::Connecting::new(Some(&keyboard));
+                        let mut controls = Steering::new(Some(&keyboard), false);
                         let result = McpCommand::interactive(&line[4..])
                             .and_then(|op| mcp.command(op, &options, &mut controls, notes));
                         if controls.exit {
