@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, bail};
@@ -146,89 +146,71 @@ impl Totals {
 }
 
 pub(super) fn interactive(home: &Path, session: Option<&str>, command: &str, args: &str) -> anyhow::Result<String> {
-    let scope = match (command, args.trim()) {
-        ("/context", "") => "context",
-        ("/cost", "") | ("/usage", "") => "",
-        ("/usage", scope) => return report(home, None, scope),
+    let current = || session.context(tr!("Select a conversation first.", "請先選擇對話。"));
+    match (command, args.trim()) {
+        ("/context", "") => last_context(home, current()?),
+        ("/cost", "") | ("/usage", "") => report(home, Some(current()?), ""),
+        ("/usage", scope) => report(home, None, scope),
         _ => bail!(tr!("Unexpected argument", "多餘的參數")),
-    };
-    let id = session.context(tr!("Select a conversation first.", "請先選擇對話。"))?;
-    report(home, Some(id), scope)
+    }
+}
+
+/// Which records a report covers, and how it breaks them down.
+#[derive(Clone, Copy)]
+enum Scope {
+    All,
+    Today,
+    Week,
+    Month,
+    Models,
 }
 
 pub(super) fn report(home: &Path, session: Option<&str>, scope: &str) -> anyhow::Result<String> {
+    let scope = match scope {
+        "" | "all" => Scope::All,
+        "today" => Scope::Today,
+        "week" => Scope::Week,
+        "month" => Scope::Month,
+        "models" => Scope::Models,
+        _ => bail!("usage [today|week|month|models|all]"),
+    };
     report_on(home, session, scope, Local::now().date_naive())
 }
 
-fn report_on(home: &Path, session: Option<&str>, scope: &str, today: NaiveDate) -> anyhow::Result<String> {
+fn report_on(home: &Path, session: Option<&str>, scope: Scope, today: NaiveDate) -> anyhow::Result<String> {
     let since = match scope {
-        "today" => Some(today),
-        "week" => today.checked_sub_days(Days::new(6)),
-        "month" => today.with_day(1),
-        "" | "all" | "models" => None,
-        "context" if session.is_some() => None,
-        _ => bail!("usage [today|week|month|models|all]"),
+        Scope::Today => Some(today),
+        Scope::Week => today.checked_sub_days(Days::new(6)),
+        Scope::Month => today.with_day(1),
+        Scope::All | Scope::Models => None,
     };
+    let first_month = since.map(|start| start.format("%Y-%m").to_string());
     let mut total = Totals::default();
     let mut models = BTreeMap::<String, Totals>::new();
     let mut days = BTreeMap::<NaiveDate, Totals>::new();
-    let mut latest = None;
-    let mut skipped = 0;
-    let mut tools = 0u128;
-    let first_month = since.map(|start| start.format("%Y-%m").to_string());
-    let entries = match fs::read_dir(home.join("usage")) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(no_records()),
-        Err(e) => return Err(e.into()),
-    };
-    for entry in entries {
-        let path = entry?.path();
-        let Some(month) = path.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".jsonl")) else {
-            continue;
-        };
-        if first_month.as_deref().is_some_and(|first| month < first) {
+    let (mut tools, mut damaged) = (0u128, 0);
+    for (month, path) in months(home)? {
+        if first_month.as_ref().is_some_and(|first| month < *first) {
             continue;
         }
-        // A line that a crash cut short is counted and passed over.
-        for line in BufReader::new(File::open(&path)?).split(b'\n') {
-            let Ok(row) = serde_json::from_slice::<Record>(&line?) else {
-                skipped += 1;
-                continue;
-            };
-            if session.is_some_and(|id| row.session != id) {
-                continue;
-            }
-            let (at, day) = (row.at, row.at.date_naive());
-            if since.is_some_and(|start| day < start) {
-                continue;
+        damaged += read(&path, |row| {
+            let day = row.at.date_naive();
+            if session.is_some_and(|id| row.session != id) || since.is_some_and(|start| day < start) {
+                return;
             }
             tools += u128::from(row.tools);
-            if scope == "context" {
-                if let Some(value) = context(&row.requests)
-                    && latest.as_ref().is_none_or(|(time, _)| at >= *time)
-                {
-                    latest = Some((at, value));
-                }
-                continue;
-            }
             for request in &row.requests {
                 total.add(request);
                 match scope {
-                    "models" => models.entry(request.model.clone()).or_default().add(request),
-                    "week" | "month" => days.entry(day).or_default().add(request),
-                    _ => {}
+                    Scope::Models => models.entry(request.model.clone()).or_default().add(request),
+                    Scope::Week | Scope::Month => days.entry(day).or_default().add(request),
+                    Scope::All | Scope::Today => {}
                 }
             }
-        }
+        })?;
     }
     let mut lines = Vec::new();
-    if scope == "context" {
-        lines.push(
-            latest
-                .map(|(_, value)| value)
-                .unwrap_or_else(|| tr!("No reported context size.", "尚無上下文用量。").into()),
-        );
-    } else if total.calls == 0 {
+    if total.calls == 0 {
         lines.push(no_records());
     } else {
         let stats = total.summary();
@@ -240,10 +222,60 @@ fn report_on(home: &Path, session: Option<&str>, scope: &str, today: NaiveDate) 
             lines.push(format!("  {day} · {}", daily.summary()));
         }
     }
-    if skipped != 0 {
-        lines.push(trf!("Damaged records skipped: {skipped}", "已略過 {skipped} 筆損壞紀錄。"));
+    if damaged != 0 {
+        lines.push(trf!("Damaged records skipped: {damaged}", "已略過 {damaged} 筆損壞紀錄。"));
     }
     Ok(lines.join("\n"))
+}
+
+/// The size of the conversation `session`, as the latest of its turns reported it.
+fn last_context(home: &Path, session: &str) -> anyhow::Result<String> {
+    // Files and the lines of each are in the order of time: the newest file that has one ends the search.
+    for (_, path) in months(home)?.into_iter().rev() {
+        let mut latest = None;
+        read(&path, |row| {
+            if row.session == session
+                && let Some(size) = context(&row.requests)
+            {
+                latest = Some(size);
+            }
+        })?;
+        if let Some(size) = latest {
+            return Ok(size);
+        }
+    }
+    Ok(tr!("No reported context size.", "尚無上下文用量。").into())
+}
+
+/// The monthly files with the month each is named for, oldest first.
+fn months(home: &Path) -> io::Result<Vec<(String, PathBuf)>> {
+    let entries = match fs::read_dir(home.join("usage")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut months = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if let Some(month) = path.file_name().and_then(|s| s.to_str()).and_then(|s| s.strip_suffix(".jsonl")) {
+            months.push((month.to_owned(), path));
+        }
+    }
+    months.sort();
+    Ok(months)
+}
+
+/// Show `visit` each record of a file, in the order they were written. Returns how many lines
+/// were none: a crash can cut one short.
+fn read(path: &Path, mut visit: impl FnMut(Record)) -> io::Result<usize> {
+    let mut damaged = 0;
+    for line in BufReader::new(File::open(path)?).split(b'\n') {
+        match serde_json::from_slice(&line?) {
+            Ok(record) => visit(record),
+            Err(_) => damaged += 1,
+        }
+    }
+    Ok(damaged)
 }
 
 fn no_records() -> String {
@@ -334,23 +366,26 @@ mod tests {
             .append(&home)
             .unwrap();
         }
-        let report = |scope| report_on(&home, None, scope, today).unwrap();
-        assert!(report("today").contains("requests 1"));
-        assert!(report("month").contains("requests 2"));
-        assert!(report("week").contains("requests 3"));
-        assert!(report("week").contains("2025-12-27"));
-        assert!(!report("week").contains("2025-12-26"));
-        assert!(report("models").contains("local/chat · requests 3"));
-        assert!(report("all").contains("$0.00076800"));
+        let on = |scope| report_on(&home, None, scope, today).unwrap();
+        assert!(on(Scope::Today).contains("requests 1"));
+        assert!(on(Scope::Month).contains("requests 2"));
+        assert!(on(Scope::Week).contains("requests 3"));
+        assert!(on(Scope::Week).contains("2025-12-27"));
+        assert!(!on(Scope::Week).contains("2025-12-26"));
+        assert!(on(Scope::Models).contains("local/chat · requests 3"));
+        assert!(on(Scope::All).contains("$0.00076800"));
         assert!(interactive(&home, Some("root"), "/cost", "").unwrap().contains("requests 3"));
         assert!(interactive(&home, Some("root"), "/context", "").unwrap().contains("15.0%"));
-        assert_eq!(report_on(&home, Some("fork"), "", today).unwrap(), no_records());
-        assert!(report_on(&home, None, "typo", today).is_err());
+        assert_eq!(report_on(&home, Some("fork"), Scope::All, today).unwrap(), no_records());
+        assert!(interactive(&home, Some("fork"), "/context", "").unwrap().contains("No reported context size"));
+        // The context size is no scope of a report.
+        assert!(report(&home, Some("root"), "context").is_err());
+        assert!(report(&home, None, "typo").is_err());
         let command =
             crate::cli::parse(["--home", home.to_str().unwrap(), "--usage", "models"].map(String::from)).unwrap();
         let mut out = Vec::new();
         assert_eq!(crate::cli::run(command, &mut &b""[..], &mut out, &mut Vec::new()).unwrap(), 0);
-        assert_eq!(String::from_utf8(out).unwrap().trim(), report("models"));
+        assert_eq!(String::from_utf8(out).unwrap().trim(), on(Scope::Models));
     }
 
     #[test]
