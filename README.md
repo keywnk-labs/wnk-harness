@@ -182,7 +182,7 @@ this prompt alone. The engine itself never discovers skills for a host.
 
 Run `wnk-harness --mcp-init` to create `mcp/mcp.toml` under the harness home, alongside the `skills/` directory.
 Running it again prints the path and preserves the file. No servers are configured by default.
-If you used an earlier development build, move any existing `mcp.toml` and `mcp-trust.json` into `mcp/` before initializing.
+The client speaks MCP 2026-07-28. A server that knows only an earlier version is reported and not connected.
 
 ### Try a local server
 
@@ -371,7 +371,7 @@ Results are ordinary OpenAI-compatible function calls and tool messages.
 | Command | Effect |
 |---|---|
 | `--mcp-list`, `/mcp` or `/mcp list` | Read configuration offline. The interactive list includes the last discovery result. |
-| `--mcp-test NAME` or `/mcp test NAME` | Verify a server, show the negotiated revision and count allowed tools. |
+| `--mcp-test NAME` or `/mcp test NAME` | Verify a server and count allowed tools. |
 | `--mcp-tools [NAME]` or `/mcp tools [NAME]` | Discover tools on one server or all enabled servers. |
 | `/mcp enable NAME` or `/mcp disable NAME` | Override the setting for this CLI session only. |
 | `/mcp login NAME [CLIENT_ID]` or `/mcp logout NAME` | Sign in to an HTTP server or clear the session's credentials. |
@@ -389,8 +389,8 @@ Both private and public entries stay within the connection, including cached res
 Expired entries are discarded on failure. A Rust host can call `Connection::refreshed` to get a
 new snapshot while an existing turn keeps its own tool names and schemas, or `mcp::prepare` to
 refresh its open connections and connect the others in one step.
-On modern servers that advertise list changes, the client opens a `subscriptions/listen`
-stream for tools, resources and prompts. Legacy servers send changes directly. A notification
+On servers that advertise list changes, the client opens a `subscriptions/listen`
+stream for tools, resources and prompts. A notification
 invalidates the corresponding pages before their TTL expires. New tool definitions appear
 on the next turn. If a subscription is unavailable, ordinary TTL checks still apply, and the
 client does not ask that connection for one again.

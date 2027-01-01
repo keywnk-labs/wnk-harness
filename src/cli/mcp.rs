@@ -24,11 +24,10 @@ fn source_label(project: bool) -> &'static str {
 }
 
 fn summary(connection: &Connection) -> String {
-    let count = match connection.tools().len() {
+    match connection.tools().len() {
         1 => tr!("1 tool", "1 個工具").to_owned(),
         n => trf!("{n} tools", "{n} 個工具"),
-    };
-    format!("{count} · {}", connection.version())
+    }
 }
 
 #[derive(Default)]

@@ -96,7 +96,7 @@ pub enum Error {
     Auth,
     #[error("MCP OAuth failed during {step}: {reason}")]
     OAuth { step: &'static str, reason: String },
-    #[error("no compatible MCP protocol version")]
+    #[error("MCP server does not speak protocol version 2026-07-28")]
     Version,
     #[error("MCP server did not return a valid tool list: {0}")]
     List(String),

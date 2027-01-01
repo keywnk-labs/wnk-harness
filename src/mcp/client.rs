@@ -20,8 +20,8 @@ use crate::{
 };
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, RoleClient,
-    model::{ContentBlock, PaginatedRequestParams, ProtocolVersion},
-    service::RunningService,
+    model::{ContentBlock, ErrorCode, PaginatedRequestParams, ProtocolVersion},
+    service::{ClientInitializeError, RunningService},
 };
 use serde_json::Value;
 use tokio::sync::{Notify, Semaphore, mpsc::unbounded_channel, watch};
@@ -61,7 +61,6 @@ struct Call {
 /// last one, ends the server program and waits for it to stop.
 pub struct Connection {
     link: Arc<Link>,
-    version: String,
     tools: Vec<Tool>,
 }
 
@@ -83,9 +82,6 @@ impl Drop for Link {
 impl Connection {
     pub fn name(&self) -> &str {
         &self.link.plan.name
-    }
-    pub fn version(&self) -> &str {
-        &self.version
     }
     pub fn tools(&self) -> &[Tool] {
         &self.tools
@@ -192,7 +188,7 @@ pub(super) async fn stopped(cancel: &Cancel) {
     told.notified().await
 }
 
-type Discovery = Result<(String, Vec<Tool>), Error>;
+type Discovery = Result<Vec<Tool>, Error>;
 
 /// A connection that is being made on the worker.
 struct Starting {
@@ -202,12 +198,12 @@ struct Starting {
 
 impl Starting {
     fn wait(self) -> Result<Connection, Error> {
-        let (version, tools) = self.ready.recv().map_err(|_| Error::Closed)??;
-        Ok(Connection { link: self.link, version, tools })
+        let tools = self.ready.recv().map_err(|_| Error::Closed)??;
+        Ok(Connection { link: self.link, tools })
     }
 }
 
-/// Connect these servers together. Each starts its transport, negotiates a revision and lists
+/// Connect these servers together. Each starts its transport, asks what the server has and lists
 /// its tools, without calling any of them. The results are in the order of the plans.
 pub fn connect(plans: Vec<Authorized>, cancel: &Cancel) -> Vec<Result<Connection, Error>> {
     prepare(plans.into_iter().map(|plan| (plan, None)), cancel)
@@ -250,10 +246,9 @@ impl Authorized {
 
     async fn negotiate(self: &Arc<Self>) -> Result<Service, Error> {
         let client = Arc::new(Handler::new(self.clone()));
-        let mode = ClientLifecycleMode::Auto {
-            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-            legacy_version: Some(ProtocolVersion::V_2025_11_25),
-        };
+        // One version of the protocol is spoken. A server of an earlier one is told so, and
+        // is not tried with the handshake that it knows.
+        let mode = ClientLifecycleMode::Discover { preferred_versions: vec![ProtocolVersion::V_2026_07_28] };
         let service = match &self.program {
             Some(program) => {
                 let pipes = super::stdio::spawn(program, &self.folder, &self.server.args, &self.variables)?;
@@ -267,7 +262,9 @@ impl Authorized {
         };
         service.map_err(|error| match error {
             _ if error.is_authorization_required() => Error::Auth,
-            rmcp::service::ClientInitializeError::NoCompatibleProtocolVersion { .. } => Error::Version,
+            ClientInitializeError::NoCompatibleProtocolVersion { .. } => Error::Version,
+            // What a server of an earlier version says of `server/discover`.
+            ClientInitializeError::JsonRpcError(said) if said.code == ErrorCode::METHOD_NOT_FOUND => Error::Version,
             _ => Error::Handshake(super::reason(error, &self.secrets)),
         })
     }
@@ -399,12 +396,12 @@ struct Changes {
     refused: bool,
 }
 
-// The SDK invalidates the appropriate cached pages before routing each notification.
-// Modern peers deliver these through a subscription. Legacy peers send them directly.
+// The SDK invalidates the appropriate cached pages before routing each notification of the
+// subscription.
 async fn listen(service: &Service, plan: &Authorized, changes: &mut Changes) {
     use rmcp::model::SubscriptionFilter;
     let Some(info) = service.peer_info() else { return };
-    if changes.refused || info.protocol_version != ProtocolVersion::V_2026_07_28 {
+    if changes.refused {
         return;
     }
     while changes.stream.try_join_next().is_some() {}
@@ -439,16 +436,13 @@ async fn listen(service: &Service, plan: &Authorized, changes: &mut Changes) {
 async fn discover_tools(service: &Service, plan: &Authorized, changes: &mut Changes) -> Discovery {
     listen(service, plan, changes).await;
     let info = service.peer_info().ok_or_else(|| Error::Handshake("the server said nothing of itself".into()))?;
-    if !ProtocolVersion::KNOWN_VERSIONS.contains(&info.protocol_version) {
-        return Err(Error::Version);
-    }
     let mut tools = if info.capabilities.tools.is_some() {
         catalog(service, &plan.server, &plan.secrets).await?
     } else {
         Vec::new()
     };
     super::operations::add(&mut tools, &info.capabilities, &plan.server);
-    Ok((info.protocol_version.to_string(), tools))
+    Ok(tools)
 }
 
 /// The most that the tools of one server may take together. More fits no conversation:

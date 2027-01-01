@@ -102,7 +102,7 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
         "server/discover" if matches!(mode, "changes" | "deaf") => {
             json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true}},"ttlMs":60000,"cacheScope":"private"})
         }
-        "server/discover" if mode == "legacy" => {
+        "server/discover" if mode == "earlier" => {
             return Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"unsupported"}}));
         }
         "server/discover" if mode == "resources" => {
@@ -139,9 +139,6 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
         }
         "server/discover" => {
             json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"})
-        }
-        "initialize" => {
-            json!({"serverInfo":{"name":"fixture","version":"1"},"protocolVersion":"2025-11-25","capabilities":{"tools":{}}})
         }
         "tools/list" if mode == "changes" => {
             let name = if Path::new("changed").exists() { "next" } else { "echo" };
@@ -273,19 +270,16 @@ pub(crate) fn open(text: &str, folder: &Path) -> Result<Connection, Error> {
 }
 
 #[test]
-fn both_lifecycles_page_and_close_without_calling_a_tool() {
-    for (mode, version) in [("modern", "2026-07-28"), ("legacy", "2025-11-25")] {
-        let dir = crate::test_temp::case();
-        let connection = open(&referring(mode), dir.path()).unwrap();
-        assert_eq!(connection.version(), version);
-        assert_eq!(connection.tools().len(), 2);
-        assert!(!connection.tools()[0].description.contains("example-secret"));
-        drop(connection);
-        let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
-        assert_eq!(trace.matches("tools/list").count(), 2);
-        assert!(!trace.contains("tools/call"));
-        assert!(dir.path().join("closed").exists());
-    }
+fn a_connection_pages_and_closes_without_calling_a_tool() {
+    let dir = crate::test_temp::case();
+    let connection = open(&referring("modern"), dir.path()).unwrap();
+    assert_eq!(connection.tools().len(), 2);
+    assert!(!connection.tools()[0].description.contains("example-secret"));
+    drop(connection);
+    let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+    assert_eq!(trace.matches("tools/list").count(), 2);
+    assert!(!trace.contains("tools/call"));
+    assert!(dir.path().join("closed").exists());
 }
 
 #[test]
@@ -308,6 +302,13 @@ fn rejects_an_unsupported_protocol_before_listing_tools() {
     let dir = crate::test_temp::case();
     assert!(matches!(open(&settings("incompatible"), dir.path()), Err(Error::Version | Error::Handshake(_))));
     assert!(!std::fs::read_to_string(dir.path().join("trace")).unwrap().contains("tools/list"));
+}
+
+#[test]
+fn a_server_of_an_earlier_protocol_is_told_so_and_not_tried_with_its_handshake() {
+    let dir = crate::test_temp::case();
+    assert!(matches!(open(&settings("earlier"), dir.path()), Err(Error::Version)));
+    assert_eq!(std::fs::read_to_string(dir.path().join("trace")).unwrap().trim(), "\"server/discover\"");
 }
 
 #[test]

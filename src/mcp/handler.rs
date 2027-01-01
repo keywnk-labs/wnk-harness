@@ -1,14 +1,11 @@
-//! Requests from a server are scoped to the active approved call.
+//! What a server asks or reports is about the approved call that runs. It asks in its answer
+//! to that call ([`super::tasks`]): no request of its own is taken.
 use super::{Authorized, Error, client::Notice};
 use crate::{
     tools::ToolEvent,
     util::{cut, lock},
 };
-use rmcp::{
-    ClientHandler, ErrorData, RoleClient,
-    model::*,
-    service::{NotificationContext, RequestContext},
-};
+use rmcp::{ClientHandler, RoleClient, model::*, service::NotificationContext};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex, mpsc},
@@ -175,13 +172,6 @@ impl ClientHandler for Handler {
                 .with_url(UrlElicitationCapability::new()),
         );
         ClientConfig::new(caps, Implementation::new("wnk-harness", env!("CARGO_PKG_VERSION")))
-    }
-    async fn create_elicitation(
-        &self,
-        request: ElicitRequestParams,
-        _context: RequestContext<RoleClient>,
-    ) -> Result<ElicitResult, ErrorData> {
-        Ok(self.elicit(request).await)
     }
     async fn on_progress(&self, note: ProgressNotificationParam, _: NotificationContext<RoleClient>) {
         self.progress(note.progress, note.total, note.message.as_deref());
