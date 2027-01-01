@@ -6,6 +6,10 @@ Run the local debug build of Wnk Harness with any CLI arguments.
 .EXAMPLE
 .\scripts\dev.ps1 --repo-map ThreadStore
 .EXAMPLE
+.\scripts\dev.ps1 --mcp-init
+.EXAMPLE
+.\scripts\dev.ps1 --mcp-test demo
+.EXAMPLE
 .\scripts\dev.ps1 -C C:\work\project "Explain the entry point"
 #>
 $repo = Split-Path -Parent $PSScriptRoot
@@ -28,7 +32,8 @@ if (!$env:WNK_HARNESS_HOME -and $args -notcontains '--home') {
         }
     }
     # Only the default development models.toml can opt in to this Windows account's saved key.
-    $loadKey = $env:OS -eq 'Windows_NT' -and !$env:WNK_HARNESS_DEV_API_KEY -and
+    $diagnostic = $args -match '^--mcp-(init|list|tools|test)$'
+    $loadKey = !$diagnostic -and $env:OS -eq 'Windows_NT' -and !$env:WNK_HARNESS_DEV_API_KEY -and
         $args -notcontains '--models' -and $defaults -notcontains '--models' -and
         (Test-Path -LiteralPath $devKey -PathType Leaf) -and (Test-Path -LiteralPath $devModels -PathType Leaf) -and
         (Select-String -LiteralPath $devModels -SimpleMatch '${WNK_HARNESS_DEV_API_KEY}' -Quiet)
