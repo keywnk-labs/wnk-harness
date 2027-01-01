@@ -119,7 +119,7 @@ impl<'a> Search<'a> {
     }
 
     fn find(&self, args: &Value) -> Result<String> {
-        let Query { query, limit, offset } = serde_json::from_value(args.clone())?;
+        let Query { query, limit, offset } = Query::deserialize(args)?;
         let limit = limit.unwrap_or(4);
         ensure!((1..=MAX_PAGE).contains(&limit), "limit must be 1 to {MAX_PAGE}");
         ensure!((1..=128).contains(&query.chars().count()), "query must be 1 to 128 characters");

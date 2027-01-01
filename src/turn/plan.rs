@@ -33,7 +33,7 @@ pub struct Plan {
 
 impl Plan {
     fn parse(args: &Value) -> anyhow::Result<Self> {
-        let plan: Self = serde_json::from_value(args.clone())?;
+        let plan = Self::deserialize(args)?;
         ensure!((1..=24).contains(&plan.steps.len()), "Expected 1 to 24 steps");
         let mut active = 0;
         for item in &plan.steps {
