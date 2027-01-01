@@ -327,7 +327,7 @@ mod tests {
         let mut notes = Vec::new();
         let options = Options { home: Some(home.clone()), ..Default::default() };
         let turn = Turn { engine: &engine, options: &options, request, skill: None };
-        let ended = turn.run(None, &mut out, &mut notes).unwrap();
+        let ended = turn.run(&mut Default::default(), None, &mut out, &mut notes).unwrap();
         assert!(!ended.failed);
         assert_eq!(out, b"secret-answer\n");
         assert!(String::from_utf8(notes).unwrap().contains("USD $0.00000400"));

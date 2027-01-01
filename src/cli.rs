@@ -12,6 +12,7 @@
 
 mod hooks;
 mod input;
+mod mcp;
 mod sessions;
 mod skills;
 mod usage;
@@ -51,6 +52,7 @@ A turn:
       --hooks <file>     run trusted before/after commands from this TOML file
       --skill <name>     load this skill for each turn (repeatable)
       --trust-project-skills  include .agents/skills under -C or the current directory
+      --trust-project-mcp  include .mcp.json under -C or the current directory
       --shared-skills    include ~/.agents/skills
       --thinking         show what the model thinks
       --lang <en|zh-TW>  the language of its errors and notes
@@ -109,6 +111,7 @@ pub struct Options {
     pub allow_subagent_edits: bool,
     pub skills: Vec<String>,
     pub trust_project_skills: bool,
+    pub trust_project_mcp: bool,
     pub shared_skills: bool,
     pub lang: Option<Lang>,
     /// Empty: prompts are read.
@@ -187,6 +190,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "--skills" => what = What::Skills,
             "--skill" => options.skills.push(value("--skill")?),
             "--trust-project-skills" => options.trust_project_skills = true,
+            "--trust-project-mcp" => options.trust_project_mcp = true,
             "--shared-skills" => options.shared_skills = true,
             "--compact" => what = What::Local(Local::Compact),
             "--plan" => what = What::Local(Local::Plan),
@@ -279,19 +283,44 @@ impl Turn<'_> {
     /// Run it to its end: what the model says goes to `out`, everything about the turn (its
     /// thread, its tools, what is asked) to `notes`. `keyboard`: where it is answered and
     /// steered. Without one nobody is there, and a tool runs only with `--yes`.
-    fn run(self, keyboard: Option<&Keyboard>, out: &mut dyn Write, notes: &mut dyn Write) -> std::io::Result<Ended> {
+    fn run(
+        self,
+        mcp: &mut mcp::Session,
+        keyboard: Option<&Keyboard>,
+        out: &mut dyn Write,
+        notes: &mut dyn Write,
+    ) -> std::io::Result<Ended> {
         let Self { engine, options, mut request, skill } = self;
-        let tools = match skills::prepare(options, skill, &mut request, notes) {
+        let mut tools = match skills::prepare(options, skill, &mut request, notes) {
             Ok(tools) => tools,
             Err(error) => {
                 writeln!(notes, "error: {error:#}")?;
                 return Ok(Ended { failed: true, ..Ended::default() });
             }
         };
+        let mut connecting = input::Connecting::new(keyboard);
+        let connections = match mcp.discover(options, None, &mut connecting, notes) {
+            Ok(connected) => connected,
+            Err(problem) => {
+                writeln!(notes, "MCP: {problem:#}")?;
+                Vec::new()
+            }
+        };
+        if connecting.stopped {
+            return Ok(Ended { failed: true, exit: connecting.exit, ..Default::default() });
+        }
+        let has_connections = !connections.is_empty();
+        if has_connections {
+            let mut taken = engine.tool_names().chain(tools.iter().map(|t| t.name())).map(String::from).collect();
+            for conn in connections {
+                tools.extend(conn.into_tools(&mut taken));
+            }
+        }
         let mut meter = usage::Meter::begin();
         let (sink, received) = input::events();
         let running = engine.start_with(request, tools, sink);
         let mut steering = Steering::new(keyboard, options.yes, running.clone());
+        connecting.forward(&mut steering, notes)?;
         let (mut session, mut failed, mut said) = (None, false, false);
         // The line of what the model says is ended before anything about the turn.
         let end_line = |said: &mut bool, out: &mut dyn Write| -> std::io::Result<()> {
@@ -360,6 +389,10 @@ impl Turn<'_> {
                     break;
                 }
             }
+        }
+        // A one-shot CLI can exit immediately after Done. Wait for connector cleanup first.
+        if has_connections {
+            for _ in received {}
         }
         if steering.stopped {
             end_line(&mut said, out)?;
@@ -563,6 +596,7 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
                 engine
             };
             let workspace = options.workspace();
+            let mut mcp = mcp::Session::default();
             let turn = |prompt: String, resume: Option<String>, skill| Turn {
                 engine: &engine,
                 options: &options,
@@ -587,14 +621,18 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
                         writeln!(notes, "error: nothing to ask")?;
                         return Ok(1);
                     }
-                    let ended = turn(prompt, options.resume.clone(), None).run(None, out, notes)?;
+                    let ended = turn(prompt, options.resume.clone(), None).run(&mut mcp, None, out, notes)?;
                     return Ok(i32::from(ended.failed));
                 }
                 Input::Keyboard(keyboard) => keyboard,
             };
             if !options.prompt.is_empty() {
-                let ended =
-                    turn(options.prompt.clone(), options.resume.clone(), None).run(Some(&keyboard), out, notes)?;
+                let ended = turn(options.prompt.clone(), options.resume.clone(), None).run(
+                    &mut mcp,
+                    Some(&keyboard),
+                    out,
+                    notes,
+                )?;
                 return Ok(i32::from(ended.failed));
             }
             // A conversation: a turn a line, until the input ends.
@@ -631,7 +669,7 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
                         }
                     }
                 };
-                let ended = turn(prompt, resume.clone(), skill).run(Some(&keyboard), out, notes)?;
+                let ended = turn(prompt, resume.clone(), skill).run(&mut mcp, Some(&keyboard), out, notes)?;
                 if ended.exit {
                     return Ok(0);
                 }
@@ -768,7 +806,7 @@ mod tests {
             let request = Request { prompt: "write".into(), workspace: Some(dir.join("work")), ..Request::default() };
             let (mut out, mut notes) = (Vec::new(), Vec::new());
             let turn = Turn { engine, options: &options, request, skill: None };
-            let ended = turn.run(keyboard, &mut out, &mut notes).unwrap();
+            let ended = turn.run(&mut mcp::Session::default(), keyboard, &mut out, &mut notes).unwrap();
             (ended, String::from_utf8(out).unwrap(), String::from_utf8(notes).unwrap())
         };
 

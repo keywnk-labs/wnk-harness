@@ -4,6 +4,9 @@
 //! One thread waits for both a line and an event of the turn. It sleeps until one of them
 //! arrives: the keyboard and the turn each wake it after they send.
 
+mod connecting;
+pub(super) use connecting::Connecting;
+
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};

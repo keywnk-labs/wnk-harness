@@ -135,7 +135,7 @@ mod tests {
             let request = Request { prompt: "go".into(), resume, workspace: opts.cwd.clone(), ..Default::default() };
             let turn = Turn { engine: &engine, options: &options, request, skill: once.map(str::to_owned) };
             let mut notes = Vec::new();
-            let ended = turn.run(None, &mut Vec::new(), &mut notes).unwrap();
+            let ended = turn.run(&mut Default::default(), None, &mut Vec::new(), &mut notes).unwrap();
             (ended, String::from_utf8(notes).unwrap())
         };
         assert!(turn(None, &[], Some("local"), true).0.failed);
