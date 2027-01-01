@@ -149,6 +149,20 @@ fn form(schema: &Value, answer: &str) -> Option<Value> {
                     && rule["minimum"].as_f64().is_none_or(|min| n >= min)
                     && rule["maximum"].as_f64().is_none_or(|max| n <= max)
             }
+            "array" => {
+                let values = v.as_array()?;
+                let n = values.len() as u64;
+                let items = &rule["items"];
+                rule["minItems"].as_u64().is_none_or(|min| n >= min)
+                    && rule["maxItems"].as_u64().is_none_or(|max| n <= max)
+                    && values.iter().all(|v| {
+                        v.is_string()
+                            && (items["enum"].as_array().is_some_and(|choices| choices.contains(v))
+                                || items["anyOf"]
+                                    .as_array()
+                                    .is_some_and(|choices| choices.iter().any(|c| c["const"] == *v)))
+                    })
+            }
             "string" => {
                 let n = v.as_str()?.chars().count() as u64;
                 rule["minLength"].as_u64().is_none_or(|min| n >= min)
@@ -227,5 +241,29 @@ impl<T: Transport<RoleClient>> Transport<RoleClient> for Observed<T> {
     }
     async fn close(&mut self) -> Result<(), Self::Error> {
         self.inner.close().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forms_validate_multi_select_and_required_fields() {
+        let schema = json!({"type":"object","properties":{
+            "tags":{"type":"array","items":{"anyOf":[{"const":"one"},{"const":"two"}]},"minItems":1,"maxItems":2},
+            "count":{"type":"integer","minimum":1}
+        },"required":["tags"]});
+        let valid = json!({"tags":["two","one"],"count":1});
+        assert_eq!(form(&schema, &valid.to_string()), Some(valid));
+        for value in [
+            json!({"tags":[]}),
+            json!({"count":1}),
+            json!({"tags":["unknown"]}),
+            json!({"tags":["one"],"count":0}),
+            json!({"tags":["one"],"unused":true}),
+        ] {
+            assert_eq!(form(&schema, &value.to_string()), None);
+        }
     }
 }

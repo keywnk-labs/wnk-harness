@@ -184,6 +184,16 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn oauth_commands_require_an_explicit_target_and_login_is_a_connection() {
+        let login = Operation::interactive("login docs client").unwrap();
+        assert!(login.connects());
+        assert_eq!(login, Operation::Login("docs".into(), Some("client".into())));
+        assert_eq!(Operation::interactive("login docs").unwrap(), Operation::Login("docs".into(), None));
+        assert!(!Operation::interactive("logout docs").unwrap().connects());
+        assert!(Operation::interactive("login").is_err());
+    }
+
+    #[test]
     fn init_and_diagnostics_do_not_need_models_or_call_tools() {
         let dir = crate::test_temp::case();
         let path = dir.path();

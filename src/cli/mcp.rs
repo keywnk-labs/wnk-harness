@@ -153,67 +153,42 @@ impl Session {
             }
         }
         self.keep(only, &wanted);
-        // One that is connected as its settings say now goes on. The others connect together,
-        // after the questions. Config order is kept for stable tool names.
-        let (mut found, mut names, mut plans) = (Vec::new(), Vec::new(), Vec::new());
+        if wanted.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut names = Vec::new();
+        let mut plans = Vec::new();
         for (name, plan) in wanted {
-            match self.live.get(name).filter(|connection| connection.is_open() && connection.serves(&plan)) {
-                Some(connection) => {
-                    let refreshed = input.wait(notes, |cancel| connection.refreshed(cancel))?;
-                    if input.stopped {
-                        return Ok(Vec::new());
-                    }
-                    match refreshed {
-                        Ok(next) => {
-                            let next = Arc::new(next);
-                            self.status.insert(name.clone(), summary(&next));
-                            self.live.insert(name.clone(), next.clone());
-                            found.push((name, Ok(next)));
-                        }
-                        Err(error) => {
-                            self.live.remove(name);
-                            self.report(name, error, only, notes)?;
-                        }
-                    }
-                }
-                None => {
-                    found.push((name, Err(plans.len())));
-                    names.push(name);
-                    plans.push(plan);
-                }
-            }
+            let live = self.live.get(name).filter(|conn| conn.is_open() && conn.serves(&plan)).cloned();
+            names.push((name, live.is_some()));
+            plans.push((plan, live));
         }
-        let mut connected = Vec::new();
-        if !plans.is_empty() {
-            connected = input.wait(notes, move |cancel| crate::mcp::connect(plans, cancel))?;
-            if input.stopped {
-                return Ok(Vec::new());
-            }
+        let ready = input.wait(notes, move |cancel| crate::mcp::prepare(plans, cancel))?;
+        if input.stopped {
+            return Ok(Vec::new());
         }
-        let mut connected: Vec<_> = connected.into_iter().map(Some).collect();
         let mut connections = Vec::new();
-        for (name, place) in found {
-            let connection = match place {
-                Ok(connection) => connection,
-                Err(index) => match connected[index].take() {
-                    Some(Ok(connection)) => {
-                        let message = summary(&connection);
-                        let connection = Arc::new(connection);
-                        if only.is_none() {
-                            writeln!(notes, "[MCP {name} · {message}]")?;
-                            self.live.insert(name.clone(), connection.clone());
-                        }
-                        self.status.insert(name.clone(), message);
-                        connection
+        for ((name, reused), result) in names.into_iter().zip(ready) {
+            match result {
+                Ok(connection) => {
+                    let message = summary(&connection);
+                    let connection = Arc::new(connection);
+                    if only.is_none() && !reused {
+                        writeln!(notes, "[MCP {name} · {message}]")?;
                     }
-                    Some(Err(err)) => {
-                        self.report(name, err, only, notes)?;
-                        continue;
+                    if only.is_none() || reused {
+                        self.live.insert(name.clone(), connection.clone());
                     }
-                    None => continue,
-                },
-            };
-            connections.push(connection);
+                    self.status.insert(name.clone(), message);
+                    connections.push(connection);
+                }
+                Err(error) => {
+                    if reused {
+                        self.live.remove(name);
+                    }
+                    self.report(name, error, only, notes)?;
+                }
+            }
         }
         Ok(connections)
     }

@@ -1106,7 +1106,7 @@ mod tests {
             "> No active turn.\n> > error: usage: /skills\n> error: /skill <name> <task>\n\
              > error: Select a conversation with --resume <id>\n> No usage recorded.\n\
              > No MCP servers. Run --mcp-init to create mcp/mcp.toml.\n\
-             > error: /mcp [list | reload | tools [name] | test <name> | enable <name> | disable <name>]\n> "
+             > error: /mcp [list | reload | login <name> [client-id] | logout <name> | tools [name] | test <name> | enable <name> | disable <name>]\n> "
         );
     }
 }

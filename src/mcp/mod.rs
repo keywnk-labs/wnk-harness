@@ -55,6 +55,7 @@ mod tools;
 mod trust;
 
 const MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+pub(crate) use client::prepare;
 pub use client::{Connection, Tool, close, connect};
 
 pub use config::{Config, Server};

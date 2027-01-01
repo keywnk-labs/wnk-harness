@@ -220,6 +220,17 @@ fn stdio_fixture() {
         let mut log = std::fs::OpenOptions::new().create(true).append(true).open("trace").unwrap();
         writeln!(log, "{}", req["method"]).unwrap();
         drop(log);
+        if mode == "paired" && req["method"] == "tools/list" && Path::new("refresh").exists() {
+            std::fs::write("waiting", "1").unwrap();
+            let other = if std::env::current_dir().unwrap().ends_with("a") { "../b/waiting" } else { "../a/waiting" };
+            for _ in 0..200 {
+                if Path::new(other).exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(Path::new(other).exists(), "both requests must be sent before either can finish");
+        }
         if req["method"] == "subscriptions/listen" {
             subscription = json!({"io.modelcontextprotocol/subscriptionId":req["id"]});
             println!(
@@ -808,4 +819,25 @@ fn terminal_failure_is_redacted_and_task_id_substitution_is_refused() {
     drop(conn);
     let conn = open(&referring("task_drift"), dir.path()).unwrap();
     assert!(matches!(conn.call("echo", &json!({}), &Cancel::new()), Err(Error::Call(_))));
+}
+
+#[test]
+fn refreshes_are_dispatched_together_and_returned_in_order() {
+    let dir = crate::test_temp::case();
+    let cancel = Cancel::new();
+    let mut plans = Vec::new();
+    for name in ["a", "b"] {
+        let path = dir.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        let text = settings("paired");
+        let conn = open(&text, &path).unwrap();
+        std::fs::write(path.join("refresh"), "1").unwrap();
+        let plan = Config::parse(&text).unwrap().resolve("demo", &path, &variable).unwrap().allow();
+        plans.push((plan, Some(std::sync::Arc::new(conn))));
+    }
+    let refreshed = prepare(plans, &cancel);
+    assert_eq!(refreshed.len(), 2);
+    for connection in refreshed {
+        assert_eq!(connection.unwrap().tools().len(), 2);
+    }
 }

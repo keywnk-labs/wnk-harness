@@ -48,8 +48,8 @@ struct Call {
     reply: mpsc::Sender<Notice>,
 }
 
-/// A server that is connected. Closing it, or dropping it, ends the program it started and
-/// waits until that is done.
+/// An immutable catalog on a live connection. Closing any snapshot, or dropping the
+/// last one, ends the server program and waits for it to stop.
 pub struct Connection {
     link: Arc<Link>,
     version: String,
@@ -85,10 +85,13 @@ impl Connection {
     /// Recheck the catalog at a turn boundary. SDK cache entries are scoped to this
     /// connection. Tools already handed to a turn retain their original schema and aliases.
     pub fn refreshed(&self, cancel: &Cancel) -> Result<Self, Error> {
-        let (reply, rx) = mpsc::channel();
+        self.refresh(cancel)?.wait()
+    }
+
+    fn refresh(&self, cancel: &Cancel) -> Result<Starting, Error> {
+        let (reply, ready) = mpsc::channel();
         self.link.calls.send(Request::Refresh(cancel.clone(), reply)).map_err(|_| Error::Closed)?;
-        let (version, tools) = rx.recv().map_err(|_| Error::Closed)??;
-        Ok(Self { link: self.link.clone(), version, tools })
+        Ok(Starting { link: self.link.clone(), ready })
     }
 
     /// Low-level operation for a host that has already obtained tool approval.
@@ -187,35 +190,35 @@ type Discovery = Result<(String, Vec<Tool>), Error>;
 
 /// A connection that is being made on the worker.
 struct Starting {
-    plan: Arc<Authorized>,
+    link: Arc<Link>,
     ready: mpsc::Receiver<Discovery>,
-    calls: tokio::sync::mpsc::UnboundedSender<Request>,
-    closing: watch::Sender<bool>,
-    ended: mpsc::Receiver<Infallible>,
 }
 
 impl Starting {
     fn wait(self) -> Result<Connection, Error> {
-        let Self { plan, ready, calls, closing, ended } = self;
-        match ready.recv().unwrap_or_else(|_| Err(Error::Start("the connection ended as it began".into()))) {
-            Ok((version, tools)) => Ok(Connection {
-                link: Arc::new(Link { plan, calls, closing, ended: Mutex::new(ended) }),
-                version,
-                tools,
-            }),
-            Err(error) => {
-                // What it started is gone before the failure is told.
-                let _ = ended.recv();
-                Err(error)
-            }
-        }
+        let (version, tools) = self.ready.recv().map_err(|_| Error::Closed)??;
+        Ok(Connection { link: self.link, version, tools })
     }
 }
 
 /// Connect these servers together. Each starts its transport, negotiates a revision and lists
 /// its tools, without calling any of them. The results are in the order of the plans.
 pub fn connect(plans: Vec<Authorized>, cancel: &Cancel) -> Vec<Result<Connection, Error>> {
-    let starting: Vec<_> = plans.into_iter().map(|plan| plan.start(cancel)).collect();
+    prepare(plans.into_iter().map(|plan| (plan, None)), cancel)
+}
+
+/// Start all fresh connections and request all snapshots before waiting on any server.
+pub(crate) fn prepare(
+    plans: impl IntoIterator<Item = (Authorized, Option<Arc<Connection>>)>,
+    cancel: &Cancel,
+) -> Vec<Result<Connection, Error>> {
+    let starting: Vec<_> = plans
+        .into_iter()
+        .map(|(plan, live)| match live {
+            Some(connection) if connection.serves(&plan) => connection.refresh(cancel),
+            _ => plan.start(cancel),
+        })
+        .collect();
     starting.into_iter().map(|starting| starting?.wait()).collect()
 }
 
@@ -232,7 +235,8 @@ impl Authorized {
         let (closing, closed) = watch::channel(false);
         let (alive, ended) = mpsc::channel();
         worker()?.spawn(serve(plan.clone(), cancel.clone(), tell, incoming, closed, alive));
-        Ok(Starting { plan, ready, calls, closing, ended })
+        let link = Arc::new(Link { plan, calls, closing, ended: Mutex::new(ended) });
+        Ok(Starting { link, ready })
     }
 
     async fn negotiate(self: &Arc<Self>) -> Result<Service, Error> {
@@ -308,9 +312,15 @@ async fn serve(
                 Request::Refresh(cancel, reply) => {
                     let result = tokio::select! {
                         biased;
-                        _=closing.changed()=>{let _=reply.send(Err(Error::Stopped));break;}
-                        _=stopped(&cancel)=>Err(Error::Stopped),
-                        result=tokio::time::timeout(Duration::from_secs(plan.server.connect_timeout),discover_tools(&service,&plan,&mut subscriptions))=>result.unwrap_or(Err(Error::Timeout)),
+                        _ = closing.changed() => {
+                            let _ = reply.send(Err(Error::Stopped));
+                            break;
+                        }
+                        _ = stopped(&cancel) => Err(Error::Stopped),
+                        result = tokio::time::timeout(
+                            Duration::from_secs(plan.server.connect_timeout),
+                            discover_tools(&service, &plan, &mut subscriptions)
+                        ) => result.unwrap_or(Err(Error::Timeout)),
                     };
                     open = result.is_ok() && !service.is_transport_closed();
                     if !open {
