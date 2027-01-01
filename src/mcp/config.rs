@@ -116,11 +116,8 @@ impl Server {
         if !(1..=3600).contains(&self.call_timeout) {
             return fail("call_timeout is 1 to 3600 seconds");
         }
-        if let Some(kind) = self.kind.as_deref()
-            && kind != self.transport()
-            && !(kind == "streamable-http" && self.url.is_some())
-        {
-            return fail("type is stdio with command, or http or streamable-http with url");
+        if self.kind.as_deref().is_some_and(|kind| kind != self.transport()) {
+            return fail("type is stdio with command, or http with url");
         }
         match (&self.command, &self.url) {
             (Some(command), None) => {
@@ -291,6 +288,7 @@ mod tests {
             r#"{"inputs":[],"mcpServers":{
                 "docs":{"type":"http","url":"https://example.org/mcp","autoApprove":["search"]},
                 "old":{"type":"sse","url":"https://example.org/sse"},
+                "named":{"type":"streamable-http","url":"https://example.org/mcp"},
                 "local":{"command":"other"}}}"#,
         )
         .unwrap();
@@ -301,6 +299,8 @@ mod tests {
         assert!(!config.servers()["local"].from_project());
         assert_eq!(config.rejected()["typo"], "unknown setting `allowed_tool`");
         assert!(config.rejected()["old"].starts_with("type is stdio with command"));
+        // The transport at an address has one name here.
+        assert_eq!(config.rejected()["named"], config.rejected()["old"]);
         // The shape of the whole file is still checked where the file is the host's own.
         assert!(Config::parse("[server.local]\ncommand='demo'").is_err());
         // Each file has its own name for the servers, and the name of the other is not one of its settings.
