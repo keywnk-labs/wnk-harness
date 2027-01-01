@@ -4,7 +4,7 @@
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 
-fn main() -> io::Result<()> {
+pub fn main() -> io::Result<()> {
     let mut out = io::stdout().lock();
     for line in io::stdin().lock().lines() {
         let request: Value = serde_json::from_str(&line?)?;

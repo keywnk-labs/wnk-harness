@@ -517,6 +517,12 @@ Read-Host 'Development model key' -AsSecureString |
 The script supplies the saved key to Cargo and its child processes for this run only.
 An existing environment variable takes precedence. A home or model file override skips the saved key.
 
+### Evaluate agent tasks
+
+Run `./scripts/eval.ps1` or `cargo run --locked --example eval` for six offline
+tasks in disposable workspaces. The [evaluation guide](evals/README.md) covers
+live model runs, selecting and repeating cases, scoring and JSON reports.
+
 ### Run tests
 
 The tests use local fixtures and scripted model responses. You can run them without a model server or API key.

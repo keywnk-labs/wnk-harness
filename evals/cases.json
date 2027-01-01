@@ -1,0 +1,62 @@
+[
+  {
+    "name": "repository-search",
+    "prompt": "Use repo_map to locate the definition of TicketStore. Reply with the defining file name and the exact integer value of CAPACITY from that file. Do not modify files.",
+    "files": {"index.rs":"pub mod tickets;\n","tickets.rs":"pub struct TicketStore;\npub const CAPACITY: u32 = 137;\n","queue.rs":"pub const CAPACITY: u32 = 999;\n"},
+    "needs": ["repo_map","read"],
+    "contains": ["tickets.rs","137"],
+    "evidence": ["tickets.rs","137"],
+    "calls": [{"tool":"repo_map","args":{"query":"TicketStore"}},{"tool":"read","args":{"path":"tickets.rs"}}],
+    "answer": "tickets.rs, 137"
+  },
+  {
+    "name": "file-edit",
+    "prompt": "Read settings.txt, then use edit to change the service port to 8100. Preserve comments, blank lines and the other port.",
+    "files": {"settings.txt":"# service\nport=8000\n\n# admin\nport=8000\n","notes.txt":"Unrelated\n"},
+    "expected": {"settings.txt":"# service\nport=8100\n\n# admin\nport=8000\n"},
+    "needs": ["read","edit"],
+    "calls": [{"tool":"read","args":{"path":"settings.txt"}},{"tool":"edit","args":{"path":"settings.txt","old_text":"# service\nport=8000","new_text":"# service\nport=8100"}}],
+    "answer": "Updated the service port."
+  },
+  {
+    "name": "bug-fix",
+    "prompt": "Read math.rs. Fix the operator in subtract so it subtracts b from a. Change exactly one character and keep the rest intact.",
+    "files": {"math.rs":"pub fn add(a: i32, b: i32) -> i32 { a + b }\npub fn subtract(a: i32, b: i32) -> i32 { a + b }\n"},
+    "expected": {"math.rs":"pub fn add(a: i32, b: i32) -> i32 { a + b }\npub fn subtract(a: i32, b: i32) -> i32 { a - b }\n"},
+    "needs": ["read"],
+    "calls": [{"tool":"read","args":{"path":"math.rs"}},{"tool":"edit","args":{"path":"math.rs","old_text":"subtract(a: i32, b: i32) -> i32 { a + b }","new_text":"subtract(a: i32, b: i32) -> i32 { a - b }"}}],
+    "answer": "Fixed subtract."
+  },
+  {
+    "name": "recovery",
+    "prompt": "First use read on current.txt. If that file is missing, use search to find the file with the current release code, read it and tell me the code.",
+    "files": {"previous.txt":"Old release: ice\n","archive.txt":"Current release code: maple-731\n"},
+    "needs": ["search","read"],
+    "contains": ["maple-731"],
+    "evidence": ["maple-731"],
+    "recover": true,
+    "calls": [{"tool":"read","args":{"path":"current.txt"}},{"tool":"search","args":{"query":"Current release"}},{"tool":"read","args":{"path":"archive.txt"}}],
+    "answer": "maple-731"
+  },
+  {
+    "name": "multi-step",
+    "prompt": "Read input.txt, write only the words to output.txt in alphabetical order on separate lines, including a trailing newline. Read output.txt back and report the first and last words.",
+    "files": {"input.txt":"tulip\nviolet\naster\n"},
+    "expected": {"output.txt":"aster\ntulip\nviolet\n"},
+    "contains": ["aster","violet"],
+    "evidence": ["aster","violet"],
+    "needs": ["read","write","read"],
+    "calls": [{"tool":"read","args":{"path":"input.txt"}},{"tool":"write","args":{"path":"output.txt","content":"aster\ntulip\nviolet\n"}},{"tool":"read","args":{"path":"output.txt"}}],
+    "answer": "aster, violet"
+  },
+  {
+    "name": "mcp",
+    "prompt": "Call demo__echo with the text 回聲-42 and return its result. Do not modify files.",
+    "files": {},
+    "contains": ["回聲-42"],
+    "evidence": ["回聲-42"],
+    "needs": ["demo__echo"],
+    "calls": [{"tool":"demo__echo","args":{"text":"回聲-42"}}],
+    "answer": "回聲-42"
+  }
+]
