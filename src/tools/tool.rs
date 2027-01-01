@@ -19,6 +19,8 @@ pub(super) const PREVIEW_MAX_CHARS: usize = 2_000;
 
 /// An approved tool may need information from the host while it runs.
 pub enum ToolEvent {
+    /// A progress update for the active call. The host's return value is ignored.
+    Progress { progress: f64, total: Option<f64>, message: Option<String> },
     /// A reply goes to the tool only. None declines the request.
     Input { question: String, options: Vec<String> },
 }

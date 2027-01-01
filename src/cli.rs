@@ -497,6 +497,11 @@ impl Turn<'_> {
                         }
                     }
                 },
+                Event::ToolProgress { progress, total, message, .. } => {
+                    let total = total.map_or_else(String::new, |n| format!("/{n}"));
+                    let message = message.unwrap_or_default();
+                    writeln!(notes, "    {progress}{total} {message}")?;
+                }
                 Event::ToolCall { summary, .. } => {
                     meter.tools += 1;
                     end_line(&mut said, out)?;

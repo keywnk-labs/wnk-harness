@@ -20,7 +20,7 @@ use rmcp::{
 use serde_json::Value;
 use tokio::sync::{Notify, Semaphore, mpsc::unbounded_channel, watch};
 
-pub(super) type Service = RunningService<RoleClient, Handler>;
+pub(super) type Service = RunningService<RoleClient, Arc<Handler>>;
 
 /// An allowed tool, with its original server name.
 pub struct Tool {
@@ -32,6 +32,7 @@ pub struct Tool {
 type Output = (ToolOutcome, Option<Vec<u8>>);
 pub(super) enum Notice {
     Finished(Result<Output, Error>),
+    Progress(crate::tools::ToolEvent),
     Input(crate::tools::ToolEvent, tokio::sync::oneshot::Sender<Option<String>>),
 }
 
@@ -119,6 +120,9 @@ impl Connection {
         loop {
             match rx.recv().map_err(|_| Error::Call("the connection ended before an answer".into()))? {
                 Notice::Finished(result) => return result,
+                Notice::Progress(event) => {
+                    interact(event);
+                }
                 Notice::Input(event, reply) => {
                     let _ = reply.send(interact(event));
                 }
@@ -232,7 +236,7 @@ impl Authorized {
     }
 
     async fn negotiate(self: &Arc<Self>) -> Result<Service, Error> {
-        let client = Handler::new(self.clone());
+        let client = Arc::new(Handler::new(self.clone()));
         let mode = ClientLifecycleMode::Auto {
             preferred_versions: vec![ProtocolVersion::V_2026_07_28],
             legacy_version: Some(ProtocolVersion::V_2025_11_25),
@@ -240,12 +244,12 @@ impl Authorized {
         let service = match &self.program {
             Some(program) => {
                 let pipes = super::stdio::spawn(program, &self.folder, &self.server.args, &self.variables)?;
-                client.serve_with_lifecycle(pipes, mode).await
+                client.clone().serve_with_lifecycle(client.observe(pipes), mode).await
             }
             None => {
                 let url = self.server.url.as_deref().ok_or_else(|| Error::Start("no command and no url".into()))?;
                 let http = super::http::transport(url, &self.variables)?;
-                client.serve_with_lifecycle(http, mode).await
+                client.clone().serve_with_lifecycle(client.observe(http), mode).await
             }
         };
         service.map_err(|error| match error {

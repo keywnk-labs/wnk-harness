@@ -299,6 +299,10 @@ Replies go to the server. It may echo them in the result. Waiting for you pauses
 Hosts opt in with `Engine::with_user_input(true)` and answer `NeedsInput` using `respond`.
 Low-level callers can use `Connection::call_interactive`. Unattended calls decline.
 
+While a call is running the CLI displays `notifications/progress` updates. Hosts receive
+`Event::ToolProgress` with the tool call ID, progress, optional total and message.
+Only increasing values for the active request token are forwarded. Progress stays out of model history.
+
 ### Find tools on demand
 
 The default `--tool-search auto` offers MCP tools directly when there are at most

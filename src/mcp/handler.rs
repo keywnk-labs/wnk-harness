@@ -22,6 +22,17 @@ impl Handler {
     pub fn new(plan: Arc<Authorized>) -> Self {
         Self { plan, current: Mutex::default(), waiting: watch::channel(0).0 }
     }
+    pub fn observe<T>(self: &Arc<Self>, inner: T) -> Observed<T> {
+        Observed { inner, handler: self.clone(), token: None, last: None }
+    }
+
+    pub fn progress(&self, progress: f64, total: Option<f64>, message: Option<&str>) {
+        if let Some(sender) = lock(&self.current).as_ref() {
+            let message = message.map(|s| cut(&self.plan.secrets.clean(s), 300).replace(char::is_control, " "));
+            let _ = sender.send(Notice::Progress(ToolEvent::Progress { progress, total, message }));
+        }
+    }
+
     pub fn begin(&self, sender: mpsc::Sender<Notice>) {
         *lock(&self.current) = Some(sender);
     }
@@ -156,5 +167,50 @@ impl ClientHandler for Handler {
         _context: RequestContext<RoleClient>,
     ) -> Result<ElicitResult, ErrorData> {
         Ok(self.elicit(request).await)
+    }
+}
+
+use rmcp::{
+    service::{RxJsonRpcMessage, TxJsonRpcMessage},
+    transport::Transport,
+};
+
+/// Observe the actual SDK-assigned token. The SDK replaces caller-provided tokens
+/// for each outgoing request, including continuations of an input request.
+pub(super) struct Observed<T> {
+    inner: T,
+    handler: Arc<Handler>,
+    token: Option<ProgressToken>,
+    last: Option<f64>,
+}
+
+impl<T: Transport<RoleClient>> Transport<RoleClient> for Observed<T> {
+    type Error = T::Error;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleClient>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        if let JsonRpcMessage::Request(req) = &item {
+            self.token = req.request.get_meta().get_progress_token();
+            self.last = None;
+        }
+        self.inner.send(item)
+    }
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
+        let item = self.inner.receive().await?;
+        if let JsonRpcMessage::Notification(note) = &item
+            && let ServerNotification::ProgressNotification(note) = &note.notification
+        {
+            let p = &note.params;
+            if self.token.as_ref() == Some(&p.progress_token) && self.last.is_none_or(|old| p.progress > old) {
+                self.last = Some(p.progress);
+                self.handler.progress(p.progress, p.total, p.message.as_deref());
+            }
+        }
+        Some(item)
+    }
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.inner.close().await
     }
 }

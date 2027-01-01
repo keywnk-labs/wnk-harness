@@ -162,6 +162,15 @@ fn stdio_fixture() {
                 json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":subscription}})
             );
         }
+        if mode == "progress" && req["method"] == "tools/call" {
+            let current = req["params"]["_meta"]["progressToken"].clone();
+            for (token, n) in [(json!("other"), 1), (current.clone(), 2), (current, 1)] {
+                println!(
+                    "{}",
+                    json!({"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":token,"progress":n,"total":4,"message":"working example-secret"}})
+                );
+            }
+        }
         if mode == "disconnect" && req["method"] == "tools/call" {
             return;
         }
@@ -563,6 +572,7 @@ fn url_elicitation_requires_explicit_completion() {
     let conn = open(&settings("url"), dir.path()).unwrap();
     let out = conn
         .call_interactive("echo", &json!({}), &Cancel::new(), &mut |event| match event {
+            ToolEvent::Progress { .. } => None,
             ToolEvent::Input { question, options } => {
                 assert!(question.contains("https://example.com/approve"));
                 Some(options[0].clone())
@@ -602,4 +612,34 @@ fn list_change_invalidates_a_fresh_page_at_the_next_turn() {
     let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
     assert_eq!(trace.matches("subscriptions/listen").count(), 1);
     assert_eq!(trace.matches("tools/list").count(), 2);
+}
+
+#[test]
+fn progress_matches_the_current_token_and_stays_out_of_model_history() {
+    use crate::{
+        Event,
+        turn::engine::tests::{answer, scripted, tool},
+    };
+    use std::sync::{Arc, mpsc};
+    let dir = crate::test_temp::case();
+    let conn = Arc::new(open(&referring("progress"), dir.path()).unwrap());
+    let (engine, transport, request) =
+        scripted(vec![tool("demo__echo", json!({})), answer(json!({"content":"done"}), "stop")]);
+    let (tx, rx) = mpsc::channel();
+    let turn =
+        engine.start_with(request, conn.agent_tools(&mut Default::default()), Box::new(move |e| drop(tx.send(e))));
+    let mut progress = Vec::new();
+    loop {
+        match rx.recv_timeout(Duration::from_secs(8)).unwrap() {
+            Event::NeedsApproval(a) => turn.answer(&a.id, true),
+            Event::ToolProgress { progress: p, total, message, .. } => {
+                progress.push((p.as_f64().unwrap(), total.and_then(|n| n.as_f64()), message.unwrap()))
+            }
+            Event::Failed(e) => panic!("{e}"),
+            Event::Done { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(progress, vec![(2., Some(4.), "working [redacted]".into())]);
+    assert!(!transport.requests.lock().unwrap()[1].to_string().contains("working [redacted]"));
 }

@@ -146,12 +146,19 @@ pub enum Event {
     },
     /// A tool waits for a yes or a no.
     NeedsApproval(Approval),
-    /// A question from the model, only with [`Engine::with_user_input`].
+    /// A question from the model or an approved tool, only with [`Engine::with_user_input`].
     NeedsInput(Question),
     ToolCall {
         id: String,
         name: String,
         summary: String,
+    },
+    /// Live progress for an approved tool. Never appended to conversation history.
+    ToolProgress {
+        id: String,
+        progress: serde_json::Number,
+        total: Option<serde_json::Number>,
+        message: Option<String>,
     },
     /// A tool had the model look at a picture: a PNG, JPEG, WebP or GIF. Before its result.
     ToolImage {

@@ -837,6 +837,12 @@ impl Calls<'_> {
         let (result, warning) = engine.run_approved(&invocation, || {
             let mut round = 0_u64;
             let mut interact = |event| match event {
+                tools::ToolEvent::Progress { progress, total, message } => {
+                    let progress = serde_json::Number::from_f64(progress)?;
+                    let total = total.and_then(serde_json::Number::from_f64);
+                    events(Event::ToolProgress { id: call.id.clone(), progress, total, message });
+                    None
+                }
                 tools::ToolEvent::Input { question, options } => {
                     if !engine.user_input || self.parent.is_some() || self.shared.interrupted() {
                         return None;
