@@ -119,7 +119,10 @@ impl Session {
                 Operation::Test(name) | Operation::Tools(Some(name)) => Some(name.as_str()),
                 _ => None,
             };
-            let connections = self.discover(options, name, input, notes)?;
+            let connections = match name {
+                Some(name) => vec![self.look(options, name, input, notes)?],
+                None => self.discover(options, input, notes)?,
+            };
             ensure!(!input.stopped, "MCP discovery stopped");
             ensure!(!connections.is_empty(), "No available MCP servers");
             let mut lines = Vec::new();

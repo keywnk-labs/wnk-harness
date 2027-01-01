@@ -398,7 +398,7 @@ impl Turn<'_> {
         let connections = if mode.restricted() {
             Vec::new()
         } else {
-            match mcp.discover(options, None, &mut steering, notes) {
+            match mcp.discover(options, &mut steering, notes) {
                 Ok(connected) => connected,
                 Err(problem) => {
                     writeln!(notes, "MCP: {problem:#}")?;

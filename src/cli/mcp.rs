@@ -92,71 +92,47 @@ impl Session {
         self.overrides.get(name).copied().unwrap_or_else(|| server.enabled())
     }
 
+    /// Connect the servers of a turn: each one that is on. A server that cannot be used is said
+    /// in `notes`, and the others are used meanwhile. Nothing is connected after a stop.
     pub fn discover(
         &mut self,
         options: &Options,
-        only: Option<&str>,
         input: &mut Steering<'_>,
         notes: &mut dyn Write,
     ) -> anyhow::Result<Vec<Arc<Connection>>> {
         let config = load(options)?;
-        if let Some(name) = only {
-            if let Some(reason) = config.rejected().get(name) {
-                return Err(Error::Invalid(reason.clone()).into());
-            }
-            ensure!(config.servers().contains_key(name), "Unknown MCP server");
-        } else {
-            // Said each turn, like a server that is away: the others are used meanwhile.
-            for (name, reason) in config.rejected() {
-                self.report(name, Error::Invalid(reason.clone()), None, notes)?;
-            }
+        // Said each turn, like a server that is away: the others are used meanwhile.
+        for (name, reason) in config.rejected() {
+            self.report(name, Error::Invalid(reason.clone()), notes)?;
         }
         if config.servers().is_empty() {
-            self.keep(only, &[]);
+            self.keep(&[]);
             return Ok(Vec::new());
         }
         let folder = options.workspace().context("No workspace for MCP")?;
         let mut trust = Trust::at(options.mcp_dir().join("mcp-trust.json"));
         let mut wanted = Vec::new();
         for (name, server) in config.servers() {
-            if !only.map_or_else(|| self.enabled(name, server), |selected| name == selected) {
+            if !self.enabled(name, server) {
                 continue;
             }
-            let pending = match config.resolve(name, &folder, &|key| std::env::var(key).ok()) {
-                Ok(pending) => pending,
-                Err(err) => {
-                    self.report(name, err, only, notes)?;
-                    continue;
-                }
-            };
-            // The home settings are the user's own. What a project asks for is the user's to allow,
-            // whether it starts a program or sends a credential to an address.
-            let allowed = !server.from_project() || approve(&pending.launch(), &mut trust, input, notes)?;
+            let planned = self.plan(&config, name, &folder, &mut trust, input, notes)?;
             if input.stopped {
                 return Ok(Vec::new());
             }
-            match allowed {
-                true => {
-                    let mut plan = pending.allow();
-                    if let Some(credentials) = self.credentials.get(name)
-                        && let Err(error) = input.wait(notes, |cancel| credentials.authorize(&mut plan, cancel))?
-                    {
-                        self.report(name, error, only, notes)?;
-                        continue;
-                    }
-                    wanted.push((name, plan));
-                }
-                false => self.report(name, Error::Denied, only, notes)?,
+            match planned {
+                Ok(plan) => wanted.push((name, plan)),
+                Err(error) => self.report(name, error, notes)?,
             }
         }
-        self.keep(only, &wanted);
+        self.keep(&wanted);
         if wanted.is_empty() {
             return Ok(Vec::new());
         }
         let mut names = Vec::new();
         let mut plans = Vec::new();
         for (name, plan) in wanted {
-            let live = self.live.get(name).filter(|conn| conn.is_open() && conn.serves(&plan)).cloned();
+            let live = self.serving(name, &plan);
             names.push((name, live.is_some()));
             plans.push((plan, live));
         }
@@ -170,42 +146,119 @@ impl Session {
                 Ok(connection) => {
                     let message = summary(&connection);
                     let connection = Arc::new(connection);
-                    if only.is_none() && !reused {
+                    if !reused {
                         writeln!(notes, "[MCP {name} · {message}]")?;
                     }
-                    if only.is_none() || reused {
-                        self.live.insert(name.clone(), connection.clone());
-                    }
+                    self.live.insert(name.clone(), connection.clone());
                     self.status.insert(name.clone(), message);
                     connections.push(connection);
                 }
-                Err(error) => {
-                    // A list that did not come ends no connection. The turn goes on with the
-                    // tools of the turn before, and the next turn asks again.
-                    let kept = self.live.get(name).filter(|kept| reused && kept.is_open()).cloned();
-                    if reused && kept.is_none() {
-                        self.live.remove(name);
+                // A list that did not come ends no connection. The turn goes on with the
+                // tools of the turn before, and the next turn asks again.
+                Err(error) => match self.still_open(name, reused) {
+                    Some(kept) => {
+                        let same = tr!("tools as in the turn before", "沿用上一回合的工具");
+                        writeln!(notes, "[MCP {name} · {error} · {same}]")?;
+                        connections.push(kept);
                     }
-                    match kept.filter(|_| only.is_none()) {
-                        Some(kept) => {
-                            let same = tr!("tools as in the turn before", "沿用上一回合的工具");
-                            writeln!(notes, "[MCP {name} · {error} · {same}]")?;
-                            connections.push(kept);
-                        }
-                        None => self.report(name, error, only, notes)?,
-                    }
-                }
+                    None => self.report(name, error, notes)?,
+                },
             }
         }
         Ok(connections)
     }
 
-    /// End each connection that the next turn does not use as it is: one that is off, gone from
-    /// the settings, changed or no longer open. A look at one server (`only`) ends none.
-    fn keep(&mut self, only: Option<&str>, wanted: &[(&String, Authorized)]) {
-        if only.is_some() {
-            return;
+    /// Look at the one server `name`, whether it is on or off. It ends no other connection and
+    /// keeps none that is new: only one that a turn already uses is kept, with its new list.
+    /// Anything that stands in the way is the error.
+    pub fn look(
+        &mut self,
+        options: &Options,
+        name: &str,
+        input: &mut Steering<'_>,
+        notes: &mut dyn Write,
+    ) -> anyhow::Result<Arc<Connection>> {
+        let config = load(options)?;
+        if let Some(reason) = config.rejected().get(name) {
+            return Err(Error::Invalid(reason.clone()).into());
         }
+        ensure!(config.servers().contains_key(name), "Unknown MCP server");
+        let folder = options.workspace().context("No workspace for MCP")?;
+        let mut trust = Trust::at(options.mcp_dir().join("mcp-trust.json"));
+        let planned = self.plan(&config, name, &folder, &mut trust, input, notes)?;
+        ensure!(!input.stopped, "MCP discovery stopped");
+        let plan = planned.map_err(|error| self.failed(name, error))?;
+        let live = self.serving(name, &plan);
+        let reused = live.is_some();
+        let ready = input.wait(notes, move |cancel| match live {
+            Some(live) => live.refreshed(cancel),
+            None => plan.connect(cancel),
+        })?;
+        ensure!(!input.stopped, "MCP discovery stopped");
+        match ready {
+            Ok(connection) => {
+                self.status.insert(name.into(), summary(&connection));
+                let connection = Arc::new(connection);
+                if reused {
+                    self.live.insert(name.into(), connection.clone());
+                }
+                Ok(connection)
+            }
+            Err(error) => {
+                self.still_open(name, reused);
+                Err(self.failed(name, error))
+            }
+        }
+    }
+
+    /// What `name` is connected with, once the user allowed it and it is signed in. The inner
+    /// error is of this server alone.
+    fn plan(
+        &self,
+        config: &Config,
+        name: &str,
+        folder: &std::path::Path,
+        trust: &mut Trust,
+        input: &mut Steering<'_>,
+        notes: &mut dyn Write,
+    ) -> anyhow::Result<Result<Authorized, Error>> {
+        let pending = match config.resolve(name, folder, &|key| std::env::var(key).ok()) {
+            Ok(pending) => pending,
+            Err(error) => return Ok(Err(error)),
+        };
+        // The home settings are the user's own. What a project asks for is the user's to allow,
+        // whether it starts a program or sends a credential to an address.
+        if config.servers()[name].from_project() && !approve(&pending.launch(), trust, input, notes)? {
+            return Ok(Err(Error::Denied));
+        }
+        let mut plan = pending.allow();
+        if !input.stopped
+            && let Some(credentials) = self.credentials.get(name)
+            && let Err(error) = input.wait(notes, |cancel| credentials.authorize(&mut plan, cancel))?
+        {
+            return Ok(Err(error));
+        }
+        Ok(Ok(plan))
+    }
+
+    /// The connection of `name` that can go on as it is with `plan`.
+    fn serving(&self, name: &str, plan: &Authorized) -> Option<Arc<Connection>> {
+        self.live.get(name).filter(|live| live.is_open() && live.serves(plan)).cloned()
+    }
+
+    /// The connection of `name` that was asked for its list again (`reused`) and is still
+    /// open. One that is not is no longer kept.
+    fn still_open(&mut self, name: &str, reused: bool) -> Option<Arc<Connection>> {
+        let kept = self.live.get(name).filter(|kept| reused && kept.is_open()).cloned();
+        if reused && kept.is_none() {
+            self.live.remove(name);
+        }
+        kept
+    }
+
+    /// End each connection that the next turn does not use as it is: one that is off, gone from
+    /// the settings, changed or no longer open.
+    fn keep(&mut self, wanted: &[(&String, Authorized)]) {
         let used = |name: &String, connection: &Connection| {
             connection.is_open() && wanted.iter().any(|(wanted, plan)| *wanted == name && connection.serves(plan))
         };
@@ -220,13 +273,17 @@ impl Session {
         crate::mcp::close(&ended);
     }
 
-    fn report(&mut self, name: &str, error: Error, only: Option<&str>, notes: &mut dyn Write) -> anyhow::Result<()> {
+    /// Say in `notes` why a turn goes on without `name`.
+    fn report(&mut self, name: &str, error: Error, notes: &mut dyn Write) -> anyhow::Result<()> {
         self.status.insert(name.into(), error.to_string());
-        if only.is_some() {
-            return Err(error.into());
-        }
         writeln!(notes, "[MCP {name} · {error}]")?;
         Ok(())
+    }
+
+    /// The error of a look at `name`, kept as what is known of it.
+    fn failed(&mut self, name: &str, error: Error) -> anyhow::Error {
+        self.status.insert(name.into(), error.to_string());
+        error.into()
     }
 }
 
@@ -300,7 +357,7 @@ mod tests {
         let ended = || fs::remove_file(home.join("closed")).is_ok();
         let turn = |session: &mut Session| {
             let mut notes = Vec::new();
-            let found = session.discover(&options, None, &mut Steering::new(None), &mut notes).unwrap();
+            let found = session.discover(&options, &mut Steering::new(None), &mut notes).unwrap();
             (found.len(), String::from_utf8(notes).unwrap())
         };
         let switch = |session: &mut Session, on: bool| {
@@ -324,7 +381,7 @@ mod tests {
         assert_eq!((turn(&mut session).0, started(), ended()), (1, 3, false));
         // A look at one server leaves the others as they are, and uses one that is connected.
         let mut nobody = Steering::new(None);
-        assert!(session.discover(&options, Some("demo"), &mut nobody, &mut Vec::new()).is_ok());
+        assert!(session.look(&options, "demo", &mut nobody, &mut Vec::new()).is_ok());
         assert_eq!((started(), ended()), (3, false));
         drop(session);
         assert!(ended());
