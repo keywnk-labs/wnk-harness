@@ -59,7 +59,7 @@ struct Input {
 #[derive(Default)]
 struct Replies {
     approvals: HashMap<String, bool>,
-    // Only the parent asks questions. Reserve the id before emitting the event.
+    /// The question that the user is asked now ([`Shared::ask`]). Only the parent asks.
     question: Option<String>,
     /// What the user said to that question, until the turn takes it.
     answer: Option<Answer>,
@@ -137,6 +137,17 @@ impl Shared {
         self.wait_for(Reply::Superseded, |replies| {
             replies.approvals.remove(request).map(|yes| if yes { Reply::Allowed } else { Reply::Denied })
         })
+    }
+
+    /// Ask the user `question` and wait for what comes of it. `None`: the turn was stopped.
+    /// The question is the one that [`TurnHandle::respond`] takes an answer to, from before
+    /// the host hears of it until the wait is over.
+    fn ask(&self, question: crate::Question, events: Emit<'_>) -> Option<Answer> {
+        lock(&self.replies).question = Some(question.id.clone());
+        events(Event::NeedsInput(question));
+        let answer = self.wait_for(Answer::Superseded, |replies| replies.answer.take());
+        lock(&self.replies).question = None;
+        answer
     }
 
     fn wait_for<T>(&self, superseded: T, take: impl Fn(&mut Replies) -> Option<T>) -> Option<T> {
@@ -729,11 +740,7 @@ impl Calls<'_> {
             Ok(q) => q,
             Err(error) => return Some(Ran::failed(error.to_string())),
         };
-        lock(&self.shared.replies).question = Some(question.id.clone());
-        events(Event::NeedsInput(question));
-        let answer = self.shared.wait_for(Answer::Superseded, |replies| replies.answer.take());
-        lock(&self.shared.replies).question = None;
-        let output = match answer? {
+        let output = match self.shared.ask(question, events)? {
             Answer::Said(text) => format!("User answer: {text}"),
             Answer::Skipped => "The user skipped this question. No decision was made.".to_owned(),
             Answer::Superseded => return Some(Ran::skipped(threads::SUPERSEDED)),
@@ -862,11 +869,7 @@ impl Calls<'_> {
                     }
                     round += 1;
                     let id = format!("wnk-tool-input-{thread_id}-{step}-{ix}-{round}");
-                    lock(&self.shared.replies).question = Some(id.clone());
-                    events(Event::NeedsInput(crate::Question { id, question, options }));
-                    let answer = self.shared.wait_for(Answer::Superseded, |replies| replies.answer.take());
-                    lock(&self.shared.replies).question = None;
-                    match answer {
+                    match self.shared.ask(crate::Question { id, question, options }, events) {
                         Some(Answer::Said(text)) => Some(text),
                         _ => None,
                     }
