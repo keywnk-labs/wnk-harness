@@ -22,7 +22,7 @@ use anyhow::bail;
 use serde_json::{Value, json};
 
 use crate::util::{Cancel, cut, lock, took};
-use crate::{Approval, Event, Request};
+use crate::{Approval, Emit, Event, Request};
 
 use crate::Engine;
 use crate::llm::client::{self, AssembledToolCall, StreamDelta};
@@ -193,7 +193,7 @@ pub(super) fn run_turn(
     tools: &[&dyn AgentTool],
     request: &Request,
     shared: &Shared,
-    events: &mut (dyn FnMut(Event) + Send),
+    events: Emit<'_>,
     thread_id: &str,
     parent: Option<&str>,
 ) -> anyhow::Result<()> {
@@ -584,7 +584,7 @@ fn steered(
     writer: &threads::Writer,
     mut notice: Value,
     input: Vec<(String, String)>,
-    events: &mut (dyn FnMut(Event) + Send),
+    events: Emit<'_>,
 ) -> anyhow::Result<Value> {
     let (requests, texts): (Vec<_>, Vec<_>) = input.into_iter().unzip();
     if !texts.is_empty() {
@@ -610,7 +610,7 @@ pub(crate) fn report_usage(
     reply: &client::StepResponse,
     model: &ResolvedModel,
     kind: crate::UsageKind,
-    events: &mut (dyn FnMut(Event) + Send),
+    events: Emit<'_>,
 ) -> Option<u64> {
     events(Event::Usage(crate::usage::Usage {
         model: model.key.clone(),
@@ -687,12 +687,7 @@ struct Calls<'a> {
 }
 
 impl Calls<'_> {
-    fn ask(
-        &self,
-        asked: Asked<'_>,
-        parsed: serde_json::Result<Value>,
-        events: &mut (dyn FnMut(Event) + Send),
-    ) -> Option<Ran> {
+    fn ask(&self, asked: Asked<'_>, parsed: serde_json::Result<Value>, events: Emit<'_>) -> Option<Ran> {
         let Asked { call, step, ix, cut_off, .. } = asked;
         events(Event::ToolCall {
             id: call.id.clone(),
@@ -725,12 +720,7 @@ impl Calls<'_> {
     }
 
     /// Ask about one call and run it. `None`: the turn was stopped while it waited.
-    fn run(
-        &mut self,
-        asked: Asked<'_>,
-        parsed: serde_json::Result<Value>,
-        events: &mut (dyn FnMut(Event) + Send),
-    ) -> Option<Ran> {
+    fn run(&mut self, asked: Asked<'_>, parsed: serde_json::Result<Value>, events: Emit<'_>) -> Option<Ran> {
         if self.shared.is_stopped() {
             return None;
         }
@@ -945,7 +935,7 @@ impl Window<'_> {
         messages: &mut Vec<Value>,
         finishing: bool,
         batch_size: usize,
-        events: &mut (dyn FnMut(Event) + Send),
+        events: Emit<'_>,
     ) -> anyhow::Result<u64> {
         let mut held = self.held(messages, finishing);
         while held >= self.budget() && self.shrink(messages, finishing, batch_size, events, false)? {
@@ -965,7 +955,7 @@ impl Window<'_> {
         messages: &mut Vec<Value>,
         finishing: bool,
         batch_size: usize,
-        events: &mut (dyn FnMut(Event) + Send),
+        events: Emit<'_>,
         rejected: bool,
     ) -> anyhow::Result<bool> {
         let summary = if self.tried_summary || finishing {

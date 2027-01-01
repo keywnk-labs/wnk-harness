@@ -189,6 +189,8 @@ pub enum Event {
 
 /// Where the [`Event`]s of a turn go.
 pub type Sink = Box<dyn FnMut(Event) + Send>;
+/// The same, as what runs for a turn borrows it.
+pub type Emit<'a> = &'a mut (dyn FnMut(Event) + Send);
 
 /// The standalone CLI uses `$WNK_HARNESS_HOME` or `~/.wnk-harness`.
 pub fn default_home() -> PathBuf {

@@ -1,6 +1,6 @@
 //! Explicit thread operations. Ordinary prompt text never invokes a local command.
 use super::runner::{Reply, Shared, TurnHandle};
-use crate::{Action, Approval, Engine, Event, Sink};
+use crate::{Action, Approval, Emit, Engine, Event, Sink};
 use anyhow::{Context, ensure};
 use std::{path::Path, sync::Arc};
 
@@ -47,7 +47,7 @@ impl Local {
         model: Option<&str>,
         dir: &Path,
         shared: Option<&Shared>,
-        events: &mut (dyn FnMut(Event) + Send),
+        events: Emit<'_>,
     ) -> anyhow::Result<String> {
         let store = engine.threads();
         match self {

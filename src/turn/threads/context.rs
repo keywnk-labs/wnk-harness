@@ -11,7 +11,7 @@ use super::{INPUT, ThreadStore, call_of, estimate_tokens, is_engine_prompt, role
 use crate::llm::{client, models::ResolvedModel};
 use crate::tools::truncate_head_tail;
 use crate::turn::{plan, runner};
-use crate::{Cancel, Engine, Event};
+use crate::{Cancel, Emit, Engine};
 
 #[derive(Serialize, Deserialize)]
 struct Summary {
@@ -108,7 +108,7 @@ impl Engine {
         id: &str,
         model: Option<&str>,
         cancel: &Cancel,
-        events: &mut (dyn FnMut(Event) + Send),
+        events: Emit<'_>,
     ) -> anyhow::Result<Option<Compacted>> {
         let _writer = self.threads().writer(id)?;
         let model = self.resolve_model(model)?;
@@ -124,7 +124,7 @@ impl Engine {
         id: &str,
         model: &ResolvedModel,
         cancel: &Cancel,
-        events: &mut (dyn FnMut(Event) + Send),
+        events: Emit<'_>,
     ) -> anyhow::Result<Option<(Vec<Value>, bool)>> {
         let store = self.threads();
         let (mut history, _) = store.snapshot(id)?;
@@ -228,7 +228,7 @@ mod tests {
         drop(writer);
         let result = engine.compact_with("short", None, &Cancel::new(), &mut |event| events.push(event)).unwrap();
         assert!(result.is_none());
-        let [Event::Usage(used)] = events.as_slice() else { panic!("{events:?}") };
+        let [crate::Event::Usage(used)] = events.as_slice() else { panic!("{events:?}") };
         let counted = crate::usage::Tokens { total: Some(590), input: Some(560), output: Some(30), cached: Some(128) };
         assert_eq!((used.kind, used.tokens), (crate::UsageKind::Compaction, counted));
     }
