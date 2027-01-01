@@ -113,7 +113,7 @@ impl<'a> Search<'a> {
         std::mem::take(&mut state.changed).then(|| state.indices.iter().map(|&i| self.catalog[i].tool).collect())
     }
 
-    fn find(&self, args: &Value, ctx: &ToolContext<'_>) -> Result<String> {
+    fn find(&self, args: &Value) -> Result<String> {
         let Query { query, limit, offset } = serde_json::from_value(args.clone())?;
         let limit = limit.unwrap_or(4);
         ensure!((1..=MAX_PAGE).contains(&limit), "limit must be 1 to {MAX_PAGE}");
@@ -123,7 +123,6 @@ impl<'a> Search<'a> {
         ensure!(query == "*" || !terms.is_empty(), "Use keywords, a tool alias or *");
         let mut matches = Vec::new();
         for (i, entry) in self.catalog.iter().enumerate() {
-            ensure!(!ctx.cancel.is_cancelled(), "Stopped");
             let score = entry.score(&query, &terms);
             if score > 0 {
                 matches.push((Reverse(score), entry.tool.name(), i));
@@ -197,8 +196,8 @@ impl AgentTool for Search<'_> {
         }
     }
 
-    fn execute(&self, args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
-        match self.find(args, ctx) {
+    fn execute(&self, args: &Value, _: &ToolContext<'_>) -> ToolOutcome {
+        match self.find(args) {
             Ok(output) => ToolOutcome { output, failed: false },
             Err(error) => ToolOutcome::failed(error.to_string()),
         }
@@ -229,7 +228,7 @@ mod tests {
         assert!(Search::new(ToolSearch::Always, small, window).unwrap().is_some());
         let ctx = ToolContext { workspace: dir.path(), temp_dir: None, cancel: &Cancel::new(), writer: None };
         let search = Search::new(ToolSearch::Auto, &all, window).unwrap().unwrap();
-        let find = |args| -> Value { serde_json::from_str(&search.find(&args, &ctx).unwrap()).unwrap() };
+        let find = |args| -> Value { serde_json::from_str(&search.find(&args).unwrap()).unwrap() };
         assert_eq!(find(json!({"query":"private"}))["total_matches"], 0);
         assert!(search.take_update().is_none());
         let page = find(json!({"query":"*","limit":8}));
@@ -249,7 +248,7 @@ mod tests {
             assert!(search.execute(&args, &ctx).failed);
         }
         let tiny = Search::new(ToolSearch::Auto, small, 80).unwrap().unwrap();
-        let result: Value = serde_json::from_str(&tiny.find(&json!({"query":"*"}), &ctx).unwrap()).unwrap();
+        let result: Value = serde_json::from_str(&tiny.find(&json!({"query":"*"})).unwrap()).unwrap();
         assert_eq!(result["over_schema_budget"].as_array().unwrap().len(), 2);
         assert!(tiny.take_update().is_none());
         assert!(!std::fs::read_to_string(dir.path().join("trace")).unwrap().contains("tools/call"));
