@@ -270,6 +270,10 @@ When a server advertises resources, the model can use `demo__resources_list`,
 `nextCursor`. Reading requires a `uri` and asks the server to resolve it. Discovery reads
 no content. Each operation goes through normal tool approval.
 
+For servers with prompts, `prompts/list` describes templates and `prompts/get` accepts
+a `name` and optional string-valued `arguments`. The returned roles and messages stay
+inside a tool result. They cannot set the harness system prompt.
+
 ### Find tools on demand
 
 The default `--tool-search auto` offers MCP tools directly when there are at most

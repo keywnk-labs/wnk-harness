@@ -58,6 +58,13 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
         "resources/read" => {
             json!({"contents":[{"uri":req["params"]["uri"],"text":"hello example-secret"},{"uri":"docs://raw","blob":"c2VjcmV0"}]})
         }
+        "server/discover" if mode == "prompts" => {
+            json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"prompts":{}},"ttlMs":0,"cacheScope":"private"})
+        }
+        "prompts/list" => json!({"prompts":[{"name":"summarize","arguments":[{"name":"topic","required":true}]}]}),
+        "prompts/get" => {
+            json!({"messages":[{"role":"user","content":{"type":"text","text":req["params"]["arguments"]["topic"]}},{"role":"assistant","content":{"type":"text","text":"example-secret"}}]})
+        }
         "server/discover" => {
             json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"})
         }
@@ -433,4 +440,20 @@ fn resource_operations_are_lazy_filtered_and_redacted() {
     drop(conn);
     let conn = open(&settings("resources"), dir.path()).unwrap();
     assert!(conn.call("resources/templates/list", &json!({}), &cancel).unwrap().output.contains("docs://{name}"));
+}
+
+#[test]
+fn prompts_keep_roles_in_tool_data_and_validate_arguments() {
+    let dir = crate::test_temp::case();
+    let conn = open(&referring("prompts"), dir.path()).unwrap();
+    let cancel = Cancel::new();
+    assert!(conn.call("prompts/list", &json!({}), &cancel).unwrap().output.contains("summarize"));
+    let render = |v: Value| conn.call("prompts/get", &json!({"name":"summarize","arguments":{"topic":v}}), &cancel);
+    assert!(matches!(render(json!(false)), Err(Error::Format { .. })));
+    let result = render(json!("Rust")).unwrap();
+    assert!(!result.output.contains("example-secret"));
+    let value: Value = serde_json::from_str(&result.output).unwrap();
+    assert_eq!(value["messages"][0]["content"]["text"], "Rust");
+    assert_eq!(value["messages"][1]["role"], "assistant");
+    assert_eq!(std::fs::read_to_string(dir.path().join("trace")).unwrap().matches("prompts/get").count(), 1);
 }
