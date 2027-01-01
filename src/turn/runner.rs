@@ -47,6 +47,15 @@ pub(crate) struct Shared {
     approvals: (Mutex<HashMap<String, bool>>, Condvar),
 }
 
+/// What a call that waited for the host may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reply {
+    Allowed,
+    Denied,
+    /// The user supplied new input while it waited. It is not run and was not refused.
+    Superseded,
+}
+
 impl Shared {
     pub(super) fn new() -> Self {
         Self {
@@ -83,24 +92,34 @@ impl Shared {
     }
 
     pub(super) fn stop(&self) {
+        self.cancel.cancel();
+        self.wake();
+    }
+
+    /// Have a waiting turn look again at what changed.
+    fn wake(&self) {
         // Held, so that it cannot come between a waiting turn's look and its wait, and be missed.
         let _approvals = lock(&self.approvals.0);
-        self.cancel.cancel();
         self.approvals.1.notify_all();
     }
 
-    /// Block until the host (or the user) answers `request`, or the turn
-    /// is stopped (`None`).
-    pub(super) fn wait_approval(&self, request: &str) -> Option<bool> {
+    /// Block until the host (or the user) answers `request`, new input takes its place,
+    /// or the turn is stopped (`None`).
+    pub(super) fn wait_approval(&self, request: &str) -> Option<Reply> {
         let mut guard = lock(&self.approvals.0);
         loop {
             if self.is_stopped() {
                 return None;
             }
-            if let Some(allow) = guard.remove(request) {
-                return Some(allow);
+            let answer = guard.remove(request);
+            if self.interrupted() {
+                return Some(Reply::Superseded);
             }
-            guard = self.approvals.1.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
+            match answer {
+                Some(true) => return Some(Reply::Allowed),
+                Some(false) => return Some(Reply::Denied),
+                None => guard = self.approvals.1.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner()),
+            }
         }
     }
 }
@@ -111,14 +130,18 @@ pub struct TurnHandle(pub(super) Arc<Shared>);
 
 impl TurnHandle {
     /// Request a course correction at the next model boundary. A receipt follows
-    /// only after it has been written to the conversation.
+    /// only after it has been written to the conversation. A tool call that waits
+    /// for an answer gives way at once: it is skipped and needs no answer.
     pub fn steer(&self, request: &str, text: &str) -> bool {
-        let mut input = lock(&self.0.steering);
-        let Some(input) = input.as_mut() else { return false };
-        if self.0.is_stopped() || text.trim().is_empty() {
-            return false;
+        {
+            let mut input = lock(&self.0.steering);
+            let Some(input) = input.as_mut() else { return false };
+            if self.0.is_stopped() || text.trim().is_empty() {
+                return false;
+            }
+            input.push((request.into(), text.into()));
         }
-        input.push((request.into(), text.into()));
+        self.0.wake();
         true
     }
 
@@ -398,11 +421,14 @@ pub(super) fn run_turn(
             let parsed = serde_json::from_str::<Value>(&call.arguments);
             let key = (call.name.clone(), parsed.as_ref().map_or_else(|_| call.arguments.clone(), Value::to_string));
             let asked = Asked { call: &call, key: &key, cut_off: response.cut_off, known, step, ix };
-            let Some((mut outcome, warning)) = calls.run(asked, parsed, events) else { return Ok(()) };
+            let Some(Ran { mut outcome, warning, superseded }) = calls.run(asked, parsed, events) else {
+                return Ok(());
+            };
             if shared.is_stopped() {
                 return Ok(());
             }
-            let stop = failures.record(key, &mut outcome);
+            // A call that new input replaced did not fail.
+            let stop = !superseded && failures.record(key, &mut outcome);
             let output = cut(&outcome.output, UI_OUTPUT_MAX);
             events(Event::ToolResult { id: call.id.clone(), output, failed: outcome.failed, warning });
 
@@ -540,6 +566,15 @@ struct Unsaved {
     repairable: bool,
 }
 
+/// How one proposed call ended.
+struct Ran {
+    outcome: tools::ToolOutcome,
+    /// A host callback failed after the tool ran.
+    warning: Option<String>,
+    /// New input from the user took its place.
+    superseded: bool,
+}
+
 /// What running tool calls needs across a turn.
 struct Calls<'a> {
     engine: &'a Engine,
@@ -569,7 +604,7 @@ impl Calls<'_> {
         asked: Asked<'_>,
         parsed: serde_json::Result<Value>,
         events: &mut (dyn FnMut(Event) + Send),
-    ) -> Option<(tools::ToolOutcome, Option<String>)> {
+    ) -> Option<Ran> {
         if self.shared.is_stopped() {
             return None;
         }
@@ -590,7 +625,7 @@ impl Calls<'_> {
             Ok(ready) => ready,
             Err(error) => {
                 events(Event::ToolCall { id: call.id.clone(), name: call.name.clone(), summary: cut(&error, 120) });
-                return Some((tools::ToolOutcome::failed(error), None));
+                return Some(Ran { outcome: tools::ToolOutcome::failed(error), warning: None, superseded: false });
             }
         };
         let plan = tool.describe(&args, self.context.workspace);
@@ -609,7 +644,8 @@ impl Calls<'_> {
             && self.guides.as_ref().is_some_and(|project| project.text.len() != known);
         use super::threads::{DENIED, OUTSIDE, SUPERSEDED, UNSEEN_RULES};
         // Pair every proposed call with a result, even when new input supersedes it.
-        let refusal = if self.shared.interrupted() {
+        let mut superseded = self.shared.interrupted();
+        let refusal = if superseded {
             Some(SUPERSEDED)
         } else if outside {
             Some(OUTSIDE)
@@ -626,16 +662,17 @@ impl Calls<'_> {
                 detail: plan.detail,
                 action: plan.action.clone(),
             }));
-            let allow = self.shared.wait_approval(&id)?;
-            if self.shared.interrupted() {
-                // The CLI releases a pending approval when new input arrives.
-                // Skipping this proposal must not blacklist a later one.
-                Some(SUPERSEDED)
-            } else if allow {
-                None
-            } else {
-                self.denied.insert(key.clone());
-                Some(DENIED)
+            match self.shared.wait_approval(&id)? {
+                Reply::Allowed => None,
+                Reply::Denied => {
+                    self.denied.insert(key.clone());
+                    Some(DENIED)
+                }
+                // Not refused: a later proposal of the same call is asked about again.
+                Reply::Superseded => {
+                    superseded = true;
+                    Some(SUPERSEDED)
+                }
             }
         };
         events(Event::ToolCall { id: call.id.clone(), name: call.name.clone(), summary: plan.summary });
@@ -643,10 +680,7 @@ impl Calls<'_> {
             return None;
         }
         if let Some(why) = refusal {
-            return Some((tools::ToolOutcome::failed(why), None));
-        }
-        if self.shared.interrupted() {
-            return Some((tools::ToolOutcome::failed(SUPERSEDED), None));
+            return Some(Ran { outcome: tools::ToolOutcome::failed(why), warning: None, superseded });
         }
         let threads = engine.threads();
         // A tool resolves its path again as it runs. A link may have changed since the approval.
@@ -703,7 +737,7 @@ impl Calls<'_> {
         } else {
             self.progress.record(&call.name, &args, &plan.action, &result);
         }
-        Some((result, warning))
+        Some(Ran { outcome: result, warning, superseded: false })
     }
 
     /// The model learns how a save went only before its next answer. Thus a save in a later answer replaces a
@@ -822,7 +856,7 @@ struct Failures {
 
 impl Failures {
     fn record(&mut self, key: CallKey, outcome: &mut tools::ToolOutcome) -> bool {
-        if !outcome.failed || outcome.output == threads::SUPERSEDED {
+        if !outcome.failed {
             *self = Self::default();
             return false;
         }

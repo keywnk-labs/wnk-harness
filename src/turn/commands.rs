@@ -1,5 +1,5 @@
 //! Explicit thread operations. Ordinary prompt text never invokes a local command.
-use super::runner::{Shared, TurnHandle};
+use super::runner::{Reply, Shared, TurnHandle};
 use crate::{Action, Approval, Engine, Event, Sink};
 use anyhow::{Context, ensure};
 use std::{path::Path, sync::Arc};
@@ -95,7 +95,7 @@ impl Local {
                         action: Action::Write(vec![path.clone()]),
                     }));
                     ensure!(
-                        shared.wait_approval("rollback") == Some(true),
+                        shared.wait_approval("rollback") == Some(Reply::Allowed),
                         "{}",
                         tr!("Rollback cancelled", "已取消復原")
                     );

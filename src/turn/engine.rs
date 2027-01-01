@@ -560,16 +560,21 @@ pub(crate) mod tests {
             answer(json!({"content":"updated"}), "stop"),
         ]);
         let folder = request.workspace.clone().unwrap();
+        let (give, taken) = mpsc::channel::<TurnHandle>();
         let (tx, rx) = mpsc::channel();
-        let handle = engine.start(request, Box::new(move |event| drop(tx.send(event))));
-        let recv = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let Event::Started { session, .. } = recv() else { panic!() };
-        assert!(matches!(recv(), Event::Usage(_)));
-        let Event::NeedsApproval(ask) = recv() else { panic!() };
-        assert!(handle.steer("one", "Avoid writes"));
-        assert!(handle.steer("two", "Explain instead"));
-        handle.answer(&ask.id, true);
+        let sink = move |event| {
+            // On the thread of the turn, so that both are there before it waits. The first would end the wait.
+            if matches!(event, Event::NeedsApproval(_)) {
+                let handle = taken.recv().unwrap();
+                assert!(handle.steer("one", "Avoid writes"));
+                assert!(handle.steer("two", "Explain instead"));
+            }
+            drop(tx.send(event));
+        };
+        let handle = engine.start(request, Box::new(sink));
+        give.send(handle.clone()).unwrap();
         let events = rx.into_iter().collect::<Vec<_>>();
+        let Event::Started { session, .. } = &events[0] else { panic!("{events:?}") };
         assert!(matches!(events.last(), Some(Event::Done { .. })), "{events:?}");
         let receipts: Vec<_> = events
             .iter()
@@ -588,7 +593,7 @@ pub(crate) mod tests {
         assert_eq!(messages[4]["role"], "user");
         let note = messages[4]["content"].as_str().unwrap();
         assert!(note.find("Avoid writes").unwrap() < note.find("Explain instead").unwrap());
-        assert_eq!(engine.threads().turns(&session).unwrap().len(), 1);
+        assert_eq!(engine.threads().turns(session).unwrap().len(), 1);
     }
 
     #[test]
@@ -603,9 +608,8 @@ pub(crate) mod tests {
         let recv = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let Event::Started { session, .. } = recv() else { panic!() };
         assert!(matches!(recv(), Event::Usage(_)));
-        let Event::NeedsApproval(ask) = recv() else { panic!() };
+        assert!(matches!(recv(), Event::NeedsApproval(_)));
         assert!(handle.steer("one", "Keep the public API"));
-        handle.answer(&ask.id, true);
         assert!(matches!(rx.into_iter().last(), Some(Event::Done { .. })));
         engine.compact(&session, None, &Cancel::new()).unwrap();
         let requests = server.requests.lock().unwrap();
@@ -634,10 +638,12 @@ pub(crate) mod tests {
             if let Event::NeedsApproval(ask) = event {
                 approvals += 1;
                 assert!(!path.exists());
+                // The call that waits gives way to the instruction without an answer.
                 if approvals == 1 {
                     assert!(handle.steer("change", "Ask me again for just one write"));
+                } else {
+                    handle.answer(&ask.id, true);
                 }
-                handle.answer(&ask.id, approvals == 2);
             }
         }
         assert_eq!(approvals, 2);

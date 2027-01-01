@@ -353,9 +353,10 @@ impl Turn<'_> {
                 Event::NeedsApproval(ask) if ask.is_plan_update() => running.answer(&ask.id, true),
                 Event::NeedsApproval(ask) => {
                     end_line(&mut said, out)?;
-                    let allow = steering.approve(&ask, notes)?;
                     // A turn that is over does not take an answer: nothing to do about it.
-                    running.answer(&ask.id, allow);
+                    if let Some(allow) = steering.approve(&ask, notes)? {
+                        running.answer(&ask.id, allow);
+                    }
                 }
                 Event::ToolCall { summary, .. } => {
                     meter.tools += 1;

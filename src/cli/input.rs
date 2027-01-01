@@ -134,15 +134,17 @@ impl<'a> Steering<'a> {
         }
     }
 
-    pub fn approve(&mut self, ask: &crate::Approval, notes: &mut dyn Write) -> io::Result<bool> {
+    /// The answer to `ask`. `None`: the turn no longer waits for one, because it was stopped
+    /// or an instruction took the place of the call.
+    pub fn approve(&mut self, ask: &crate::Approval, notes: &mut dyn Write) -> io::Result<Option<bool>> {
         if self.stopped || !self.pending.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         match &mut self.controls {
-            Controls::Direct(Asking::Yes) | Controls::Live { yes: true, .. } => return Ok(true),
+            Controls::Direct(Asking::Yes) | Controls::Live { yes: true, .. } => return Ok(Some(true)),
             Controls::Direct(Asking::Nobody) => {
                 writeln!(notes, "? {} (refused: nobody to ask; pass --yes to run tools)", ask.summary)?;
-                return Ok(false);
+                return Ok(Some(false));
             }
             _ => {}
         }
@@ -155,7 +157,7 @@ impl<'a> Steering<'a> {
         if let Controls::Direct(Asking::Read(input)) = &mut self.controls {
             let mut line = String::new();
             input.read_line(&mut line)?;
-            return Ok(answer(&line) == Some(true));
+            return Ok(Some(answer(&line) == Some(true)));
         }
         let Controls::Live { keyboard, .. } = &mut self.controls else { unreachable!() };
         keyboard.serial += 1;
@@ -167,13 +169,13 @@ impl<'a> Steering<'a> {
         result
     }
 
-    fn wait_reply(&mut self, id: u64, notes: &mut dyn Write) -> io::Result<bool> {
+    fn wait_reply(&mut self, id: u64, notes: &mut dyn Write) -> io::Result<Option<bool>> {
         while let Controls::Live { keyboard, .. } = &mut self.controls {
-            let Ok(line) = keyboard.lines.recv() else { return Ok(false) };
+            let Ok(line) = keyboard.lines.recv() else { return Ok(Some(false)) };
             let line = line?;
             if let Some(allow) = answer(&line.text) {
                 if line.approval == id {
-                    return Ok(allow);
+                    return Ok(Some(allow));
                 }
                 writeln!(
                     notes,
@@ -183,13 +185,13 @@ impl<'a> Steering<'a> {
             } else {
                 self.line(line, notes)?;
                 if self.stopped || !self.pending.is_empty() {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             write!(notes, "  allow? [y/N] ")?;
             notes.flush()?;
         }
-        Ok(false)
+        Ok(Some(false))
     }
 
     fn line(&mut self, line: Line, notes: &mut dyn Write) -> io::Result<()> {
@@ -303,9 +305,9 @@ mod tests {
         }
         drop(tx);
         let mut notes = Vec::new();
-        assert!(!steering.approve(&ask, &mut notes).unwrap());
-        assert!(steering.approve(&ask, &mut notes).unwrap());
-        assert!(!steering.approve(&ask, &mut notes).unwrap());
+        assert_eq!(steering.approve(&ask, &mut notes).unwrap(), Some(false));
+        assert_eq!(steering.approve(&ask, &mut notes).unwrap(), Some(true));
+        assert_eq!(steering.approve(&ask, &mut notes).unwrap(), Some(false));
         let notes = String::from_utf8(notes).unwrap();
         assert_eq!(notes.matches("Reply ignored").count(), 2);
         assert!(notes.contains("Running"));
@@ -314,7 +316,7 @@ mod tests {
     }
 
     #[test]
-    fn steering_while_waiting_releases_approval_and_confirms_only_after_append() {
+    fn steering_while_waiting_takes_the_place_of_the_call_and_confirms_only_after_append() {
         let (engine, req, transport) = fixture();
         let (tx, rx) = mpsc::channel();
         let handle = engine.start(req, Box::new(move |event| tx.send(event).unwrap()));
@@ -325,11 +327,9 @@ mod tests {
         let mut keyboard = Keyboard::start(&b"/steer explain instead\n"[..]);
         let mut steering = Steering::new(Controls::Live { keyboard: &mut keyboard, yes: false }, handle.clone());
         let mut notes = Vec::new();
-        let allowed = steering.approve(&ask, &mut notes).unwrap();
-        assert!(!allowed);
+        assert_eq!(steering.approve(&ask, &mut notes).unwrap(), None);
         assert!(String::from_utf8_lossy(&notes).contains("Queued #1"));
         assert!(!String::from_utf8_lossy(&notes).contains("Applied"));
-        handle.answer(&ask.id, allowed);
         while let Some(event) = steering.next(&rx, &mut notes).unwrap() {
             if let Event::Steered(id) = event {
                 steering.applied(&id, &mut notes).unwrap();
@@ -354,7 +354,7 @@ mod tests {
         let Event::NeedsApproval(ask) = recv() else { panic!() };
         let mut keyboard = Keyboard::start(&b"/stop\nnext prompt\n"[..]);
         let mut steering = Steering::new(Controls::Live { keyboard: &mut keyboard, yes: false }, handle);
-        assert!(!steering.approve(&ask, &mut Vec::new()).unwrap());
+        assert_eq!(steering.approve(&ask, &mut Vec::new()).unwrap(), None);
         assert!(steering.stopped);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected));
         assert_eq!(keyboard.prompt().unwrap().as_deref(), Some("next prompt"));

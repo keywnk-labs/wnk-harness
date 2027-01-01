@@ -292,6 +292,8 @@ The Rust crate is `wnk_harness`. The host supplies configuration paths and handl
 4. Save the session ID from `Event::Started`. Pass it in `Request::resume` for the next turn.
 
 Use `Engine::start_with` to supply extra tools for one turn.
+Call `TurnHandle::steer` to add instructions to a running turn. `Event::Steered` confirms each one.
+A tool call that waits for approval is then skipped and needs no answer.
 Sum `Event::Usage` for all completed model requests, including automatic summaries and delegated work.
 Use `Event::Context` for the current conversation size. A summary request leaves this value unchanged.
 Calling `TurnHandle::stop` interrupts an active HTTP stream. A damaged stream ends the turn with an error.
