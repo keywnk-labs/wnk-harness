@@ -300,11 +300,7 @@ impl<'a> Steering<'a> {
             } else {
                 text
             };
-            if crate::Question::accepts(text) {
-                Entry::Reply(Some(text.to_owned()))
-            } else {
-                Entry::Retry(tr!("Use one line of 1–4096 characters.", "請輸入 1 至 4096 個字元的單行文字。"))
-            }
+            Entry::Reply(Some(text.to_owned()))
         })?;
         if let (Some(reply), Some(turn)) = (reply, &self.running) {
             turn.respond(&ask.id, reply.as_deref());

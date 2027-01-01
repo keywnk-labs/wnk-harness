@@ -163,14 +163,14 @@ impl TurnHandle {
         self.0.answer(request, allow);
     }
 
-    /// Reply to the current [`Event::NeedsInput`]. Pass `None` to skip, or a
-    /// single nonempty line up to 4096 characters. A stale or invalid reply returns false.
+    /// Reply to the current [`Event::NeedsInput`] with what the user said. Pass `None` to skip.
+    /// A reply to a different question, to a turn that no longer waits, or without text returns false.
     pub fn respond(&self, request: &str, text: Option<&str>) -> bool {
         let mut replies = lock(&self.0.replies.0);
         if replies.question.as_deref() != Some(request)
             || self.0.is_stopped()
             || self.0.interrupted()
-            || text.is_some_and(|s| !crate::Question::accepts(s))
+            || text.is_some_and(|said| said.trim().is_empty())
         {
             return false;
         }

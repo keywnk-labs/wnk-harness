@@ -47,10 +47,6 @@ impl Question {
         );
         Ok(Self { id, question: question.trim().to_owned(), options })
     }
-
-    pub(crate) fn accepts(text: &str) -> bool {
-        !text.trim().is_empty() && text.chars().count() <= 4096 && !text.contains(char::is_control)
-    }
 }
 
 #[cfg(test)]
@@ -63,7 +59,7 @@ mod tests {
     use std::{sync::mpsc, time::Duration};
 
     #[test]
-    fn validates_options_and_rejects_control_characters() {
+    fn a_question_is_one_line_with_distinct_options() {
         for args in [
             json!({"question":" "}),
             json!({"question":"why\n?"}),
@@ -72,7 +68,6 @@ mod tests {
         ] {
             assert!(Question::parse("q".into(), args).is_err());
         }
-        assert!(!Question::accepts(&"界".repeat(4097)));
     }
 
     #[test]
@@ -92,7 +87,7 @@ mod tests {
                     handle.answer(&q.id, true);
                     assert!(!handle.respond("wrong", Some("yes")));
                     assert!(!handle.respond(&q.id, Some(" ")));
-                    assert!(handle.respond(&q.id, Some("other")));
+                    assert!(handle.respond(&q.id, Some("other,\nin two lines")));
                     assert!(!handle.respond(&q.id, Some("duplicate")));
                 }
                 Event::NeedsApproval(_) | Event::Failed(_) => panic!("unexpected execution"),
@@ -101,7 +96,7 @@ mod tests {
             }
         }
         let sent = transport.requests.lock().unwrap();
-        assert_eq!(sent[1]["messages"][4]["content"], "User answer: other");
+        assert_eq!(sent[1]["messages"][4]["content"], "User answer: other,\nin two lines");
     }
 
     #[test]

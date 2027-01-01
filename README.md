@@ -98,9 +98,8 @@ the transcript, so keep secrets out of it. It grants no tool permission. Even wi
 skipped so the model can reconsider them. Pipes and delegated tasks do not offer questions.
 
 Rust hosts opt in with `Engine::with_user_input(true)` and handle `Event::NeedsInput(q)`.
-Call `handle.respond(&q.id, Some(text))` with the selected option text or a free reply
-(one line of up to 4096 characters). Pass `None` to skip. An invalid or outdated
-answer returns `false`. Use `handle.answer` only for permission decisions.
+Call `handle.respond(&q.id, Some(text))` with the selected option text or a free reply.
+Pass `None` to skip. An empty or outdated answer returns `false`. Use `handle.answer` only for permission decisions.
 
 ## Configure models
 
