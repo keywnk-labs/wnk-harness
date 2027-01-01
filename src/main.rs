@@ -19,7 +19,7 @@ fn main() -> ExitCode {
     let result = if terminal && matches!(command.what, cli::What::Run | cli::What::Continue) {
         cli::run_terminal(command, &mut out, &mut notes)
     } else {
-        cli::run(command, terminal, &mut stdin.lock(), &mut out, &mut notes)
+        cli::run(command, &mut stdin.lock(), &mut out, &mut notes)
     };
     match result {
         Ok(0) => ExitCode::SUCCESS,

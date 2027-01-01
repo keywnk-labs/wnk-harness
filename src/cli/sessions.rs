@@ -103,7 +103,7 @@ mod tests {
             let args = ["--home", dir.to_str().unwrap()].into_iter().chain(line.split_whitespace());
             let command = parse(args.map(String::from)).unwrap();
             let (mut output, mut notes) = (Vec::new(), Vec::new());
-            let code = run(command, false, &mut &b""[..], &mut output, &mut notes).unwrap();
+            let code = run(command, &mut &b""[..], &mut output, &mut notes).unwrap();
             assert_eq!(code, 0, "{}", String::from_utf8_lossy(&notes));
             String::from_utf8(output).unwrap()
         };

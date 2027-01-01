@@ -57,7 +57,7 @@ impl Meter {
         Self { start: Instant::now(), requests: Vec::new(), tools: 0 }
     }
 
-    pub fn finish(self, session: &str, home: Option<&Path>, notes: &mut dyn Write) -> io::Result<()> {
+    pub fn finish(self, session: &str, home: &Path, notes: &mut dyn Write) -> io::Result<()> {
         let Self { start, requests, tools } = self;
         let Some(first) = requests.first() else { return Ok(()) };
         let mut totals = Totals::default();
@@ -69,17 +69,15 @@ impl Meter {
         let context = context(&requests).map(|s| format!(" · {s}")).unwrap_or_default();
         let line =
             trf!("[{model} · {stats} · tools {tools}{context}]", "[{model} · {stats} · {tools} 次工具呼叫{context}]");
-        if let Some(home) = home {
-            let record = Record {
-                at: Local::now().to_rfc3339(),
-                session: session.to_owned(),
-                elapsed_ms: start.elapsed().as_millis() as u64,
-                tools,
-                requests,
-            };
-            if let Err(error) = record.append(home) {
-                writeln!(notes, "{}", trf!("Could not save usage: {error}", "無法儲存用量：{error}"))?;
-            }
+        let record = Record {
+            at: Local::now().to_rfc3339(),
+            session: session.to_owned(),
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            tools,
+            requests,
+        };
+        if let Err(error) = record.append(home) {
+            writeln!(notes, "{}", trf!("Could not save usage: {error}", "無法儲存用量：{error}"))?;
         }
         writeln!(notes, "{line}")
     }
@@ -306,7 +304,7 @@ mod tests {
 
     #[test]
     fn turn_keeps_usage_separate_from_prompts_responses_and_standard_output() {
-        use crate::cli::{Asking, Turn};
+        use crate::cli::{Options, Turn};
         use crate::turn::engine::tests::ScriptedTransport;
         let home = crate::test_temp::path("private");
         fs::create_dir_all(&home).unwrap();
@@ -317,8 +315,9 @@ mod tests {
             crate::Request { prompt: "secret-question".into(), workspace: Some(home.clone()), ..Default::default() };
         let mut out = Vec::new();
         let mut notes = Vec::new();
-        let turn = Turn { engine: &engine, request, thinking: false, home: Some(&home), skills: None };
-        let ended = turn.run(Asking::Nobody, &mut out, &mut notes).unwrap();
+        let options = Options { home: Some(home.clone()), ..Default::default() };
+        let turn = Turn { engine: &engine, options: &options, request, skill: None };
+        let ended = turn.run(None, &mut out, &mut notes).unwrap();
         assert!(!ended.failed);
         assert_eq!(out, b"secret-answer\n");
         assert!(String::from_utf8(notes).unwrap().contains("USD $0.00000400"));
@@ -369,7 +368,7 @@ mod tests {
         let command =
             crate::cli::parse(["--home", home.to_str().unwrap(), "--usage", "models"].map(String::from)).unwrap();
         let mut out = Vec::new();
-        assert_eq!(crate::cli::run(command, false, &mut &b""[..], &mut out, &mut Vec::new()).unwrap(), 0);
+        assert_eq!(crate::cli::run(command, &mut &b""[..], &mut out, &mut Vec::new()).unwrap(), 0);
         assert_eq!(String::from_utf8(out).unwrap().trim(), report("models"));
     }
 

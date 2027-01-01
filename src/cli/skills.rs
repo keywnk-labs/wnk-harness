@@ -53,30 +53,29 @@ pub(super) fn invocation(args: &str) -> anyhow::Result<(&str, &str)> {
     Ok((name, task.trim()))
 }
 
-pub(super) struct Selection<'a> {
-    pub options: &'a Options,
-    pub extra: Option<String>,
-}
-
-impl Selection<'_> {
-    pub fn prepare(self, request: &mut Request, notes: &mut dyn Write) -> anyhow::Result<Vec<Box<dyn AgentTool>>> {
-        let catalog = discover(self.options, request.workspace.as_deref(), notes)?;
-        let mut selected = self.options.skills.clone();
-        selected.extend(self.extra);
-        let tools = catalog.prepare(request, &selected)?;
-        if !selected.is_empty() {
-            let names = selected.join(", ");
-            writeln!(notes, "{}", trf!("[Skills: {names}]", "[技能：{names}]"))?;
-        }
-        Ok(tools)
+/// Give `request` the skills of this turn: those of `--skill` and `extra`, one for it alone.
+pub(super) fn prepare(
+    options: &Options,
+    extra: Option<String>,
+    request: &mut Request,
+    notes: &mut dyn Write,
+) -> anyhow::Result<Vec<Box<dyn AgentTool>>> {
+    let catalog = discover(options, request.workspace.as_deref(), notes)?;
+    let mut selected = options.skills.clone();
+    selected.extend(extra);
+    let tools = catalog.prepare(request, &selected)?;
+    if !selected.is_empty() {
+        let names = selected.join(", ");
+        writeln!(notes, "{}", trf!("[Skills: {names}]", "[技能：{names}]"))?;
     }
+    Ok(tools)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Engine;
-    use crate::cli::{Asking, Turn, parse, run};
+    use crate::cli::{Turn, parse, run};
     use crate::turn::engine::tests::ScriptedTransport;
     use std::fs;
     use std::sync::Arc;
@@ -105,7 +104,7 @@ mod tests {
         let list = |extra: &[&str]| {
             let cmd = parse(args.iter().chain(extra).map(|s| s.to_string())).unwrap();
             let mut out = Vec::new();
-            assert_eq!(run(cmd, false, &mut &b""[..], &mut out, &mut Vec::new()).unwrap(), 0);
+            assert_eq!(run(cmd, &mut &b""[..], &mut out, &mut Vec::new()).unwrap(), 0);
             String::from_utf8(out).unwrap()
         };
         assert!(list(&[]).contains("review [home]"));
@@ -133,21 +132,21 @@ mod tests {
         let transport =
             Arc::new(ScriptedTransport::new(vec![done.into(), call.into(), done.into(), call.into(), done.into()]));
         let engine = Engine::in_folder(&home).with_transport(transport.clone());
-        let turn = |resume, extra: Option<&str>, asking| {
-            let selection = Selection { options: &opts, extra: extra.map(str::to_owned) };
+        let turn = |resume, extra: Option<&str>, yes| {
+            let options = Options { yes, ..opts.clone() };
             let request = Request { prompt: "go".into(), resume, workspace: opts.cwd.clone(), ..Default::default() };
-            let turn = Turn { engine: &engine, request, thinking: false, home: Some(&home), skills: Some(selection) };
+            let turn = Turn { engine: &engine, options: &options, request, skill: extra.map(str::to_owned) };
             let mut notes = Vec::new();
-            let ended = turn.run(asking, &mut Vec::new(), &mut notes).unwrap();
+            let ended = turn.run(None, &mut Vec::new(), &mut notes).unwrap();
             (ended, String::from_utf8(notes).unwrap())
         };
-        assert!(turn(None, Some("local"), Asking::Yes).0.failed);
+        assert!(turn(None, Some("local"), true).0.failed);
         assert!(transport.requests.lock().unwrap().is_empty());
-        let id = turn(None, Some("review"), Asking::Nobody).0.session.unwrap();
+        let id = turn(None, Some("review"), false).0.session.unwrap();
         assert!(!serde_json::to_string(&engine.threads().load(&id).unwrap()).unwrap().contains("Private"));
-        let (_, notes) = turn(Some(id.clone()), None, Asking::Nobody);
+        let (_, notes) = turn(Some(id.clone()), None, false);
         assert!(notes.contains("refused"));
-        turn(Some(id), None, Asking::Yes);
+        turn(Some(id), None, true);
         let requests = transport.requests.lock().unwrap();
         assert!(requests[0]["messages"][0]["content"].as_str().unwrap().contains("Private review body"));
         assert!(requests[0]["tools"].to_string().contains("read_skill_file"));

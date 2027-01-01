@@ -17,14 +17,14 @@ mod skills;
 mod usage;
 
 use std::io::{BufRead, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc;
 
 use crate::llm::models::{self, ModelsStore};
 use crate::turn::threads::ThreadStore;
 use crate::util::cut;
 use crate::{Engine, Event, Lang, Request, default_home};
-use input::{Controls, Input, Keyboard, Steering};
+use input::{Keyboard, Steering};
 
 /// Characters of what a failed tool said that are shown.
 const FAILED_OUTPUT_MAX: usize = 600;
@@ -163,7 +163,7 @@ impl Local {
                 }
             },
         );
-        meter.finish(id, Some(&options.home()), notes)?;
+        meter.finish(id, &options.home(), notes)?;
         result
     }
 }
@@ -251,72 +251,43 @@ pub fn engine(options: &Options) -> Engine {
     Engine::new(ModelsStore::at(models), ThreadStore::at(threads)).with_subagent_edits(options.allow_subagent_edits)
 }
 
-/// Who answers when a tool waits for a yes.
-pub enum Asking<'a> {
-    /// Every tool runs.
-    Yes,
-    /// Nobody is there to ask: no tool runs.
-    Nobody,
-    /// A line is read: `y` or `yes` is a yes, anything else a no.
-    Read(&'a mut dyn BufRead),
-}
-
-/// Who answers: nobody needs to with `yes`, and only someone at a terminal can.
-fn asking(yes: bool, terminal: bool, input: &mut dyn BufRead) -> Asking<'_> {
-    match (yes, terminal) {
-        (true, _) => Asking::Yes,
-        (false, true) => Asking::Read(input),
-        (false, false) => Asking::Nobody,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ended {
+/// How a turn ended, for the conversation it ran in.
+#[derive(Default)]
+struct Ended {
     /// The thread it ran in, to go on with.
-    pub session: Option<String>,
-    pub failed: bool,
-}
-
-/// Run one turn to its end: what the model says goes to `out`, everything
-/// about the turn (its thread, its tools, what is asked) to `notes`.
-pub fn turn(
-    engine: &Engine,
-    request: Request,
-    thinking: bool,
-    asking: Asking<'_>,
-    out: &mut dyn Write,
-    notes: &mut dyn Write,
-) -> std::io::Result<Ended> {
-    Turn { engine, request, thinking, home: None, skills: None }.run(asking, out, notes)
+    session: Option<String>,
+    failed: bool,
+    /// The user asked to leave the terminal.
+    exit: bool,
+    /// An instruction that came too late for the turn: the prompt of the next one.
+    late: Option<String>,
 }
 
 struct Turn<'a> {
     engine: &'a Engine,
+    options: &'a Options,
     request: Request,
-    thinking: bool,
-    home: Option<&'a Path>,
-    skills: Option<skills::Selection<'a>>,
+    /// A skill for this turn alone.
+    skill: Option<String>,
 }
 
 impl Turn<'_> {
-    fn run<'a>(
-        self,
-        controls: impl Into<Controls<'a>>,
-        out: &mut dyn Write,
-        notes: &mut dyn Write,
-    ) -> std::io::Result<Ended> {
-        let Self { engine, mut request, thinking, home, skills } = self;
-        let tools = match skills.map(|s| s.prepare(&mut request, notes)).transpose() {
-            Ok(tools) => tools.unwrap_or_default(),
+    /// Run it to its end: what the model says goes to `out`, everything about the turn (its
+    /// thread, its tools, what is asked) to `notes`. `keyboard`: where it is answered and
+    /// steered. Without one nobody is there, and a tool runs only with `--yes`.
+    fn run(self, keyboard: Option<&Keyboard>, out: &mut dyn Write, notes: &mut dyn Write) -> std::io::Result<Ended> {
+        let Self { engine, options, mut request, skill } = self;
+        let tools = match skills::prepare(options, skill, &mut request, notes) {
+            Ok(tools) => tools,
             Err(error) => {
                 writeln!(notes, "error: {error:#}")?;
-                return Ok(Ended { session: None, failed: true });
+                return Ok(Ended { failed: true, ..Ended::default() });
             }
         };
         let mut meter = usage::Meter::begin();
         let (sender, received) = mpsc::channel();
         let running = engine.start_with(request, tools, Box::new(move |event| drop(sender.send(event))));
-        let mut steering = Steering::new(controls.into(), running.clone());
+        let mut steering = Steering::new(keyboard, options.yes, running.clone());
         let (mut session, mut failed, mut said) = (None, false, false);
         // The line of what the model says is ended before anything about the turn.
         let end_line = |said: &mut bool, out: &mut dyn Write| -> std::io::Result<()> {
@@ -333,7 +304,7 @@ impl Turn<'_> {
                     session = Some(thread);
                 }
                 Event::Thinking(piece) => {
-                    if thinking {
+                    if options.thinking {
                         write!(notes, "{piece}")?;
                         notes.flush()?;
                     }
@@ -393,9 +364,9 @@ impl Turn<'_> {
         }
         steering.finish(notes)?;
         if let Some(id) = session.as_deref() {
-            meter.finish(id, home, notes)?;
+            meter.finish(id, &options.home(), notes)?;
         }
-        Ok(Ended { session, failed })
+        Ok(Ended { session, failed, exit: steering.exit, late: steering.late })
     }
 }
 
@@ -425,33 +396,82 @@ fn print_local(result: anyhow::Result<String>, out: &mut dyn Write, notes: &mut 
     }
 }
 
-/// Do what `command` says. `terminal`: whether `input` is someone at a
-/// keyboard, who can be asked. What it returns is how the program ends
-/// (0: all went well).
+/// Do what `command` says with nobody at a keyboard. A turn takes the prompt of the command
+/// line or, without one, all that `input` holds, and its tools run only with `--yes`.
+/// What it returns is how the program ends (0: all went well).
 pub fn run(
     command: Command,
-    terminal: bool,
     input: &mut dyn BufRead,
     out: &mut dyn Write,
     notes: &mut dyn Write,
 ) -> std::io::Result<i32> {
-    run_with(command, terminal, Input::Borrowed(input), out, notes)
+    run_with(command, Input::Pipe(input), out, notes)
 }
 
-/// Run the CLI with a dedicated stdin reader until process exit. Use [`run`]
-/// for a borrowed stream or a pipe that must not be read ahead.
+/// Do what `command` says at a terminal. The keyboard is read on a thread of its own until
+/// the process ends, so that a turn can be asked about, steered and stopped while it runs.
 pub fn run_terminal(command: Command, out: &mut dyn Write, notes: &mut dyn Write) -> std::io::Result<i32> {
-    let input = Keyboard::start(std::io::BufReader::new(std::io::stdin()));
-    run_with(command, true, Input::Live(input), out, notes)
+    let keyboard = Keyboard::start(std::io::BufReader::new(std::io::stdin()));
+    run_with(command, Input::Keyboard(keyboard), out, notes)
 }
 
-fn run_with(
-    command: Command,
-    terminal: bool,
-    mut input: Input<'_>,
-    out: &mut dyn Write,
-    notes: &mut dyn Write,
-) -> std::io::Result<i32> {
+/// Where a prompt comes from when the command line gives none.
+enum Input<'a> {
+    /// Read whole, as the one prompt. Not read when the command line gives the prompt.
+    Pipe(&'a mut dyn BufRead),
+    Keyboard(Keyboard),
+}
+
+/// What a line typed at the prompt of a conversation asks for.
+enum Typed {
+    /// A local command, and what it says.
+    Said(String),
+    /// A turn with this prompt, and a skill for it alone.
+    Ask(String, Option<String>),
+}
+
+impl Typed {
+    fn read(
+        line: &str,
+        engine: &Engine,
+        options: &Options,
+        resume: &mut Option<String>,
+        notes: &mut dyn Write,
+    ) -> anyhow::Result<Self> {
+        let (command, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
+        let args = args.trim();
+        Ok(match (Local::parse(command), command) {
+            (None, "/skills") => {
+                anyhow::ensure!(args.is_empty(), "usage: /skills");
+                Self::Said(skills::list(options, notes)?)
+            }
+            (None, "/skill") => {
+                let (name, task) = skills::invocation(args)?;
+                Self::Ask(task.into(), Some(name.into()))
+            }
+            (None, "/steer") if !args.is_empty() => {
+                writeln!(notes, "{}", tr!("Starting a new turn.", "正在開始新回合。"))?;
+                Self::Ask(args.into(), None)
+            }
+            (None, "/stop" | "/status" | "/steer") => {
+                Self::Said(tr!("No active turn.", "目前沒有執行中的回合。").into())
+            }
+            (Some(_), _) | (None, "/continue") if !args.is_empty() => anyhow::bail!("unexpected argument"),
+            (Some(local), _) => Self::Said(local.run(engine, resume.as_deref(), options, notes)?),
+            (None, "/continue") => Self::Ask(resume_plan(engine.threads(), resume.as_deref())?, None),
+            (None, "/repo-map") => Self::Said(repo_map(options, args)?),
+            (None, "/usage" | "/cost" | "/context") => {
+                Self::Said(usage::interactive(&options.home(), resume.as_deref(), command, args)?)
+            }
+            _ => match sessions::interactive(engine.threads(), resume, line)? {
+                Some(message) => Self::Said(message),
+                None => Self::Ask(line.into(), None),
+            },
+        })
+    }
+}
+
+fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut dyn Write) -> std::io::Result<i32> {
     let Command { mut options, what } = command;
     if let Some(lang) = options.lang {
         crate::set_lang(lang);
@@ -541,12 +561,10 @@ fn run_with(
                 engine
             };
             let workspace = options.cwd.clone().or_else(|| std::env::current_dir().ok());
-            let home = options.home();
-            let turn = |prompt: String, resume: Option<String>, extra| Turn {
+            let turn = |prompt: String, resume: Option<String>, skill| Turn {
                 engine: &engine,
-                skills: Some(skills::Selection { options: &options, extra }),
-                thinking: options.thinking,
-                home: Some(&home),
+                options: &options,
+                skill,
                 request: Request {
                     prompt,
                     project_rules: workspace.is_some(),
@@ -556,97 +574,66 @@ fn run_with(
                     ..Request::default()
                 },
             };
-            // One turn: the prompt of the command line, or all a pipe holds.
-            if !options.prompt.is_empty() || !terminal {
-                let mut prompt = options.prompt.clone();
-                if prompt.is_empty()
-                    && let Input::Borrowed(reader) = &mut input
-                {
-                    reader.read_to_string(&mut prompt)?;
+            let keyboard = match input {
+                // One turn, and nobody to answer it.
+                Input::Pipe(reader) => {
+                    let mut prompt = options.prompt.clone();
+                    if prompt.is_empty() {
+                        reader.read_to_string(&mut prompt)?;
+                    }
+                    if prompt.trim().is_empty() {
+                        writeln!(notes, "error: nothing to ask")?;
+                        return Ok(1);
+                    }
+                    let ended = turn(prompt, options.resume.clone(), None).run(None, out, notes)?;
+                    return Ok(i32::from(ended.failed));
                 }
-                if prompt.trim().is_empty() {
-                    writeln!(notes, "error: nothing to ask")?;
-                    return Ok(1);
-                }
-                // Its prompt came from the pipe: nobody is there to answer.
-                let piped = options.prompt.is_empty();
-                let asking = input.controls(options.yes, terminal && !piped);
-                let ended = turn(prompt, options.resume.clone(), None).run(asking, out, notes)?;
+                Input::Keyboard(keyboard) => keyboard,
+            };
+            if !options.prompt.is_empty() {
+                let ended =
+                    turn(options.prompt.clone(), options.resume.clone(), None).run(Some(&keyboard), out, notes)?;
                 return Ok(i32::from(ended.failed));
             }
             // A conversation: a turn a line, until the input ends.
             let mut resume = options.resume.clone();
+            let mut late: Option<String> = None;
             loop {
-                write!(notes, "> ")?;
-                notes.flush()?;
-                let Some(line) = input.prompt()? else {
-                    writeln!(notes)?;
-                    return Ok(0);
-                };
-                let prompt = line.trim();
-                if prompt.is_empty() {
-                    continue;
-                }
-                if matches!(prompt, "/exit" | "/quit") {
-                    return Ok(0);
-                }
-                let (command, args) = prompt.split_once(char::is_whitespace).unwrap_or((prompt, ""));
-                let local = match (Local::parse(command), command) {
-                    (None, "/skills") if args.trim().is_empty() => skills::list(&options, notes).map(Some),
-                    (None, "/skills") => Err(anyhow::anyhow!("usage: /skills")),
-                    (None, "/skill") => Ok(None),
-                    (None, "/steer") if !args.trim().is_empty() => Ok(None),
-                    (None, "/stop" | "/status" | "/steer") => {
-                        Ok(Some(tr!("No active turn.", "目前沒有執行中的回合。").into()))
-                    }
-                    (Some(_), _) | (None, "/continue") if !args.trim().is_empty() => {
-                        Err(anyhow::anyhow!("unexpected argument"))
-                    }
-                    (Some(local), _) => local.run(&engine, resume.as_deref(), &options, notes).map(Some),
-                    (None, "/repo-map") => repo_map(&options, args).map(Some),
-                    (None, "/usage" | "/cost" | "/context") => {
-                        usage::interactive(&home, resume.as_deref(), command, args).map(Some)
-                    }
-                    _ => sessions::interactive(engine.threads(), &mut resume, prompt),
-                };
-                match local {
-                    Ok(Some(message)) => {
-                        writeln!(notes, "{}", message.trim_end())?;
-                        continue;
-                    }
-                    Err(error) => {
-                        writeln!(notes, "error: {error:#}")?;
-                        continue;
-                    }
-                    Ok(None) => {}
-                }
-                let mut extra = None;
-                let prompt = if command == "/skill" {
-                    match skills::invocation(args) {
-                        Ok((name, task)) => {
-                            extra = Some(name.to_owned());
-                            task.to_owned()
-                        }
-                        Err(error) => {
-                            writeln!(notes, "error: {error:#}")?;
-                            continue;
-                        }
-                    }
-                } else if command == "/steer" {
+                let (prompt, skill) = if let Some(instruction) = late.take() {
+                    // Kept as it was typed: an instruction is never read as a command of the prompt.
                     writeln!(notes, "{}", tr!("Starting a new turn.", "正在開始新回合。"))?;
-                    args.trim().to_owned()
-                } else if command == "/continue" {
-                    match resume_plan(engine.threads(), resume.as_deref()) {
-                        Ok(text) => text,
+                    (instruction, None)
+                } else {
+                    write!(notes, "> ")?;
+                    notes.flush()?;
+                    let Some(line) = keyboard.prompt()? else {
+                        writeln!(notes)?;
+                        return Ok(0);
+                    };
+                    let line = line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    if matches!(line, "/exit" | "/quit") {
+                        return Ok(0);
+                    }
+                    match Typed::read(line, &engine, &options, &mut resume, notes) {
+                        Ok(Typed::Ask(prompt, skill)) => (prompt, skill),
+                        Ok(Typed::Said(message)) => {
+                            writeln!(notes, "{}", message.trim_end())?;
+                            continue;
+                        }
                         Err(error) => {
                             writeln!(notes, "error: {error:#}")?;
                             continue;
                         }
                     }
-                } else {
-                    prompt.to_owned()
                 };
-                let ended = turn(prompt, resume.clone(), extra).run(input.controls(options.yes, true), out, notes)?;
+                let ended = turn(prompt, resume.clone(), skill).run(Some(&keyboard), out, notes)?;
+                if ended.exit {
+                    return Ok(0);
+                }
+                late = ended.late;
                 // A turn that failed before its thread was there goes on with the one before.
                 resume = ended.session.or(resume);
             }
@@ -704,7 +691,7 @@ mod tests {
         std::fs::write(dir.join("main.rs"), "fn main() {}\npub struct ResultRow;").unwrap();
         let command = parse(["--repo-map", "resultrow", "-C", dir.to_str().unwrap()].map(String::from)).unwrap();
         let (mut output, mut notes) = (Vec::new(), Vec::new());
-        let code = run(command, false, &mut &b""[..], &mut output, &mut notes).unwrap();
+        let code = run(command, &mut &b""[..], &mut output, &mut notes).unwrap();
         assert_eq!(code, 0);
         assert!(notes.is_empty());
         assert_eq!(String::from_utf8(output).unwrap(), "main.rs\n  2: struct ResultRow\n");
@@ -716,7 +703,7 @@ mod tests {
         let home = dir.to_string_lossy().into_owned();
         let run_it = |line: Vec<String>, typed: &str| {
             let (mut out, mut notes) = (Vec::new(), Vec::new());
-            let code = run(parse(line).unwrap(), true, &mut typed.as_bytes(), &mut out, &mut notes).unwrap();
+            let code = run(parse(line).unwrap(), &mut typed.as_bytes(), &mut out, &mut notes).unwrap();
             (code, String::from_utf8(out).unwrap(), String::from_utf8(notes).unwrap())
         };
         let with_home = |rest: &str| {
@@ -774,16 +761,18 @@ mod tests {
             .unwrap();
             Engine::in_folder(&dir).with_transport(transport)
         };
-        let ask = |engine: &Engine, asking: Asking<'_>| {
+        let ask = |engine: &Engine, keyboard: Option<&Keyboard>, yes: bool| {
+            let options = Options { home: Some(dir.clone()), yes, ..Options::default() };
             let request = Request { prompt: "write".into(), workspace: Some(dir.join("work")), ..Request::default() };
             let (mut out, mut notes) = (Vec::new(), Vec::new());
-            let ended = turn(engine, request, false, asking, &mut out, &mut notes).unwrap();
+            let turn = Turn { engine, options: &options, request, skill: None };
+            let ended = turn.run(keyboard, &mut out, &mut notes).unwrap();
             (ended, String::from_utf8(out).unwrap(), String::from_utf8(notes).unwrap())
         };
 
         // Someone says yes: the file is written, and only what the model said is on the output.
         let engine = scripted(vec![call, answer]);
-        let (ended, out, notes) = ask(&engine, Asking::Read(&mut "y\n".as_bytes()));
+        let (ended, out, notes) = ask(&engine, Some(&Keyboard::replying("y")), false);
         assert!(!ended.failed && ended.session.is_some());
         assert_eq!(out, "I will write it.\nDone.\n");
         assert!(
@@ -794,12 +783,35 @@ mod tests {
         std::fs::remove_file(dir.join("work").join("a.txt")).unwrap();
 
         // Anything but a yes is a no, and so is nobody being there.
-        let (_, _, notes) = ask(&scripted(vec![call, answer]), Asking::Read(&mut "\n".as_bytes()));
+        let (_, _, notes) = ask(&scripted(vec![call, answer]), Some(&Keyboard::replying("")), false);
         assert!(notes.contains("Permission denied") && !dir.join("work").join("a.txt").exists(), "{notes}");
-        let (_, _, notes) = ask(&scripted(vec![call, answer]), Asking::Nobody);
+        let (_, _, notes) = ask(&scripted(vec![call, answer]), None, false);
         assert!(notes.contains("pass --yes") && !dir.join("work").join("a.txt").exists(), "{notes}");
         // --yes asks nobody.
-        let (_, _, notes) = ask(&scripted(vec![call, answer]), Asking::Yes);
+        let (_, _, notes) = ask(&scripted(vec![call, answer]), None, true);
         assert!(!notes.contains("allow?") && dir.join("work").join("a.txt").is_file(), "{notes}");
+    }
+
+    #[test]
+    fn a_line_at_the_prompt_is_one_command_or_one_prompt() {
+        let dir = crate::test_temp::path("agent-prompt");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("models.toml"),
+            "[providers.vllm]\nbase_url = \"http://127.0.0.1:8000/v1\"\n\n[[providers.vllm.models]]\nid = \"qwen\"\n",
+        )
+        .unwrap();
+        let command = parse(["--home", dir.to_str().unwrap()].map(String::from)).unwrap();
+        // None of these starts a turn, so no server is asked.
+        let typed =
+            Keyboard::start(&b"/status\n\n/skills all\n/skill review\n/plan\n/usage all\n/exit\nnot read\n"[..]);
+        let (mut out, mut notes) = (Vec::new(), Vec::new());
+        assert_eq!(run_with(command, Input::Keyboard(typed), &mut out, &mut notes).unwrap(), 0);
+        assert!(out.is_empty());
+        assert_eq!(
+            String::from_utf8(notes).unwrap(),
+            "> No active turn.\n> > error: usage: /skills\n> error: /skill <name> <task>\n\
+             > error: Select a conversation with --resume <id>\n> No usage recorded.\n> "
+        );
     }
 }
