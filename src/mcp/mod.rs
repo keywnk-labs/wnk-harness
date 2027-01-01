@@ -17,7 +17,7 @@
 //!     let mut tools = Vec::new();
 //!     for (name, server) in config.servers() {
 //!         if server.enabled() {
-//!             let plan = config.authorize(name, folder, &mut allow)?;
+//!             let plan = config.authorize(name, folder, &|key| std::env::var(key).ok(), &mut allow)?;
 //!             tools.extend(plan.connect(cancel)?.into_tools(&mut taken));
 //!         }
 //!     }

@@ -5,6 +5,7 @@ use std::io::{BufRead, Write};
 use std::path::Path;
 use std::time::Duration;
 
+/// The fixture as a local server, with its credential written in the settings: such a value is not hidden.
 pub(crate) fn settings(mode: &str) -> String {
     format!(
         r#"[servers.demo]
@@ -16,6 +17,15 @@ env = {{ WNK_MCP_TEST_FIXTURE = '{mode}', TOKEN = 'example-secret' }}
 "#,
         std::env::current_exe().unwrap().display()
     )
+}
+
+/// The same, with the credential in an environment variable, as a user keeps it.
+fn referring(mode: &str) -> String {
+    settings(mode).replace("TOKEN = 'example-secret'", "TOKEN = '${WNK_TEST_TOKEN}'")
+}
+
+fn variable(name: &str) -> Option<String> {
+    (name == "WNK_TEST_TOKEN").then(|| "example-secret".to_owned())
 }
 
 fn reply(req: &Value, mode: &str) -> Option<Value> {
@@ -75,14 +85,14 @@ fn stdio_fixture() {
 }
 
 pub(crate) fn open(text: &str, folder: &Path) -> Result<Connection, Error> {
-    Config::parse(text)?.authorize("demo", folder, |_| true)?.connect(&Cancel::new())
+    Config::parse(text)?.authorize("demo", folder, &variable, |_| true)?.connect(&Cancel::new())
 }
 
 #[test]
 fn both_lifecycles_page_and_close_without_calling_a_tool() {
     for (mode, version) in [("modern", "2026-07-28"), ("legacy", "2025-11-25")] {
         let dir = crate::test_temp::case();
-        let connection = open(&settings(mode), dir.path()).unwrap();
+        let connection = open(&referring(mode), dir.path()).unwrap();
         assert_eq!(connection.version(), version);
         assert_eq!(connection.tools().len(), 2);
         assert!(!connection.tools()[0].description.contains("example-secret"));
@@ -127,7 +137,7 @@ fn a_dropped_connection_does_not_repeat_a_call() {
 #[test]
 fn call_filters_and_redacts_even_on_tool_failure() {
     let dir = crate::test_temp::case();
-    let connection = open(&(settings("failed") + "allowed_tools=['echo']"), dir.path()).unwrap();
+    let connection = open(&(referring("failed") + "allowed_tools=['echo']"), dir.path()).unwrap();
     let cancel = Cancel::new();
     assert_eq!(connection.tools().len(), 1);
     assert!(matches!(connection.call("echo.2", &json!({}), &cancel), Err(Error::Forbidden)));
@@ -180,7 +190,7 @@ fn http_accepts_json_and_event_streams_without_replaying_an_expired_call() {
             methods
         });
         let text = format!(
-            "[servers.demo]\nurl='http://{addr}/mcp'\nheaders={{Authorization='Bearer example-secret'}}\nconnect_timeout=5"
+            "[servers.demo]\nurl='http://{addr}/mcp'\nheaders={{Authorization='Bearer ${{WNK_TEST_TOKEN}}'}}\nconnect_timeout=5"
         );
         let conn = open(&text, Path::new(".")).unwrap();
         let result = conn.call("echo", &json!({"x":1}), &Cancel::new());
@@ -239,7 +249,7 @@ fn agent_asks_about_the_original_tool_and_skips_denied_or_superseded_calls() {
         let done = r#"data: {"choices":[{"delta":{"content":"done"}}]}"#;
         let provider = Arc::new(ScriptedTransport::new(vec![call.into(), done.into()]));
         let engine = Engine::in_folder(dir.path()).with_transport(provider.clone());
-        let tools = open(&settings("mocked"), dir.path())
+        let tools = open(&referring("mocked"), dir.path())
             .unwrap()
             .into_tools(&mut engine.tool_names().map(String::from).collect());
         let (tx, rx) = mpsc::channel();
@@ -287,7 +297,7 @@ fn check_released(path: &Path) {
 fn cancelled_startup_releases_an_unresponsive_program() {
     let dir = crate::test_temp::case();
     let config = Config::parse(&settings("silent")).unwrap();
-    let plan = config.authorize("demo", dir.path(), |_| true).unwrap();
+    let plan = config.authorize("demo", dir.path(), &variable, |_| true).unwrap();
     let cancel = Cancel::new();
     std::thread::scope(|scope| {
         scope.spawn(|| {

@@ -155,14 +155,13 @@ mod tests {
         let opts = Options { home: Some(path.into()), cwd: Some(path.into()), ..Options::default() };
         load(&opts)
             .unwrap()
-            .authorize("demo", path, |l| Trust::at(path.join("mcp/mcp-trust.json")).remember(l).is_ok())
+            .authorize("demo", path, &|_| None, |l| Trust::at(path.join("mcp/mcp-trust.json")).remember(l).is_ok())
             .unwrap();
         for args in [&["--mcp-test", "demo"][..], &["--mcp-tools", "demo"], &["--mcp-tools"]] {
             let (code, out, notes) = run_cmd(args);
             assert_eq!(code, 0, "{notes}");
             assert!(out.contains("2 tools"));
             assert_eq!(out.contains("echo.2"), args[0] == "--mcp-tools");
-            assert!(!out.contains("example-secret"));
         }
         assert!(!fs::read_to_string(path.join("trace")).unwrap().contains("tools/call"));
         assert!(!path.join("threads").exists());

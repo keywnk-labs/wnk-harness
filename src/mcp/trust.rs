@@ -42,12 +42,17 @@ impl Trust {
 
 pub(super) type Variables = BTreeMap<String, String>;
 
-/// Credentials and their bare variable values, longest first. Never derive Debug.
+/// The values of the environment variables that the settings refer to, longest first. Only
+/// these are credentials: a value written in the settings is one the user chose to show there.
+/// Never derive Debug.
 #[derive(Default)]
 pub(super) struct Secrets(Vec<String>);
 
+/// A shorter value is no credential, and text that happens to hold it would lose its meaning.
+const SECRET_MIN: usize = 8;
+
 impl Secrets {
-    fn expand(&mut self, values: &Variables, get: impl Fn(&str) -> Option<String>) -> Result<Variables, Error> {
+    fn expand(&mut self, values: &Variables, get: &dyn Fn(&str) -> Option<String>) -> Result<Variables, Error> {
         let mut resolved = Variables::new();
         for (key, value) in values {
             let mut rest = value.as_str();
@@ -60,21 +65,15 @@ impl Secrets {
                 let secret = get(name).filter(|v| !v.is_empty()).ok_or(Error::Environment)?;
                 text.push_str(before);
                 text.push_str(&secret);
-                self.0.push(secret);
+                if secret.len() >= SECRET_MIN {
+                    self.0.push(secret);
+                }
                 rest = tail;
             }
             text.push_str(rest);
-            if !text.is_empty() {
-                self.0.push(text.clone());
-                if let Some((_, token)) = text.split_once(' ')
-                    && !token.is_empty()
-                {
-                    self.0.push(token.into());
-                }
-            }
             resolved.insert(key.clone(), text);
         }
-        // A schema or structured tool result can reflect a credential as a JSON string.
+        // A structured tool result can reflect a credential as a JSON string.
         let escaped: Vec<_> = self
             .0
             .iter()
@@ -85,7 +84,7 @@ impl Secrets {
             })
             .collect();
         self.0.extend(escaped);
-        self.0.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        self.0.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         self.0.dedup();
         Ok(resolved)
     }
@@ -100,6 +99,16 @@ impl Secrets {
         out.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
         out
     }
+
+    /// Clean each text in a schema. Its shape stays as the server gave it.
+    pub(super) fn scrub(&self, value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::String(text) => *text = self.clean(text),
+            serde_json::Value::Array(items) => items.iter_mut().for_each(|item| self.scrub(item)),
+            serde_json::Value::Object(fields) => fields.values_mut().for_each(|field| self.scrub(field)),
+            _ => {}
+        }
+    }
 }
 
 /// An approved connection plan. No program runs until the caller connects.
@@ -113,17 +122,18 @@ pub struct Authorized {
 
 impl Config {
     /// Explicitly select a server. For automatic selection check [Server::enabled] first.
+    /// `variable` says what an environment variable holds, as `std::env::var` does.
     pub fn authorize(
         &self,
         name: &str,
         folder: &Path,
+        variable: &dyn Fn(&str) -> Option<String>,
         approve: impl FnOnce(&Launch<'_>) -> bool,
     ) -> Result<Authorized, Error> {
         let (name, server) = self.servers().get_key_value(name).ok_or(Error::Unknown)?;
         let mut secrets = Secrets::default();
-        let get = |k: &str| std::env::var(k).ok();
         let values = if server.command.is_some() { &server.env } else { &server.headers };
-        let variables = secrets.expand(values, get)?;
+        let variables = secrets.expand(values, variable)?;
         let local = if let Some(command) = &server.command {
             let folder = folder.canonicalize().map_err(|_| Error::Program)?;
             let program = which::which_in(command, std::env::var_os("PATH"), &folder).map_err(|_| Error::Program)?;
@@ -158,13 +168,29 @@ mod tests {
     fn redact_both_embedded_and_bare_credentials() {
         let mut secrets = Secrets::default();
         let vars = Variables::from([("Authorization".into(), "Bearer ${TOKEN}".into())]);
-        assert!(secrets.expand(&vars, |_| None).is_err());
-        let output = secrets.expand(&vars, |_| Some("secret-value".into())).unwrap();
+        assert!(secrets.expand(&vars, &|_| None).is_err());
+        let output = secrets.expand(&vars, &|_| Some("secret-value".into())).unwrap();
         assert_eq!(output["Authorization"], "Bearer secret-value");
-        assert_eq!(secrets.clean("Bearer secret-value and secret-value"), "[redacted] and [redacted]");
+        assert_eq!(secrets.clean("Bearer secret-value and secret-value"), "Bearer [redacted] and [redacted]");
         let token = r#"quoted"token\example"#;
-        secrets.expand(&vars, |_| Some(token.to_owned())).unwrap();
+        secrets.expand(&vars, &|_| Some(token.to_owned())).unwrap();
         assert_eq!(secrets.clean(&serde_json::json!({"k":token}).to_string()), r#"{"k":"[redacted]"}"#);
+    }
+
+    #[test]
+    fn a_setting_written_in_the_file_or_a_short_value_is_no_credential() {
+        let mut secrets = Secrets::default();
+        let vars = Variables::from([
+            ("LOG_LEVEL".into(), "object".into()),
+            ("RETRIES".into(), "${RETRIES}".into()),
+            ("KEY".into(), "${KEY}".into()),
+        ]);
+        let get = |name: &str| Some(if name == "KEY" { "long-secret-key" } else { "2" }.to_owned());
+        assert_eq!(secrets.expand(&vars, &get).unwrap()["RETRIES"], "2");
+        let mut schema = serde_json::json!({"type":"object","maxItems":2,"default":"long-secret-key"});
+        secrets.scrub(&mut schema);
+        assert_eq!(schema, serde_json::json!({"type":"object","maxItems":2,"default":"[redacted]"}));
+        assert_eq!(secrets.clean("echo.2 object"), "echo.2 object");
     }
 
     #[test]
@@ -181,11 +207,12 @@ mod tests {
             .unwrap()
         };
         let first = cfg("a");
-        assert!(matches!(first.authorize("local", dir.path(), |_| false), Err(Error::Denied)));
-        first.authorize("local", dir.path(), |launch| trust.remember(launch).is_ok()).unwrap();
+        let none = |_: &str| None;
+        assert!(matches!(first.authorize("local", dir.path(), &none, |_| false), Err(Error::Denied)));
+        first.authorize("local", dir.path(), &none, |launch| trust.remember(launch).is_ok()).unwrap();
         assert!(!std::fs::read_to_string(&file).unwrap().contains("secret-value"));
         let check = |config: &Config, folder: &Path| {
-            config.authorize("local", folder, |l| Trust::at(file.clone()).allows(l)).is_ok()
+            config.authorize("local", folder, &none, |l| Trust::at(file.clone()).allows(l)).is_ok()
         };
         assert!(check(&first, dir.path()));
         assert!(!check(&cfg("b"), dir.path()));

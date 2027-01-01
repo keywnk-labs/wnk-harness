@@ -217,14 +217,11 @@ async fn catalog(service: &Service, server: &Server, secrets: &Secrets) -> Resul
                 return Err(Error::List);
             }
             let description = cut(&secrets.clean(item.description.as_deref().unwrap_or("")), 2000);
-            let schema = Value::Object(std::sync::Arc::unwrap_or_clone(item.input_schema));
-            let json = schema.to_string();
-            size += name.len() + description.len() + json.len();
+            let mut schema = Value::Object(std::sync::Arc::unwrap_or_clone(item.input_schema));
+            secrets.scrub(&mut schema);
+            size += name.len() + description.len() + schema.to_string().len();
             if size > 1024 * 1024 || tools.len() >= 512 {
                 return Err(Error::Limit);
-            }
-            if secrets.clean(&json) != json {
-                return Err(Error::List);
             }
             tools.push(Tool { name, description, schema });
         }

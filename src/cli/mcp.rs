@@ -90,13 +90,15 @@ impl Session {
                 continue;
             }
             let mut failure = None;
-            let result = config.authorize(name, &folder, |launch| match approve(launch, &trust, input, notes) {
-                Ok(yes) => yes,
-                Err(err) => {
-                    failure = Some(err);
-                    false
-                }
-            });
+            let variable = |key: &str| std::env::var(key).ok();
+            let result =
+                config.authorize(name, &folder, &variable, |launch| match approve(launch, &trust, input, notes) {
+                    Ok(yes) => yes,
+                    Err(err) => {
+                        failure = Some(err);
+                        false
+                    }
+                });
             if let Some(err) = failure {
                 return Err(err);
             }
@@ -212,7 +214,7 @@ mod tests {
         fs::write(home.join("mcp/mcp.toml"), settings("silent")).unwrap();
         let trust = Trust::at(home.join("mcp/mcp-trust.json"));
         let options = Options { home: Some(home.into()), cwd: Some(home.into()), ..Options::default() };
-        load(&options).unwrap().authorize("demo", home, |l| trust.remember(l).is_ok()).unwrap();
+        load(&options).unwrap().authorize("demo", home, &|_| None, |l| trust.remember(l).is_ok()).unwrap();
         let keyboard = Keyboard::start(&b"/status\n/stop\nnext\n"[..]);
         let mut notes = Vec::new();
         let request = Request { prompt: "go".into(), workspace: Some(home.into()), ..Default::default() };
