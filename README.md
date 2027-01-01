@@ -301,7 +301,8 @@ Low-level callers can use `Connection::call_with`. Unattended calls decline.
 
 While a call is running the CLI displays `notifications/progress` updates. Hosts receive
 `Event::ToolProgress` with the tool call ID, progress, optional total and message.
-Only increasing values for the active request token are forwarded. Progress stays out of model history.
+A connection runs one call at a time, so an update is about the call that runs. Only
+increasing values are forwarded. Progress stays out of model history.
 
 ### Wait for a remote task
 

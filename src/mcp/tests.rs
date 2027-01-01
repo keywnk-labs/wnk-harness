@@ -697,7 +697,7 @@ fn list_change_invalidates_a_fresh_page_at_the_next_turn() {
 }
 
 #[test]
-fn progress_matches_the_current_token_and_stays_out_of_model_history() {
+fn progress_of_the_call_under_way_only_rises_and_stays_out_of_model_history() {
     use crate::{
         Event,
         turn::engine::tests::{answer, scripted, tool},
@@ -722,7 +722,9 @@ fn progress_matches_the_current_token_and_stays_out_of_model_history() {
             _ => {}
         }
     }
-    assert_eq!(progress, vec![(2., Some(4.), "working [redacted]".into())]);
+    // A connection runs one call at a time: what is reported is about it. A step back is not told.
+    let said = |n| (n, Some(4.), "working [redacted]".to_owned());
+    assert_eq!(progress, vec![said(1.), said(2.)]);
     assert!(!transport.requests.lock().unwrap()[1].to_string().contains("working [redacted]"));
 }
 

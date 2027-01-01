@@ -252,12 +252,12 @@ impl Authorized {
         let service = match &self.program {
             Some(program) => {
                 let pipes = super::stdio::spawn(program, &self.folder, &self.server.args, &self.variables)?;
-                client.clone().serve_with_lifecycle(client.observe(pipes), mode).await
+                client.serve_with_lifecycle(pipes, mode).await
             }
             None => {
                 let url = self.server.url.as_deref().ok_or_else(|| Error::Start("no command and no url".into()))?;
                 let http = super::http::transport(url, &self.variables)?;
-                client.clone().serve_with_lifecycle(client.observe(http), mode).await
+                client.serve_with_lifecycle(http, mode).await
             }
         };
         service.map_err(|error| match error {

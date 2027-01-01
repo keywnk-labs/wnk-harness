@@ -4,7 +4,11 @@ use crate::{
     tools::ToolEvent,
     util::{cut, lock},
 };
-use rmcp::{ClientHandler, ErrorData, RoleClient, model::*, service::RequestContext};
+use rmcp::{
+    ClientHandler, ErrorData, RoleClient,
+    model::*,
+    service::{NotificationContext, RequestContext},
+};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, Mutex, mpsc},
@@ -15,9 +19,17 @@ use tokio::sync::{oneshot, watch};
 /// The most of a question of a server that a host is shown.
 const QUESTION_MAX: usize = 4096;
 
+/// The call that a connection runs now. It runs one at a time, so what the server reports
+/// or asks while there is one is about that call.
+struct Active {
+    host: mpsc::Sender<Notice>,
+    /// The progress that the host was told last. It only rises.
+    progress: Option<f64>,
+}
+
 pub(super) struct Handler {
     plan: Arc<Authorized>,
-    current: Mutex<Option<mpsc::Sender<Notice>>>,
+    current: Mutex<Option<Active>>,
     waiting: watch::Sender<usize>,
 }
 
@@ -25,19 +37,19 @@ impl Handler {
     pub fn new(plan: Arc<Authorized>) -> Self {
         Self { plan, current: Mutex::default(), waiting: watch::channel(0).0 }
     }
-    pub fn observe<T>(self: &Arc<Self>, inner: T) -> Observed<T> {
-        Observed { inner, handler: self.clone(), token: None, last: None }
-    }
 
-    pub fn progress(&self, progress: f64, total: Option<f64>, message: Option<&str>) {
-        if let Some(sender) = lock(&self.current).as_ref() {
-            let message = message.map(|s| cut(&self.plan.secrets.clean(s), 300).replace(char::is_control, " "));
-            let _ = sender.send(Notice::Update(ToolEvent::Progress { progress, total, message }));
-        }
+    fn progress(&self, progress: f64, total: Option<f64>, message: Option<&str>) {
+        let mut current = lock(&self.current);
+        let Some(active) = current.as_mut().filter(|active| active.progress.is_none_or(|told| progress > told)) else {
+            return;
+        };
+        active.progress = Some(progress);
+        let message = message.map(|s| cut(&self.plan.secrets.clean(s), 300).replace(char::is_control, " "));
+        let _ = active.host.send(Notice::Update(ToolEvent::Progress { progress, total, message }));
     }
 
     pub fn task(&self, task: &Task) {
-        if let Some(sender) = lock(&self.current).as_ref() {
+        if let Some(active) = lock(&self.current).as_ref() {
             let clean = |s: &str| cut(&self.plan.secrets.clean(s), 300).replace(char::is_control, " ");
             let status = json!(task.status).as_str().unwrap_or("unknown").to_owned();
             let event = ToolEvent::Task {
@@ -45,12 +57,12 @@ impl Handler {
                 status,
                 message: task.status_message.as_deref().map(clean),
             };
-            let _ = sender.send(Notice::Update(event));
+            let _ = active.host.send(Notice::Update(event));
         }
     }
 
-    pub fn begin(&self, sender: mpsc::Sender<Notice>) {
-        *lock(&self.current) = Some(sender);
+    pub fn begin(&self, host: mpsc::Sender<Notice>) {
+        *lock(&self.current) = Some(Active { host, progress: None });
     }
     pub fn end(&self) {
         *lock(&self.current) = None;
@@ -73,7 +85,7 @@ impl Handler {
     }
 
     async fn ask(&self, text: String, options: Vec<String>) -> Option<String> {
-        let sender = lock(&self.current).clone()?;
+        let sender = lock(&self.current).as_ref()?.host.clone();
         // One line that a host can show, as a question of the model is: what the server wrote
         // on several lines is joined, and what is too long ends early. The user still decides.
         let question = format!("MCP {} — {}", self.plan.name, self.plan.secrets.clean(&text));
@@ -164,50 +176,8 @@ impl ClientHandler for Handler {
     ) -> Result<ElicitResult, ErrorData> {
         Ok(self.elicit(request).await)
     }
-}
-
-use rmcp::{
-    service::{RxJsonRpcMessage, TxJsonRpcMessage},
-    transport::Transport,
-};
-
-/// Observe the actual SDK-assigned token. The SDK replaces caller-provided tokens
-/// for each outgoing request, including continuations of an input request.
-pub(super) struct Observed<T> {
-    inner: T,
-    handler: Arc<Handler>,
-    token: Option<ProgressToken>,
-    last: Option<f64>,
-}
-
-impl<T: Transport<RoleClient>> Transport<RoleClient> for Observed<T> {
-    type Error = T::Error;
-
-    fn send(
-        &mut self,
-        item: TxJsonRpcMessage<RoleClient>,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        if let JsonRpcMessage::Request(req) = &item {
-            self.token = req.request.get_meta().get_progress_token();
-            self.last = None;
-        }
-        self.inner.send(item)
-    }
-    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
-        let item = self.inner.receive().await?;
-        if let JsonRpcMessage::Notification(note) = &item
-            && let ServerNotification::ProgressNotification(note) = &note.notification
-        {
-            let p = &note.params;
-            if self.token.as_ref() == Some(&p.progress_token) && self.last.is_none_or(|old| p.progress > old) {
-                self.last = Some(p.progress);
-                self.handler.progress(p.progress, p.total, p.message.as_deref());
-            }
-        }
-        Some(item)
-    }
-    async fn close(&mut self) -> Result<(), Self::Error> {
-        self.inner.close().await
+    async fn on_progress(&self, note: ProgressNotificationParam, _: NotificationContext<RoleClient>) {
+        self.progress(note.progress, note.total, note.message.as_deref());
     }
 }
 
