@@ -599,7 +599,7 @@ fn prompts_keep_roles_in_tool_data_and_validate_arguments() {
 fn image_bytes_are_separate_from_text_and_their_signature_says_what_they_are() {
     let dir = crate::test_temp::case();
     let conn = open(&settings("images"), dir.path()).unwrap();
-    let (out, bytes) = conn.call_with_image("echo", &json!({}), &Cancel::new()).unwrap();
+    let (out, bytes) = conn.call_with("echo", &json!({}), &Cancel::new(), &mut |_| None).unwrap();
     // The first is no picture, whatever the server calls it. The second is one, under a wrong name.
     assert_eq!(bytes.unwrap(), b"\x89PNG\r\n\x1a\n");
     assert_eq!(out.output.matches("omitted").count(), 3);
@@ -653,7 +653,7 @@ fn url_elicitation_requires_explicit_completion() {
     let dir = crate::test_temp::case();
     let conn = open(&settings("url"), dir.path()).unwrap();
     let out = conn
-        .call_interactive("echo", &json!({}), &Cancel::new(), &mut |event| match event {
+        .call_with("echo", &json!({}), &Cancel::new(), &mut |event| match event {
             ToolEvent::Progress { .. } | ToolEvent::Task { .. } => None,
             ToolEvent::Input { question, options } => {
                 assert!(question.contains("https://example.com/approve"));
@@ -766,7 +766,7 @@ fn server_tasks_keep_their_id_and_answer_a_lagging_input_once() {
     let mut asked = 0;
     let mut states = Vec::new();
     let (reply, _) = conn
-        .call_interactive("echo", &json!({}), &cancel, &mut |e| match e {
+        .call_with("echo", &json!({}), &cancel, &mut |e| match e {
             ToolEvent::Input { .. } => {
                 asked += 1;
                 Some("true".into())
@@ -796,7 +796,7 @@ fn stopping_an_active_task_requests_remote_cancellation_once() {
     let dir = crate::test_temp::case();
     let conn = open(&settings("task_wait"), dir.path()).unwrap();
     let cancel = Cancel::new();
-    let result = conn.call_interactive("echo", &json!({}), &cancel, &mut |event| {
+    let result = conn.call_with("echo", &json!({}), &cancel, &mut |event| {
         if matches!(event, crate::tools::ToolEvent::Task { .. }) {
             cancel.cancel();
         }

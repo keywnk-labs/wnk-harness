@@ -94,23 +94,20 @@ impl Connection {
         Ok(Starting { link: self.link.clone(), ready })
     }
 
-    /// Low-level operation for a host that has already obtained tool approval.
+    /// Low-level operation for a host that has already obtained tool approval. A question of
+    /// the server is declined, and a picture in the result is left out.
     pub fn call(&self, tool: &str, args: &Value, cancel: &Cancel) -> Result<ToolOutcome, Error> {
-        self.call_with_image(tool, args, cancel).map(|(outcome, _)| outcome)
+        self.call_with(tool, args, cancel, &mut |_| None).map(|(outcome, _)| outcome)
     }
 
-    /// Like [Self::call], also returning the first supported image outside the transcript.
-    pub fn call_with_image(&self, tool: &str, args: &Value, cancel: &Cancel) -> Result<Output, Error> {
-        self.call_interactive(tool, args, cancel, &mut |_| None)
-    }
-
-    /// Like [Self::call_with_image], forwarding requests for user input to the host.
-    pub fn call_interactive(
+    /// Like [Self::call], with a host that hears what happens while the server works and
+    /// answers what it asks. The first supported image of the result is beside its text.
+    pub fn call_with(
         &self,
         tool: &str,
         args: &Value,
         cancel: &Cancel,
-        interact: &mut dyn FnMut(crate::tools::ToolEvent) -> Option<String>,
+        host: &mut dyn FnMut(crate::tools::ToolEvent) -> Option<String>,
     ) -> Result<Output, Error> {
         if !self.tools.iter().any(|t| t.name == tool) {
             return Err(Error::Forbidden);
@@ -124,10 +121,10 @@ impl Connection {
             match rx.recv().map_err(|_| Error::Call("the connection ended before an answer".into()))? {
                 Notice::Finished(result) => return result,
                 Notice::Update(event) => {
-                    interact(event);
+                    host(event);
                 }
                 Notice::Input(event, reply) => {
-                    let _ = reply.send(interact(event));
+                    let _ = reply.send(host(event));
                 }
             }
         }

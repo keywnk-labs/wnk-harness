@@ -146,10 +146,15 @@ impl AgentTool for View {
     }
 
     fn execute(&self, _: &Value, _: &ToolContext<'_>) -> ToolOutcome {
-        panic!("an image-only tool cannot be used in a text-only turn");
+        panic!("the engine runs a tool with its host");
     }
 
-    fn execute_with_image(&self, args: &Value, _: &ToolContext<'_>) -> (ToolOutcome, Option<Vec<u8>>) {
+    fn execute_with(
+        &self,
+        args: &Value,
+        _: &ToolContext<'_>,
+        _: &mut dyn FnMut(crate::tools::ToolEvent) -> Option<String>,
+    ) -> (ToolOutcome, Option<Vec<u8>>) {
         let result = ToolOutcome { output: args["id"].to_string(), failed: args["failed"] == true };
         (result, Some(b"\x89PNG\r\n\x1a\n".to_vec()))
     }

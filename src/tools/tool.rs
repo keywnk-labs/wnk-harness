@@ -96,15 +96,21 @@ pub trait AgentTool: Send + Sync {
     }
     /// Execute the tool after approval. A file change goes through [`ToolContext::write`].
     fn execute(&self, args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome;
-    /// A host may supply a synchronous event handler for an approved operation.
-    fn execute_interactive(
+    /// Approved execution for a tool that does more than answer with text. The engine runs
+    /// every tool through this.
+    ///
+    /// The tool tells `host` what happens while it works and asks it for what the user must
+    /// say ([`ToolEvent`]). A successful tool can also supply one PNG, JPEG, WebP or GIF
+    /// beside its text. Include the attachment ID and region in the text for history. Only a
+    /// vision model is shown the picture: its bytes stay in this turn, and the host is told
+    /// of them once ([`Event::ToolImage`](crate::Event::ToolImage)).
+    fn execute_with(
         &self,
         args: &Value,
         ctx: &ToolContext<'_>,
-        vision: bool,
-        _interact: &mut dyn FnMut(ToolEvent) -> Option<String>,
+        _host: &mut dyn FnMut(ToolEvent) -> Option<String>,
     ) -> (ToolOutcome, Option<Vec<u8>>) {
-        if vision { self.execute_with_image(args, ctx) } else { (self.execute(args, ctx), None) }
+        (self.execute(args, ctx), None)
     }
     /// Whether the tool saves a deliverable. The note of a turn says when its last save failed.
     /// A failed result with JSON error "invalid_argument" permits one reminder to correct it.
@@ -119,13 +125,6 @@ pub trait AgentTool: Send + Sync {
     /// Hide tools whose output is useful only with image input from text-only models.
     fn requires_vision(&self) -> bool {
         false
-    }
-    /// Approved execution for a vision model. A successful tool can supply one
-    /// PNG, JPEG, WebP or GIF alongside its ordinary text. Include the attachment
-    /// ID and region in the text for history. Image bytes stay in this turn. The
-    /// host is told of them once ([`Event::ToolImage`](crate::Event::ToolImage)).
-    fn execute_with_image(&self, args: &Value, ctx: &ToolContext<'_>) -> (ToolOutcome, Option<Vec<u8>>) {
-        (self.execute(args, ctx), None)
     }
 }
 

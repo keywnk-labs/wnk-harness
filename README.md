@@ -297,7 +297,7 @@ For a single field, reply with a value. For multiple fields use a JSON object, s
 For an HTTPS request, inspect the address, open it yourself and confirm only after completion.
 Replies go to the server. It may echo them in the result. Waiting for you pauses the call timer.
 Hosts opt in with `Engine::with_user_input(true)` and answer `NeedsInput` using `respond`.
-Low-level callers can use `Connection::call_interactive`. Unattended calls decline.
+Low-level callers can use `Connection::call_with`. Unattended calls decline.
 
 While a call is running the CLI displays `notifications/progress` updates. Hosts receive
 `Event::ToolProgress` with the tool call ID, progress, optional total and message.
@@ -399,7 +399,7 @@ The model receives image data during the active turn. Transcripts and forks keep
 On later turns the engine only sends those markers and the text of the exchange, including when switching to a text-only model.
 Keep any reusable images in the host and include their IDs in the prompt so a tool can retrieve them with fresh permission.
 
-An approved `AgentTool::execute_with_image` can return a cropped region alongside its text result. Set
+An approved `AgentTool::execute_with` can return a cropped region alongside its text result. Set
 `AgentTool::requires_vision` to hide an image-only tool from text-only models. The model receives the images
 following the complete batch of tool results. They share the turn's image budget and remain out of the transcript.
 

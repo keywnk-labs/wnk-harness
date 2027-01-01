@@ -836,7 +836,7 @@ impl Calls<'_> {
         let mut looked_at = None;
         let (result, warning) = engine.run_approved(&invocation, || {
             let mut round = 0_u64;
-            let mut interact = |event| match event {
+            let mut host = |event| match event {
                 tools::ToolEvent::Task { task_id, status, message } => {
                     events(Event::ToolTask { id: call.id.clone(), task_id, status, message });
                     None
@@ -860,7 +860,7 @@ impl Calls<'_> {
                     reply
                 }
             };
-            let (outcome, image) = tool.execute_interactive(&args, &context, self.vision, &mut interact);
+            let (outcome, image) = tool.execute_with(&args, &context, &mut host);
             if self.vision
                 && !outcome.failed
                 && let Some(bytes) = image

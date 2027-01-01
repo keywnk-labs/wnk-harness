@@ -85,19 +85,15 @@ impl AgentTool for External {
     }
 
     fn execute(&self, args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
-        self.execute_with_image(args, ctx).0
+        self.execute_with(args, ctx, &mut |_| None).0
     }
-    fn execute_with_image(&self, args: &Value, ctx: &ToolContext<'_>) -> (ToolOutcome, Option<Vec<u8>>) {
-        self.execute_interactive(args, ctx, true, &mut |_| None)
-    }
-    fn execute_interactive(
+    fn execute_with(
         &self,
         args: &Value,
         ctx: &ToolContext<'_>,
-        _: bool,
-        interact: &mut dyn FnMut(crate::tools::ToolEvent) -> Option<String>,
+        host: &mut dyn FnMut(crate::tools::ToolEvent) -> Option<String>,
     ) -> (ToolOutcome, Option<Vec<u8>>) {
-        match self.connection.call_interactive(&self.tool().name, args, ctx.cancel, interact) {
+        match self.connection.call_with(&self.tool().name, args, ctx.cancel, host) {
             Ok(result) => result,
             Err(error) => (
                 ToolOutcome::failed(format!(
