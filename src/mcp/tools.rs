@@ -88,10 +88,22 @@ impl AgentTool for External {
         self.execute_with_image(args, ctx).0
     }
     fn execute_with_image(&self, args: &Value, ctx: &ToolContext<'_>) -> (ToolOutcome, Option<Vec<u8>>) {
-        match self.connection.call_with_image(&self.tool().name, args, ctx.cancel) {
+        self.execute_interactive(args, ctx, true, &mut |_| None)
+    }
+    fn execute_interactive(
+        &self,
+        args: &Value,
+        ctx: &ToolContext<'_>,
+        _: bool,
+        interact: &mut dyn FnMut(crate::tools::ToolEvent) -> Option<String>,
+    ) -> (ToolOutcome, Option<Vec<u8>>) {
+        match self.connection.call_interactive(&self.tool().name, args, ctx.cancel, interact) {
             Ok(result) => result,
             Err(error) => (
-                ToolOutcome::failed(format!("MCP {}: {error}. The request was not repeated.", self.connection.name())),
+                ToolOutcome::failed(format!(
+                    "MCP {}: {error}. Check server state before trying again.",
+                    self.connection.name()
+                )),
                 None,
             ),
         }

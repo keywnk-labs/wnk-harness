@@ -1,0 +1,160 @@
+//! Requests from a server are scoped to the active approved call.
+use super::{Authorized, Error, client::Notice};
+use crate::{
+    tools::ToolEvent,
+    util::{cut, lock},
+};
+use rmcp::{ClientHandler, ErrorData, RoleClient, model::*, service::RequestContext};
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, Mutex, mpsc},
+    time::Duration,
+};
+use tokio::sync::{oneshot, watch};
+
+pub(super) struct Handler {
+    plan: Arc<Authorized>,
+    current: Mutex<Option<mpsc::Sender<Notice>>>,
+    waiting: watch::Sender<usize>,
+}
+
+impl Handler {
+    pub fn new(plan: Arc<Authorized>) -> Self {
+        Self { plan, current: Mutex::default(), waiting: watch::channel(0).0 }
+    }
+    pub fn begin(&self, sender: mpsc::Sender<Notice>) {
+        *lock(&self.current) = Some(sender);
+    }
+    pub fn end(&self) {
+        *lock(&self.current) = None;
+    }
+
+    // Only time spent waiting on the server counts toward the call deadline.
+    pub async fn timed<T>(&self, seconds: u64, operation: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
+        let mut state = self.waiting.subscribe();
+        let mut remaining = Duration::from_secs(seconds);
+        tokio::pin!(operation);
+        loop {
+            let active = *state.borrow_and_update() == 0;
+            let start = tokio::time::Instant::now();
+            tokio::select! {
+                result=&mut operation => return result,
+                _=tokio::time::sleep(remaining),if active =>return Err(Error::Timeout),
+                _=state.changed()=>if active { remaining=remaining.saturating_sub(start.elapsed()); },
+            }
+        }
+    }
+
+    async fn ask(&self, text: String, options: Vec<String>) -> Option<String> {
+        let sender = lock(&self.current).clone()?;
+        let question = format!("MCP {} — {}", self.plan.name, self.plan.secrets.clean(&text));
+        if question.chars().count() > 4096 || question.contains(char::is_control) {
+            return None;
+        }
+        let (tx, rx) = oneshot::channel();
+        sender.send(Notice::Input(ToolEvent::Input { question, options }, tx)).ok()?;
+        self.waiting.send_modify(|n| *n += 1);
+        let answer = rx.await.ok().flatten();
+        self.waiting.send_modify(|n| *n -= 1);
+        answer
+    }
+
+    pub(super) async fn elicit(&self, request: ElicitRequestParams) -> ElicitResult {
+        let decline = || ElicitResult::new(ElicitationAction::Decline);
+        let accept = || ElicitResult::new(ElicitationAction::Accept);
+        match request {
+            ElicitRequestParams::FormElicitationParams { message, requested_schema, .. } => {
+                let schema = json!(requested_schema);
+                let text = format!(
+                    "{} — {}. {} {}",
+                    cut(&message, 500),
+                    tr!("Reply with JSON or one value", "請輸入 JSON 或單一欄位值"),
+                    schema,
+                    tr!("Never send secrets.", "請勿輸入機密資料。")
+                );
+                let Some(answer) = self.ask(text, vec![]).await else { return decline() };
+                match form(&schema, &answer) {
+                    Some(values) => accept().with_content(values),
+                    None => decline(),
+                }
+            }
+            ElicitRequestParams::UrlElicitationParams { message, url, .. } => {
+                if !url::Url::parse(&url)
+                    .is_ok_and(|u| u.scheme() == "https" && u.username().is_empty() && u.password().is_none())
+                {
+                    return decline();
+                }
+                let question = format!(
+                    "{} — {} {}",
+                    cut(&message, 500),
+                    url,
+                    tr!("Confirm after completing in your browser.", "在瀏覽器完成後才確認。")
+                );
+                let yes = tr!("Completed", "已完成");
+                match self.ask(question, vec![yes.into(), tr!("Decline", "拒絕").into()]).await {
+                    Some(reply) if reply == yes => accept(),
+                    _ => decline(),
+                }
+            }
+            _ => decline(),
+        }
+    }
+}
+
+fn form(schema: &Value, answer: &str) -> Option<Value> {
+    let fields = schema["properties"].as_object()?;
+    let mut value = serde_json::from_str::<Value>(answer).ok();
+    if fields.len() == 1 && !value.as_ref().is_some_and(Value::is_object) {
+        let (key, spec) = fields.iter().next()?;
+        let item = if spec["type"] == "string" { Value::String(answer.into()) } else { value? };
+        value = Some(json!({(key):item}));
+    }
+    let data = value?;
+    let values = data.as_object()?;
+    for key in schema["required"].as_array().into_iter().flatten() {
+        values.get(key.as_str()?)?;
+    }
+    for (key, v) in values {
+        let rule = fields.get(key)?;
+        let valid = match rule["type"].as_str()? {
+            "boolean" => v.is_boolean(),
+            "number" | "integer" => {
+                let n = v.as_f64()?;
+                (rule["type"] == "number" || v.is_i64() || v.is_u64())
+                    && rule["minimum"].as_f64().is_none_or(|min| n >= min)
+                    && rule["maximum"].as_f64().is_none_or(|max| n <= max)
+            }
+            "string" => {
+                let n = v.as_str()?.chars().count() as u64;
+                rule["minLength"].as_u64().is_none_or(|min| n >= min)
+                    && rule["maxLength"].as_u64().is_none_or(|max| n <= max)
+                    && rule["enum"].as_array().is_none_or(|choices| choices.contains(v))
+                    && rule["oneOf"].as_array().is_none_or(|choices| choices.iter().any(|c| c["const"] == *v))
+            }
+            _ => false,
+        };
+        if !valid {
+            return None;
+        }
+    }
+    Some(data)
+}
+
+impl ClientHandler for Handler {
+    fn get_info(&self) -> ClientConfig {
+        let mut caps = ClientCapabilities::default();
+        caps.elicitation = Some(
+            ElicitationCapability::new()
+                .with_form(FormElicitationCapability::new())
+                .with_url(UrlElicitationCapability::new()),
+        );
+        ClientConfig::new(caps, Implementation::new("wnk-harness", env!("CARGO_PKG_VERSION")))
+    }
+    async fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> Result<ElicitResult, ErrorData> {
+        Ok(self.elicit(request).await)
+    }
+}

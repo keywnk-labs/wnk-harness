@@ -17,6 +17,12 @@ pub(crate) const OUTPUT_CHAR_CAP: usize = 12_000;
 const PREVIEW_LINES: usize = 16;
 pub(super) const PREVIEW_MAX_CHARS: usize = 2_000;
 
+/// An approved tool may need information from the host while it runs.
+pub enum ToolEvent {
+    /// A reply goes to the tool only. None declines the request.
+    Input { question: String, options: Vec<String> },
+}
+
 /// Execution environment handed to a tool after approval.
 #[derive(Clone, Copy)]
 pub struct ToolContext<'a> {
@@ -86,6 +92,16 @@ pub trait AgentTool: Send + Sync {
     }
     /// Execute the tool after approval. A file change goes through [`ToolContext::write`].
     fn execute(&self, args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome;
+    /// A host may supply a synchronous event handler for an approved operation.
+    fn execute_interactive(
+        &self,
+        args: &Value,
+        ctx: &ToolContext<'_>,
+        vision: bool,
+        _interact: &mut dyn FnMut(ToolEvent) -> Option<String>,
+    ) -> (ToolOutcome, Option<Vec<u8>>) {
+        if vision { self.execute_with_image(args, ctx) } else { (self.execute(args, ctx), None) }
+    }
     /// Whether the tool saves a deliverable. The note of a turn says when its last save failed.
     /// A failed result with JSON error "invalid_argument" permits one reminder to correct it.
     fn saves(&self) -> bool {

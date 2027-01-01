@@ -39,6 +39,7 @@
 
 mod client;
 mod config;
+mod handler;
 mod http;
 mod operations;
 mod search;

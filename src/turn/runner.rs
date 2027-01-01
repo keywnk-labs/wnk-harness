@@ -835,11 +835,24 @@ impl Calls<'_> {
         };
         let mut looked_at = None;
         let (result, warning) = engine.run_approved(&invocation, || {
-            if !self.vision {
-                return tool.execute(&args, &context);
-            }
-            let (outcome, image) = tool.execute_with_image(&args, &context);
-            if !outcome.failed
+            let mut round = 0_u64;
+            let mut interact = |event| match event {
+                tools::ToolEvent::Input { question, options } => {
+                    if !engine.user_input || self.parent.is_some() || self.shared.interrupted() {
+                        return None;
+                    }
+                    round += 1;
+                    let id = format!("wnk-tool-input-{thread_id}-{step}-{ix}-{round}");
+                    lock(&self.shared.replies.0).question = Some(id.clone());
+                    events(Event::NeedsInput(crate::Question { id, question, options }));
+                    let reply = self.shared.wait_for(None, |r| r.input.take()).flatten();
+                    lock(&self.shared.replies.0).question = None;
+                    reply
+                }
+            };
+            let (outcome, image) = tool.execute_interactive(&args, &context, self.vision, &mut interact);
+            if self.vision
+                && !outcome.failed
                 && let Some(bytes) = image
             {
                 if let Err(error) = self.images.view(ix, &bytes) {

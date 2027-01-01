@@ -276,6 +276,16 @@ For servers with prompts, `prompts/list` describes templates and `prompts/get` a
 a `name` and optional string-valued `arguments`. The returned roles and messages stay
 inside a tool result. They cannot set the harness system prompt.
 
+### Answer an MCP server
+
+An approved call can pause for input. The CLI names the server and shows its question.
+For a single field, reply with a value. For multiple fields use a JSON object, such as
+`{"city":"Taipei","days":2}`. Enter skips. Keep passwords and tokens out of forms.
+For an HTTPS request, inspect the address, open it yourself and confirm only after completion.
+Replies go to the server. It may echo them in the result. Waiting for you pauses the call timer.
+Hosts opt in with `Engine::with_user_input(true)` and answer `NeedsInput` using `respond`.
+Low-level callers can use `Connection::call_interactive`. Unattended calls decline.
+
 ### Find tools on demand
 
 The default `--tool-search auto` offers MCP tools directly when there are at most
@@ -319,7 +329,8 @@ its program and the values of its variables stay the same, so a program keeps wh
 The CLI connects again after a change, after `/mcp reload`, and after a call that timed out or was stopped.
 It ends every server when it exits.
 Use `/stop` during discovery, approval or a call. Check remote state before retrying a timed-out operation.
-The client never resends a tool call automatically.
+Only an explicit MCP `input_required` result continues the same request with its state and replies.
+Transport failures never trigger an automatic replay.
 
 Rust hosts can [prepare MCP tools](src/mcp/mod.rs) explicitly for `Engine::start_with`.
 The engine does not discover servers on behalf of a host.

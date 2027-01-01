@@ -25,7 +25,8 @@ pub use self::repo_map::repository_map;
 use self::shell::{ShellRunner, ShellTool};
 pub(crate) use self::tool::OUTPUT_CHAR_CAP;
 pub use self::tool::{
-    AgentTool, FileWriter, ToolContext, ToolOutcome, ToolPlan, openai_schemas, resolve_path, truncate_head_tail,
+    AgentTool, FileWriter, ToolContext, ToolEvent, ToolOutcome, ToolPlan, openai_schemas, resolve_path,
+    truncate_head_tail,
 };
 
 // A file that holds a key by its name: those of common tools, and the two of this library.

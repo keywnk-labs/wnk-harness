@@ -6,7 +6,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::Duration;
 
-use super::{Authorized, Error, Server, trust::Secrets};
+use super::{Authorized, Error, Server, handler::Handler, trust::Secrets};
 use crate::{
     Cancel,
     tools::{OUTPUT_CHAR_CAP, ToolOutcome, truncate_head_tail},
@@ -14,15 +14,13 @@ use crate::{
 };
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, RoleClient,
-    model::{
-        CallToolRequestParams, ClientConfig, ContentBlock, Implementation, PaginatedRequestParams, ProtocolVersion,
-    },
+    model::{CallToolRequestParams, ContentBlock, PaginatedRequestParams, ProtocolVersion},
     service::RunningService,
 };
 use serde_json::Value;
 use tokio::sync::{Notify, Semaphore, mpsc::unbounded_channel, watch};
 
-pub(super) type Service = RunningService<RoleClient, ClientConfig>;
+pub(super) type Service = RunningService<RoleClient, Handler>;
 
 /// An allowed tool, with its original server name.
 pub struct Tool {
@@ -32,11 +30,16 @@ pub struct Tool {
 }
 
 type Output = (ToolOutcome, Option<Vec<u8>>);
+pub(super) enum Notice {
+    Finished(Result<Output, Error>),
+    Input(crate::tools::ToolEvent, tokio::sync::oneshot::Sender<Option<String>>),
+}
+
 struct Call {
     name: String,
     args: serde_json::Map<String, Value>,
     cancel: Cancel,
-    reply: mpsc::Sender<Result<Output, Error>>,
+    reply: mpsc::Sender<Notice>,
 }
 
 /// A server that is connected. Closing it, or dropping it, ends the program it started and
@@ -75,6 +78,17 @@ impl Connection {
 
     /// Like [Self::call], also returning the first supported image outside the transcript.
     pub fn call_with_image(&self, tool: &str, args: &Value, cancel: &Cancel) -> Result<Output, Error> {
+        self.call_interactive(tool, args, cancel, &mut |_| None)
+    }
+
+    /// Like [Self::call_with_image], forwarding requests for user input to the host.
+    pub fn call_interactive(
+        &self,
+        tool: &str,
+        args: &Value,
+        cancel: &Cancel,
+        interact: &mut dyn FnMut(crate::tools::ToolEvent) -> Option<String>,
+    ) -> Result<Output, Error> {
         if !self.tools.iter().any(|t| t.name == tool) {
             return Err(Error::Forbidden);
         }
@@ -83,7 +97,14 @@ impl Connection {
         let (reply, rx) = mpsc::channel();
         let call = Call { name: tool.into(), args, cancel: cancel.clone(), reply };
         self.calls.send(call).map_err(|_| Error::Closed)?;
-        rx.recv().map_err(|_| Error::Call("the connection ended before an answer".into()))?
+        loop {
+            match rx.recv().map_err(|_| Error::Call("the connection ended before an answer".into()))? {
+                Notice::Finished(result) => return result,
+                Notice::Input(event, reply) => {
+                    let _ = reply.send(interact(event));
+                }
+            }
+        }
     }
 
     /// End it, and wait until its program is gone. A call that is under way fails as stopped.
@@ -139,18 +160,6 @@ async fn stopped(cancel: &Cancel) {
     told.notified().await
 }
 
-async fn limited<T>(
-    cancel: &Cancel,
-    seconds: u64,
-    operation: impl Future<Output = Result<T, Error>>,
-) -> Result<T, Error> {
-    tokio::select! {
-        biased;
-        () = stopped(cancel) => Err(Error::Stopped),
-        result = tokio::time::timeout(Duration::from_secs(seconds), operation) => result.map_err(|_| Error::Timeout)?,
-    }
-}
-
 type Discovery = Result<(String, Vec<Tool>), Error>;
 
 /// A connection that is being made on the worker.
@@ -199,9 +208,8 @@ impl Authorized {
         Ok(Starting { plan, ready, calls, closing, ended })
     }
 
-    async fn negotiate(&self) -> Result<Service, Error> {
-        let client =
-            ClientConfig::new(Default::default(), Implementation::new("wnk-harness", env!("CARGO_PKG_VERSION")));
+    async fn negotiate(self: &Arc<Self>) -> Result<Service, Error> {
+        let client = Handler::new(self.clone());
         let mode = ClientLifecycleMode::Auto {
             preferred_versions: vec![ProtocolVersion::V_2026_07_28],
             legacy_version: Some(ProtocolVersion::V_2025_11_25),
@@ -276,11 +284,13 @@ async fn serve(
                     None => break,
                 },
             };
+            service.service().begin(call.reply.clone());
             let response = invoke(&service, call.name, call.args, &plan.secrets);
             let result = tokio::select! {
                 biased;
                 _ = closing.changed() => Err(Error::Stopped),
-                result = limited(&call.cancel, plan.server.call_timeout, response) => result,
+                _ = stopped(&call.cancel) => Err(Error::Stopped),
+                result = service.service().timed(plan.server.call_timeout,response) => result,
             };
             // A server that did not answer in time, or was stopped, is not asked again.
             open = !matches!(result, Err(Error::Stopped | Error::Timeout)) && !service.is_transport_closed();
@@ -288,12 +298,13 @@ async fn serve(
                 // Before the answer: who gets it can then see that the connection is over.
                 calls.close();
             }
-            let _ = call.reply.send(result);
+            service.service().end();
+            let _ = call.reply.send(Notice::Finished(result));
         }
         // A call that came since was never sent, and is told so.
         calls.close();
         while let Ok(call) = calls.try_recv() {
-            let _ = call.reply.send(Err(Error::Closed));
+            let _ = call.reply.send(Notice::Finished(Err(Error::Closed)));
         }
         // How long a server at an address has to end its session. A program has less: see `Pipes::close`.
         let _ = service.close_with_timeout(Duration::from_secs(2)).await;

@@ -91,6 +91,23 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
             json!({"tools":[{"name":"echo","description":"return example-secret","inputSchema":{"type":"object"}}],"nextCursor":"two"})
         }
         "tools/list" => json!({"tools":[{"name":"echo.2","inputSchema":{"type":"object"}}]}),
+        "tools/call" if matches!(mode, "form" | "url") && req["params"]["requestState"].is_null() => {
+            let params = if mode == "form" {
+                json!({"mode":"form","message":"City example-secret","requestedSchema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}})
+            } else {
+                json!({"mode":"url","message":"Review","url":"https://example.com/approve","elicitationId":"approval"})
+            };
+            json!({"resultType":"input_required","inputRequests":{"details":{"method":"elicitation/create","params":params}},"requestState":"round-2"})
+        }
+        "tools/call" if matches!(mode, "form" | "url") => {
+            let response = &req["params"]["inputResponses"]["details"];
+            let status = if response["content"]["city"] == "Taipei" {
+                "city received"
+            } else {
+                response["action"].as_str().unwrap_or("missing")
+            };
+            json!({"resultType":"complete","content":[{"type":"text","text":status}]})
+        }
         "tools/call" if mode == "images" => json!({"content":[
             {"type":"image","mimeType":"image/gif","data":"iVBORw0KGgo="},
             {"type":"image","mimeType":"image/png","data":"invalid!"},
@@ -472,4 +489,59 @@ fn image_bytes_are_separate_from_text_and_mime_is_checked() {
     assert_eq!(out.output.matches("omitted").count(), 2);
     assert!(out.output.contains("diagram") && !out.output.contains("iVBOR"));
     assert!(!conn.call("echo", &json!({}), &Cancel::new()).unwrap().output.contains("iVBOR"));
+}
+
+#[test]
+fn multi_round_input_goes_to_the_approved_call_only() {
+    use crate::{
+        Event,
+        turn::engine::tests::{answer, scripted, tool},
+    };
+    use std::sync::{Arc, mpsc};
+    let dir = crate::test_temp::case();
+    let conn = Arc::new(open(&referring("form"), dir.path()).unwrap());
+    let cancel = Cancel::new();
+    assert_eq!(conn.call("echo", &json!({}), &cancel).unwrap().output, "decline");
+    let (engine, transport, request) =
+        scripted(vec![tool("demo__echo", json!({})), answer(json!({"content":"done"}), "stop")]);
+    let (tx, rx) = mpsc::channel();
+    let turn = engine.with_user_input(true).start_with(
+        request,
+        conn.agent_tools(&mut Default::default()),
+        Box::new(move |e| drop(tx.send(e))),
+    );
+    let mut asked = 0;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(8)).unwrap() {
+            Event::NeedsApproval(a) => turn.answer(&a.id, true),
+            Event::NeedsInput(q) => {
+                assert!(q.question.contains("City") && !q.question.contains("example-secret"));
+                asked += 1;
+                assert!(turn.respond(&q.id, Some("Taipei")));
+            }
+            Event::Failed(e) => panic!("{e}"),
+            Event::Done { .. } => break,
+            _ => {}
+        }
+    }
+    assert_eq!(asked, 1);
+    let sent = transport.requests.lock().unwrap();
+    assert!(sent[1].to_string().contains("city received"));
+    assert!(!sent[1].to_string().contains("Taipei"));
+}
+
+#[test]
+fn url_elicitation_requires_explicit_completion() {
+    use crate::tools::ToolEvent;
+    let dir = crate::test_temp::case();
+    let conn = open(&settings("url"), dir.path()).unwrap();
+    let out = conn
+        .call_interactive("echo", &json!({}), &Cancel::new(), &mut |event| match event {
+            ToolEvent::Input { question, options } => {
+                assert!(question.contains("https://example.com/approve"));
+                Some(options[0].clone())
+            }
+        })
+        .unwrap();
+    assert_eq!(out.0.output, "accept");
 }
