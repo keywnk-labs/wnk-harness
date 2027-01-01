@@ -12,6 +12,9 @@ use std::{
 };
 use tokio::sync::{oneshot, watch};
 
+/// The most of a question of a server that a host is shown.
+const QUESTION_MAX: usize = 4096;
+
 pub(super) struct Handler {
     plan: Arc<Authorized>,
     pub manifests: Mutex<std::collections::HashMap<String, Arc<Skill>>>,
@@ -72,10 +75,10 @@ impl Handler {
 
     async fn ask(&self, text: String, options: Vec<String>) -> Option<String> {
         let sender = lock(&self.current).clone()?;
+        // One line that a host can show, as a question of the model is: what the server wrote
+        // on several lines is joined, and what is too long ends early. The user still decides.
         let question = format!("MCP {} — {}", self.plan.name, self.plan.secrets.clean(&text));
-        if question.chars().count() > 4096 || question.contains(char::is_control) {
-            return None;
-        }
+        let question = cut(&question.replace(char::is_control, " "), QUESTION_MAX);
         let (tx, rx) = oneshot::channel();
         sender.send(Notice::Input(ToolEvent::Input { question, options }, tx)).ok()?;
         self.waiting.send_modify(|n| *n += 1);
@@ -90,12 +93,13 @@ impl Handler {
         match request {
             ElicitRequestParams::FormElicitationParams { message, requested_schema, .. } => {
                 let schema = json!(requested_schema);
+                // The fields are last: they are what a long question loses.
                 let text = format!(
                     "{} — {}. {} {}",
                     cut(&message, 500),
                     tr!("Reply with JSON or one value", "請輸入 JSON 或單一欄位值"),
-                    schema,
-                    tr!("Never send secrets.", "請勿輸入機密資料。")
+                    tr!("Never send secrets.", "請勿輸入機密資料。"),
+                    schema
                 );
                 let Some(answer) = self.ask(text, vec![]).await else { return decline() };
                 match form(&schema, &answer) {

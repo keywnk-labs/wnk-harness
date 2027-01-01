@@ -176,7 +176,7 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
         "tools/list" => json!({"tools":[{"name":"echo.2","inputSchema":{"type":"object"}}]}),
         "tools/call" if matches!(mode, "form" | "url") && req["params"]["requestState"].is_null() => {
             let params = if mode == "form" {
-                json!({"mode":"form","message":"City example-secret","requestedSchema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}})
+                json!({"mode":"form","message":"Where to?\nCity example-secret","requestedSchema":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}})
             } else {
                 json!({"mode":"url","message":"Review","url":"https://example.com/approve","elicitationId":"approval"})
             };
@@ -634,7 +634,7 @@ fn multi_round_input_goes_to_the_approved_call_only() {
         match rx.recv_timeout(Duration::from_secs(8)).unwrap() {
             Event::NeedsApproval(a) => turn.answer(&a.id, true),
             Event::NeedsInput(q) => {
-                assert!(q.question.contains("City") && !q.question.contains("example-secret"));
+                assert!(q.question.contains("Where to? City") && !q.question.contains("example-secret"));
                 asked += 1;
                 assert!(turn.respond(&q.id, Some("Taipei")));
             }
