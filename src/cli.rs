@@ -336,11 +336,16 @@ struct Ended {
 struct Session {
     mcp: mcp::Session,
     grants: Grants,
-    mode: Option<Mode>,
+    /// That of the run at first. `/mode` changes it.
+    mode: Mode,
     proposal: Option<(String, crate::turn::plan::Plan)>,
 }
 
 impl Session {
+    fn new(mode: Mode) -> Self {
+        Self { mode, ..Self::default() }
+    }
+
     fn change_mode(&mut self, mode: Mode, options: &Options) -> anyhow::Result<()> {
         if let Some(conflict) = mode.conflict(options) {
             anyhow::bail!("{conflict}. Restart without it to use this mode");
@@ -350,7 +355,7 @@ impl Session {
         if mode.restricted() {
             self.mcp.close();
         }
-        self.mode = Some(mode);
+        self.mode = mode;
         Ok(())
     }
 }
@@ -376,7 +381,7 @@ impl Turn<'_> {
     ) -> std::io::Result<Ended> {
         let Self { engine, options, mut request, skill } = self;
         let Session { mcp, grants, mode, proposal } = session;
-        let mode = mode.unwrap_or(options.mode);
+        let mode = *mode;
         *proposal = None;
         let policy = Policy::new(options, mode, request.workspace.as_deref());
         let engine = engine.clone().with_user_input(keyboard.is_some()).with_tool_search(options.tool_search);
@@ -607,7 +612,7 @@ impl Talk<'_> {
     /// Every command of the prompt is told apart here, and nowhere else.
     fn read(&mut self, line: &str, notes: &mut dyn Write) -> anyhow::Result<Typed> {
         let Self { engine, options, keyboard, resume, session } = self;
-        let mode = session.mode.unwrap_or(options.mode);
+        let mode = session.mode;
         let (command, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let args = args.trim();
         Ok(match (Local::parse(command), command) {
@@ -616,7 +621,7 @@ impl Talk<'_> {
                 if !args.is_empty() {
                     session.change_mode(Mode::parse(args).map_err(anyhow::Error::msg)?, options)?;
                 }
-                let name = if options.yes { "--yes" } else { session.mode.unwrap_or(options.mode).name() };
+                let name = if options.yes { "--yes" } else { session.mode.name() };
                 Typed::Said(trf!("Mode: {name}", "模式：{name}"))
             }
             (None, "/approve-plan") => {
@@ -774,7 +779,7 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
                 engine
             };
             let workspace = options.workspace();
-            let mut session = Session::default();
+            let mut session = Session::new(options.mode);
             let turn = |prompt: String, resume: Option<String>, skill| Turn {
                 engine: &engine,
                 options: &options,
@@ -1030,7 +1035,7 @@ mod tests {
         let options = Options { mode, home: Some(work.join(".home")), ..Default::default() };
         let keyboard = Keyboard::start(&b""[..]);
         let mut talk =
-            Talk { engine: &engine, options: &options, keyboard: &keyboard, resume: None, session: Session::default() };
+            Talk { engine: &engine, options: &options, keyboard: &keyboard, resume: None, session: Session::new(mode) };
         let mut notes = Vec::new();
         assert!(talk.read("/approve-plan", &mut notes).is_err());
         let turn = Turn { engine: &engine, options: &options, request: request.clone(), skill: None };
@@ -1044,7 +1049,7 @@ mod tests {
         }
         let Typed::Ask(prompt, _) = talk.read("/approve-plan", &mut notes).unwrap() else { panic!() };
         assert!(prompt.contains("Next step: Change a"));
-        assert_eq!(talk.session.mode, Some(Mode::Default));
+        assert_eq!(talk.session.mode, Mode::Default);
         assert!(talk.read("/approve-plan", &mut notes).is_err());
         request.resume = talk.resume.clone();
         request.prompt = prompt;

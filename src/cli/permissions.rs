@@ -242,7 +242,7 @@ mod tests {
         let options = Options { home: Some(home), mode: Mode::ReadOnly, ..Default::default() };
         let turn = Turn { engine: &engine, options: &options, request, skill: None };
         let mut notes = Vec::new();
-        let ended = turn.run(&mut Session::default(), None, &mut Vec::new(), &mut notes).unwrap();
+        let ended = turn.run(&mut Session::new(Mode::ReadOnly), None, &mut Vec::new(), &mut notes).unwrap();
         assert!(!ended.failed && !work.join("never").exists());
         assert!(!String::from_utf8_lossy(&notes).contains("MCP"));
         let sent = transport.requests.lock().unwrap();
