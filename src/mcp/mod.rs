@@ -43,46 +43,79 @@ pub use client::{Connection, Tool};
 pub use config::{Config, Server};
 pub use trust::{Authorized, Launch, Trust};
 
-/// Safe, bounded diagnostics. Raw server responses and parser messages can contain credentials.
+/// Why something failed, with its cause in words that are safe to show. What a server, the SDK
+/// or the system said is cut short and holds no value of a referenced variable.
+/// What a parser quotes from the settings is left out.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    #[error("could not read MCP settings")]
-    Read,
-    #[error("invalid MCP {0}")]
-    Format(&'static str),
-    #[error("invalid transport or timeouts for MCP server {0}")]
-    Invalid(String),
+    #[error("cannot read MCP settings: {0}")]
+    Read(std::io::Error),
+    #[error("invalid {what}: {reason}")]
+    Format { what: &'static str, reason: String },
+    #[error("invalid MCP server {server}: {reason}")]
+    Invalid { server: String, reason: String },
     #[error("MCP size limit exceeded")]
     Limit,
     #[error("MCP server is not configured")]
     Unknown,
-    #[error("missing or invalid environment reference in MCP settings")]
-    Environment,
-    #[error("MCP program or working directory was not found")]
-    Program,
+    #[error("{0}")]
+    Environment(String),
+    #[error("{0}")]
+    Program(String),
     #[error("MCP launch was not approved")]
     Denied,
-    #[error("cannot save MCP launch approval")]
-    Trust,
-    #[error("invalid or reserved MCP header")]
-    Header,
-    #[error("could not start MCP transport")]
-    Start,
-    #[error("MCP connection failed during protocol negotiation. Check the server and credentials.")]
-    Handshake,
+    #[error("cannot save MCP launch approval: {0}")]
+    Trust(std::io::Error),
+    #[error("MCP header {0} is reserved or not valid")]
+    Header(String),
+    #[error("could not start MCP transport: {0}")]
+    Start(String),
+    #[error("MCP connection failed: {0}")]
+    Handshake(String),
     #[error("MCP server requires authorization. Check credentials and permissions.")]
     Auth,
     #[error("no compatible MCP protocol version")]
     Version,
-    #[error("MCP server did not return a valid tool list")]
-    List,
-    #[error("MCP tool call failed. Its effects are unknown. Do not retry automatically.")]
-    Call,
+    #[error("MCP server did not return a valid tool list: {0}")]
+    List(String),
+    /// Nothing was sent: the connection ended before this call.
+    #[error("MCP connection is closed")]
+    Closed,
+    #[error("MCP tool call failed: {0}. Its effects are unknown. Do not retry automatically.")]
+    Call(String),
     #[error("MCP operation timed out")]
     Timeout,
     #[error("MCP operation cancelled")]
     Stopped,
     #[error("unknown or disallowed MCP tool")]
     Forbidden,
+}
+
+/// Characters kept of what something else said went wrong.
+const REASON_MAX: usize = 300;
+
+/// What `said` says, short enough to show and without the credentials of this connection.
+fn reason(said: impl std::fmt::Display, secrets: &trust::Secrets) -> String {
+    crate::util::cut(&secrets.clean(&said.to_string()), REASON_MAX)
+}
+
+/// A parser puts what it found in the settings between double quotes, and that can be a
+/// credential written there. The names it gives are in backticks and stay.
+fn unquoted(message: &str) -> String {
+    let mut out = String::new();
+    let mut quoted = false;
+    let mut chars = message.chars();
+    while let Some(c) = chars.next() {
+        match (quoted, c) {
+            (_, '"') => {
+                quoted = !quoted;
+                out.push_str(if quoted { "\"…" } else { "\"" });
+            }
+            (true, '\\') => drop(chars.next()),
+            (true, _) => {}
+            (false, _) => out.push(c),
+        }
+    }
+    crate::util::cut(&out, REASON_MAX)
 }

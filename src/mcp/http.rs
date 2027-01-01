@@ -16,22 +16,23 @@ pub(super) fn transport(
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .build()
-        .map_err(|_| Error::Start)?;
+        .map_err(|error| Error::Start(error.to_string()))?;
     let mut custom = std::collections::HashMap::new();
     for (key, text) in headers {
-        let name = HeaderName::from_bytes(key.as_bytes()).map_err(|_| Error::Header)?;
+        let refused = || Error::Header(crate::util::cut(key, 64));
+        let name = HeaderName::from_bytes(key.as_bytes()).map_err(|_| refused())?;
         if name.as_str().starts_with("mcp-")
             || matches!(
                 name.as_str(),
                 "host" | "connection" | "content-length" | "transfer-encoding" | "content-type" | "accept"
             )
         {
-            return Err(Error::Header);
+            return Err(refused());
         }
-        let mut value = HeaderValue::from_str(text).map_err(|_| Error::Header)?;
+        let mut value = HeaderValue::from_str(text).map_err(|_| refused())?;
         value.set_sensitive(true);
         if custom.insert(name, value).is_some() {
-            return Err(Error::Header);
+            return Err(refused());
         }
     }
     let config = StreamableHttpClientTransportConfig::with_uri(url.to_owned())

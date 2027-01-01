@@ -107,13 +107,13 @@ fn both_lifecycles_page_and_close_without_calling_a_tool() {
 #[test]
 fn duplicate_pages_are_not_accepted() {
     let dir = crate::test_temp::case();
-    assert!(matches!(open(&settings("loop"), dir.path()), Err(Error::List)));
+    assert!(matches!(open(&settings("loop"), dir.path()), Err(Error::List(_))));
 }
 
 #[test]
 fn rejects_an_unsupported_protocol_before_listing_tools() {
     let dir = crate::test_temp::case();
-    assert!(matches!(open(&settings("incompatible"), dir.path()), Err(Error::Version | Error::Handshake)));
+    assert!(matches!(open(&settings("incompatible"), dir.path()), Err(Error::Version | Error::Handshake(_))));
     assert!(!std::fs::read_to_string(dir.path().join("trace")).unwrap().contains("tools/list"));
 }
 
@@ -130,7 +130,7 @@ fn large_unicode_results_fit_the_tool_budget() {
 fn a_dropped_connection_does_not_repeat_a_call() {
     let dir = crate::test_temp::case();
     let conn = open(&settings("disconnect"), dir.path()).unwrap();
-    assert!(matches!(conn.call("echo", &json!({}), &Cancel::new()), Err(Error::Call)));
+    assert!(matches!(conn.call("echo", &json!({}), &Cancel::new()), Err(Error::Call(_))));
     assert_eq!(std::fs::read_to_string(dir.path().join("trace")).unwrap().matches("tools/call").count(), 1);
 }
 
@@ -195,7 +195,9 @@ fn http_accepts_json_and_event_streams_without_replaying_an_expired_call() {
         let conn = open(&text, Path::new(".")).unwrap();
         let result = conn.call("echo", &json!({"x":1}), &Cancel::new());
         if expire {
-            assert!(matches!(result, Err(Error::Call)));
+            // The reason is what the server said, without the credential that it repeated.
+            let Err(Error::Call(why)) = result else { panic!("an expired session is a failure") };
+            assert!(!why.contains("example-secret"), "{why}");
         } else {
             let output = result.unwrap().output;
             assert!(!output.contains("example-secret") && output.contains("redacted"));

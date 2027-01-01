@@ -42,7 +42,7 @@ pub(super) fn spawn(program: &Path, folder: &Path, args: &[String], env: &Variab
         .process_tree_cleanup(true)
         .spawn()
         .map(|(transport, _)| Pipes(transport))
-        .map_err(|_| Error::Start)
+        .map_err(|error| Error::Start(error.to_string()))
 }
 
 pub(super) struct Pipes(TokioChildProcess);

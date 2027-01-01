@@ -71,42 +71,59 @@ impl Server {
             && !self.disabled_tools.iter().any(|s| s == tool)
     }
 
-    fn valid(&self) -> bool {
-        if !(1..=600).contains(&self.connect_timeout)
-            || !(1..=3600).contains(&self.call_timeout)
-            || self
-                .kind
-                .as_deref()
-                .is_some_and(|k| k != self.transport() && !(k == "streamable-http" && self.url.is_some()))
+    /// What is wrong with these settings, if anything. Names a setting and never a value.
+    fn check(&self) -> Result<(), String> {
+        let fail = |why: &str| Err(why.to_owned());
+        if !(1..=600).contains(&self.connect_timeout) {
+            return fail("connect_timeout is 1 to 600 seconds");
+        }
+        if !(1..=3600).contains(&self.call_timeout) {
+            return fail("call_timeout is 1 to 3600 seconds");
+        }
+        if let Some(kind) = self.kind.as_deref()
+            && kind != self.transport()
+            && !(kind == "streamable-http" && self.url.is_some())
         {
-            return false;
+            return fail("type is stdio with command, or http or streamable-http with url");
         }
         match (&self.command, &self.url) {
             (Some(command), None) => {
-                !command.trim().is_empty()
-                    && self.headers.is_empty()
-                    && self.env.keys().all(|k| valid_variable(k))
-                    && !command.contains(char::is_control)
-                    && !self.args.iter().any(|s| s.contains(char::is_control))
+                if command.trim().is_empty() || command.contains(char::is_control) {
+                    return fail("command is empty or holds a control character");
+                }
+                if self.args.iter().any(|s| s.contains(char::is_control)) {
+                    return fail("args hold a control character");
+                }
+                if !self.headers.is_empty() {
+                    return fail("headers need url, and command takes env");
+                }
+                match self.env.keys().find(|k| !valid_variable(k)) {
+                    Some(key) => Err(format!("env name {key} is not letters, digits and _")),
+                    None => Ok(()),
+                }
             }
             (None, Some(url)) => {
-                self.args.is_empty()
-                    && self.env.is_empty()
-                    && Url::parse(url).is_ok_and(|url| {
-                        url.username().is_empty()
-                            && url.password().is_none()
-                            && url.fragment().is_none()
-                            && (url.scheme() == "https"
-                                || (url.scheme() == "http"
-                                    && match url.host() {
-                                        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-                                        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-                                        Some(url::Host::Domain(name)) => name == "localhost",
-                                        None => false,
-                                    }))
-                    })
+                if !self.args.is_empty() || !self.env.is_empty() {
+                    return fail("args and env need command, and url takes headers");
+                }
+                let Ok(url) = Url::parse(url) else { return fail("url is not a URL") };
+                if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+                    return fail("url holds a user, a password or a fragment");
+                }
+                let local = match url.host() {
+                    Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                    Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+                    Some(url::Host::Domain(name)) => name == "localhost",
+                    None => false,
+                };
+                if url.scheme() == "https" || (url.scheme() == "http" && local) {
+                    Ok(())
+                } else {
+                    fail("url is https, or http on this computer")
+                }
             }
-            _ => false,
+            (Some(_), Some(_)) => fail("set command or url, not both"),
+            (None, None) => fail("set command or url"),
         }
     }
 }
@@ -118,7 +135,11 @@ pub(super) fn valid_variable(name: &str) -> bool {
 impl Config {
     /// Parse home settings without accessing the environment or starting programs.
     pub fn parse(text: &str) -> Result<Self, Error> {
-        let config: Self = toml::from_str(text).map_err(|_| Error::Format("mcp.toml"))?;
+        let config: Self = toml::from_str(text).map_err(|error| {
+            let line = error.span().map(|at| text[..at.start].lines().count().max(1));
+            let place = line.map(|n| format!("line {n}: ")).unwrap_or_default();
+            Error::Format { what: "mcp.toml", reason: format!("{place}{}", super::unquoted(error.message())) }
+        })?;
         config.verify()?;
         Ok(config)
     }
@@ -134,7 +155,8 @@ impl Config {
     /// Read .mcp.json only on explicit opt-in. The home file always wins, even for disabled entries.
     pub fn include_project(&mut self, folder: &Path) -> Result<(), Error> {
         if let Some(text) = read(&folder.join(".mcp.json"))? {
-            let project: Self = serde_json::from_str(&text).map_err(|_| Error::Format(".mcp.json"))?;
+            let project: Self = serde_json::from_str(&text)
+                .map_err(|error| Error::Format { what: ".mcp.json", reason: super::unquoted(&error.to_string()) })?;
             project.verify()?;
             for (name, mut server) in project.servers {
                 server.project = true;
@@ -157,11 +179,10 @@ impl Config {
                 || name.len() > 64
                 || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             {
-                return Err(Error::Format("server name"));
+                let reason = "a name is 1 to 64 letters, digits, dots, - and _".to_owned();
+                return Err(Error::Invalid { server: crate::util::cut(name, 64), reason });
             }
-            if !server.valid() {
-                return Err(Error::Invalid(name.clone()));
-            }
+            server.check().map_err(|reason| Error::Invalid { server: name.clone(), reason })?;
         }
         Ok(())
     }
@@ -172,10 +193,10 @@ fn read(path: &Path) -> Result<Option<String>, Error> {
     let file = match std::fs::File::open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(Error::Read),
+        Err(error) => return Err(Error::Read(error)),
     };
     let mut text = String::new();
-    file.take(1024 * 1024 + 1).read_to_string(&mut text).map_err(|_| Error::Read)?;
+    file.take(1024 * 1024 + 1).read_to_string(&mut text).map_err(Error::Read)?;
     if text.len() > 1024 * 1024 {
         return Err(Error::Limit);
     }
@@ -212,6 +233,12 @@ mod tests {
         ] {
             assert!(Config::parse(&format!("[servers.x]\n{text}")).is_err());
         }
+        // What is wrong is said, and what the file holds is not repeated.
+        let wrong = |text: &str| Config::parse(text).err().unwrap().to_string();
+        assert_eq!(wrong("[servers.x]\nurl='ftp://a'"), "invalid MCP server x: url is https, or http on this computer");
+        let typed = wrong("[servers.x]\ncommand='x'\nenv={KEY='v'}\nheaders='Bearer written-secret'");
+        assert!(typed.starts_with("invalid mcp.toml: line 4: ") && !typed.contains("written-secret"), "{typed}");
+        assert!(wrong("[servers.x]\ncommand='x'\nallowed_tool=[]").contains("`allowed_tool`"));
         let c = Config::parse("[servers.test]\ncommand='x'\nallowed_tools=['a','b']\ndisabled_tools=['b']").unwrap();
         let s = &c.servers()["test"];
         assert!(s.permits("a") && !s.permits("b") && !s.permits("c"));

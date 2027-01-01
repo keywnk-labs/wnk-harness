@@ -70,11 +70,12 @@ impl Connection {
         if !self.tools.iter().any(|t| t.name == tool) {
             return Err(Error::Forbidden);
         }
-        let args = args.as_object().ok_or(Error::Format("tool arguments"))?.clone();
+        let object = || Error::Format { what: "tool arguments", reason: "expected an object".into() };
+        let args = args.as_object().ok_or_else(object)?.clone();
         let (reply, rx) = mpsc::channel();
         let call = Call { name: tool.into(), args, cancel: cancel.clone(), reply };
-        self.send.as_ref().ok_or(Error::Call)?.send(call).map_err(|_| Error::Call)?;
-        rx.recv().map_err(|_| Error::Call)?
+        self.send.as_ref().ok_or(Error::Closed)?.send(call).map_err(|_| Error::Closed)?;
+        rx.recv().map_err(|_| Error::Call("the connection ended before an answer".into()))?
     }
 }
 
@@ -107,7 +108,8 @@ impl Authorized {
         let cancel = cancel.clone();
         let (ready, wait) = mpsc::channel();
         let (send, incoming) = tokio::sync::mpsc::unbounded_channel();
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| Error::Start)?;
+        let start = |error: std::io::Error| Error::Start(error.to_string());
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(start)?;
         let worker = std::thread::Builder::new()
             .name(format!("mcp-{name}"))
             .spawn(move || {
@@ -118,8 +120,8 @@ impl Authorized {
                 });
                 runtime.shutdown_timeout(Duration::from_secs(1));
             })
-            .map_err(|_| Error::Start)?;
-        match wait.recv().unwrap_or(Err(Error::Start)) {
+            .map_err(start)?;
+        match wait.recv().unwrap_or_else(|_| Err(Error::Start("the connection worker ended".into()))) {
             Ok((version, tools)) => Ok(Connection { name, version, tools, send: Some(send), worker: Some(worker) }),
             Err(error) => {
                 let _ = worker.join();
@@ -141,14 +143,15 @@ impl Authorized {
                 client.serve_with_lifecycle(pipes, mode).await
             }
             None => {
-                let http = super::http::transport(self.server.url.as_deref().ok_or(Error::Start)?, &self.variables)?;
+                let url = self.server.url.as_deref().ok_or_else(|| Error::Start("no command and no url".into()))?;
+                let http = super::http::transport(url, &self.variables)?;
                 client.serve_with_lifecycle(http, mode).await
             }
         };
         service.map_err(|error| match error {
             _ if error.is_authorization_required() => Error::Auth,
             rmcp::service::ClientInitializeError::NoCompatibleProtocolVersion { .. } => Error::Version,
-            _ => Error::Handshake,
+            _ => Error::Handshake(super::reason(error, &self.secrets)),
         })
     }
 
@@ -161,7 +164,8 @@ impl Authorized {
         let mut active = None;
         let discover = async {
             let service = active.insert(self.negotiate().await?);
-            let info = service.peer_info().ok_or(Error::Handshake)?;
+            let info =
+                service.peer_info().ok_or_else(|| Error::Handshake("the server said nothing of itself".into()))?;
             if !ProtocolVersion::KNOWN_VERSIONS.contains(&info.protocol_version) {
                 return Err(Error::Version);
             }
@@ -199,10 +203,10 @@ async fn catalog(service: &Service, server: &Server, secrets: &Secrets) -> Resul
     let mut size = 0;
     for _ in 0..100 {
         let params = cursor.map(|next| PaginatedRequestParams::default().with_cursor(Some(next)));
-        let page = service
-            .list_tools(params)
-            .await
-            .map_err(|error| if error.is_authorization_required() { Error::Auth } else { Error::List })?;
+        let page = service.list_tools(params).await.map_err(|error| match error.is_authorization_required() {
+            true => Error::Auth,
+            false => Error::List(super::reason(error, secrets)),
+        })?;
         for item in page.tools {
             let name = item.name.into_owned();
             if !server.permits(&name) {
@@ -214,7 +218,7 @@ async fn catalog(service: &Service, server: &Server, secrets: &Secrets) -> Resul
                 || secrets.clean(&name) != name
                 || !names.insert(name.clone())
             {
-                return Err(Error::List);
+                return Err(Error::List("a tool name is empty, repeated or not usable".into()));
             }
             let description = cut(&secrets.clean(item.description.as_deref().unwrap_or("")), 2000);
             let mut schema = Value::Object(std::sync::Arc::unwrap_or_clone(item.input_schema));
@@ -227,7 +231,7 @@ async fn catalog(service: &Service, server: &Server, secrets: &Secrets) -> Resul
         }
         let Some(next) = page.next_cursor else { return Ok(tools) };
         if next.len() > 8192 || !seen.insert(next.clone()) {
-            return Err(Error::List);
+            return Err(Error::List("the list does not end".into()));
         }
         cursor = Some(next);
     }
@@ -241,10 +245,10 @@ async fn invoke(
     secrets: &Secrets,
 ) -> Result<ToolOutcome, Error> {
     let request = CallToolRequestParams::new(name).with_arguments(args);
-    let result = service
-        .call_tool(request)
-        .await
-        .map_err(|error| if error.is_authorization_required() { Error::Auth } else { Error::Call })?;
+    let result = service.call_tool(request).await.map_err(|error| match error.is_authorization_required() {
+        true => Error::Auth,
+        false => Error::Call(super::reason(error, secrets)),
+    })?;
     let mut parts = Vec::new();
     for block in result.content {
         match block {

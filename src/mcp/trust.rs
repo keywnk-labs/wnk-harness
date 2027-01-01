@@ -33,10 +33,10 @@ impl Trust {
         let mut entries = self.entries();
         entries.insert(launch.fingerprint.clone());
         if let Some(dir) = self.0.parent() {
-            std::fs::create_dir_all(dir).map_err(|_| Error::Trust)?;
+            std::fs::create_dir_all(dir).map_err(Error::Trust)?;
         }
-        let data = serde_json::to_vec(&entries).map_err(|_| Error::Trust)?;
-        std::fs::write(&self.0, data).map_err(|_| Error::Trust)
+        let data = serde_json::to_vec(&entries).map_err(|error| Error::Trust(error.into()))?;
+        std::fs::write(&self.0, data).map_err(Error::Trust)
     }
 }
 
@@ -58,11 +58,13 @@ impl Secrets {
             let mut rest = value.as_str();
             let mut text = String::new();
             while let Some((before, after)) = rest.split_once("${") {
-                let (name, tail) = after.split_once('}').ok_or(Error::Environment)?;
+                let unfinished = || Error::Environment(format!("{key} holds a ${{…}} that names no variable"));
+                let (name, tail) = after.split_once('}').ok_or_else(unfinished)?;
                 if !super::config::valid_variable(name) {
-                    return Err(Error::Environment);
+                    return Err(unfinished());
                 }
-                let secret = get(name).filter(|v| !v.is_empty()).ok_or(Error::Environment)?;
+                let unset = || Error::Environment(format!("environment variable {name} is not set"));
+                let secret = get(name).filter(|v| !v.is_empty()).ok_or_else(unset)?;
                 text.push_str(before);
                 text.push_str(&secret);
                 if secret.len() >= SECRET_MIN {
@@ -135,11 +137,13 @@ impl Config {
         let values = if server.command.is_some() { &server.env } else { &server.headers };
         let variables = secrets.expand(values, variable)?;
         let local = if let Some(command) = &server.command {
-            let folder = folder.canonicalize().map_err(|_| Error::Program)?;
-            let program = which::which_in(command, std::env::var_os("PATH"), &folder).map_err(|_| Error::Program)?;
-            let program = std::path::absolute(program).map_err(|_| Error::Program)?;
+            let lost = |error: std::io::Error| Error::Program(format!("the working directory is not usable: {error}"));
+            let folder = folder.canonicalize().map_err(lost)?;
+            let missing = || Error::Program(format!("the program {command} was not found"));
+            let program = which::which_in(command, std::env::var_os("PATH"), &folder).map_err(|_| missing())?;
+            let program = std::path::absolute(program).map_err(|_| missing())?;
             let identity = (name, server.from_project(), command, &program, &server.args, &folder, values, &variables);
-            let bytes = serde_json::to_vec(&identity).map_err(|_| Error::Program)?;
+            let bytes = serde_json::to_vec(&identity).map_err(|_| missing())?;
             let launch = Launch {
                 name,
                 project: server.from_project(),
@@ -168,7 +172,8 @@ mod tests {
     fn redact_both_embedded_and_bare_credentials() {
         let mut secrets = Secrets::default();
         let vars = Variables::from([("Authorization".into(), "Bearer ${TOKEN}".into())]);
-        assert!(secrets.expand(&vars, &|_| None).is_err());
+        let unset = secrets.expand(&vars, &|_| None).err().unwrap();
+        assert_eq!(unset.to_string(), "environment variable TOKEN is not set");
         let output = secrets.expand(&vars, &|_| Some("secret-value".into())).unwrap();
         assert_eq!(output["Authorization"], "Bearer secret-value");
         assert_eq!(secrets.clean("Bearer secret-value and secret-value"), "Bearer [redacted] and [redacted]");
@@ -209,6 +214,9 @@ mod tests {
         let first = cfg("a");
         let none = |_: &str| None;
         assert!(matches!(first.authorize("local", dir.path(), &none, |_| false), Err(Error::Denied)));
+        let absent = Config::parse("[servers.local]\ncommand='wnk-does-not-exist'").unwrap();
+        let why = absent.authorize("local", dir.path(), &none, |_| true).err().unwrap();
+        assert_eq!(why.to_string(), "the program wnk-does-not-exist was not found");
         first.authorize("local", dir.path(), &none, |launch| trust.remember(launch).is_ok()).unwrap();
         assert!(!std::fs::read_to_string(&file).unwrap().contains("secret-value"));
         let check = |config: &Config, folder: &Path| {

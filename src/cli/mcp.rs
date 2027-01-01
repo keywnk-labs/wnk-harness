@@ -125,7 +125,8 @@ impl Session {
                         .map(|(name, plan)| (name, scope.spawn(move || plan.connect(cancel))))
                         .collect();
                     for (name, handle) in handles {
-                        results.push((name, handle.join().unwrap_or(Err(Error::Start))));
+                        let ended = |_| Err(Error::Start("the connection worker ended".into()));
+                        results.push((name, handle.join().unwrap_or_else(ended)));
                     }
                 });
             }
