@@ -109,6 +109,7 @@ In a conversation:
 During a turn:
   /steer <text>         add instructions to this turn (or type a plain line)
   /status               show elapsed time and pending instructions
+  /answer <text>        give a literal answer to an active question
   /stop                 cancel the turn and return to the prompt
 ";
 
@@ -387,7 +388,7 @@ impl Turn<'_> {
         }
         let mut meter = usage::Meter::begin();
         let (sink, received) = input::events();
-        let running = engine.start_with(request, tools, sink);
+        let running = engine.clone().with_user_input(keyboard.is_some()).start_with(request, tools, sink);
         steering.start(running.clone(), notes)?;
         let (mut session, mut failed, mut said) = (None, false, false);
         // The line of what the model says is ended before anything about the turn.
@@ -422,6 +423,10 @@ impl Turn<'_> {
                 Event::Steered(id) => steering.applied(&id, notes)?,
                 Event::Usage(used) => meter.requests.push(used),
                 Event::Context { .. } | Event::PlanUpdated(_) | Event::ToolImage { .. } => {}
+                Event::NeedsInput(ask) => {
+                    end_line(&mut said, out)?;
+                    steering.question(&ask, notes)?;
+                }
                 Event::NeedsApproval(ask) => match policy.decide(&ask, grants) {
                     Decision::Allow => running.answer(&ask.id, true),
                     Decision::Deny => running.answer(&ask.id, false),

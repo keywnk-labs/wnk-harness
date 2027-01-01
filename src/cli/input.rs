@@ -67,6 +67,12 @@ pub(super) enum Grant {
     Deny,
 }
 
+enum Entry<T> {
+    Reply(T),
+    Retry(&'static str),
+    Command,
+}
+
 fn answer(line: &str) -> Option<Grant> {
     match line.trim().to_ascii_lowercase().as_str() {
         "y" | "yes" => Some(Grant::Once),
@@ -188,7 +194,10 @@ impl<'a> Steering<'a> {
             };
             match keyboard.lines.try_recv() {
                 Ok(line) => {
-                    self.line(line?, notes)?;
+                    let line = line?;
+                    if line.approval == 0 {
+                        self.line(line, notes)?;
+                    }
                     continue;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(source.recv().ok()),
@@ -251,23 +260,83 @@ impl<'a> Steering<'a> {
         remember: bool,
         notes: &mut dyn Write,
     ) -> io::Result<Option<Grant>> {
+        self.read_reply(keyboard, label, notes, Grant::Deny, |text| match answer(text) {
+            Some(Grant::Session) if !remember => Entry::Retry(tr!("Use y or n.", "請輸入 y 或 n。")),
+            Some(allow) => Entry::Reply(allow),
+            None => Entry::Command,
+        })
+    }
+
+    pub fn question(&mut self, ask: &crate::Question, notes: &mut dyn Write) -> io::Result<()> {
+        if self.stopped || self.instructed() {
+            return Ok(());
+        }
+        let Some(keyboard) = self.keyboard else { return Ok(()) };
+        writeln!(notes, "? {}", ask.question)?;
+        for (i, choice) in ask.options.iter().enumerate() {
+            writeln!(notes, "  {}. {choice}", i + 1)?;
+        }
+        let label = tr!("  Reply with text or a choice number (Enter skips): ", "  輸入答案或選項編號（Enter 略過）：");
+        let reply = self.read_reply(keyboard, label, notes, None, |s| {
+            let text = s.trim();
+            if text.is_empty() {
+                return Entry::Reply(None);
+            }
+            let text = if let Some(literal) = text.strip_prefix("/answer ") {
+                literal.trim()
+            } else if matches!(text.split_whitespace().next(), Some("/steer" | "/stop" | "/exit" | "/quit" | "/status"))
+            {
+                return Entry::Command;
+            } else if !ask.options.is_empty()
+                && let Ok(number) = text.parse::<usize>()
+            {
+                let Some(option) = number.checked_sub(1).and_then(|i| ask.options.get(i)) else {
+                    return Entry::Retry(tr!(
+                        "Choose a listed number or use /answer <text>.",
+                        "請選擇清單中的編號或使用 /answer <文字>。"
+                    ));
+                };
+                option.as_str()
+            } else {
+                text
+            };
+            if crate::Question::accepts(text) {
+                Entry::Reply(Some(text.to_owned()))
+            } else {
+                Entry::Retry(tr!("Use one line of 1–4096 characters.", "請輸入 1 至 4096 個字元的單行文字。"))
+            }
+        })?;
+        if let (Some(reply), Some(turn)) = (reply, &self.running) {
+            turn.respond(&ask.id, reply.as_deref());
+        }
+        Ok(())
+    }
+
+    fn read_reply<T>(
+        &mut self,
+        keyboard: &Keyboard,
+        label: &str,
+        notes: &mut dyn Write,
+        eof: T,
+        parse: impl Fn(&str) -> Entry<T>,
+    ) -> io::Result<Option<T>> {
         let id = keyboard.asked.get() + 1;
         keyboard.asked.set(id);
         keyboard.visible.store(id, Ordering::SeqCst);
         let reply = loop {
             write!(notes, "{label}")?;
             notes.flush()?;
-            let Ok(line) = keyboard.lines.recv() else { break Some(Grant::Deny) };
+            let Ok(line) = keyboard.lines.recv() else { break Some(eof) };
             let line = line?;
-            match answer(&line.text) {
-                Some(Grant::Session) if !remember => writeln!(notes, "{}", tr!("Use y or n.", "請輸入 y 或 n。"))?,
-                Some(allow) if line.approval == id => break Some(allow),
-                Some(_) => writeln!(
+            match parse(&line.text) {
+                Entry::Reply(value) if line.approval == id => break Some(value),
+                Entry::Retry(hint) => writeln!(notes, "{hint}")?,
+                Entry::Reply(_) => writeln!(
                     notes,
                     "{}",
                     tr!("Reply ignored. Answer the current question.", "已忽略先前輸入，請回答目前的問題。")
                 )?,
-                None => {
+                Entry::Command => {
                     self.line(line, notes)?;
                     if self.stopped || self.instructed() {
                         break None;
@@ -386,6 +455,35 @@ mod tests {
     use crate::turn::engine::tests::ScriptedTransport;
     use crate::{Action, Approval, Engine, Request};
     use std::time::Duration;
+
+    #[test]
+    fn question_accepts_choices_literal_text_and_skip_even_with_yes() {
+        use crate::cli::{Options, Turn};
+        use crate::turn::engine::tests::{answer, scripted, tool};
+        use serde_json::json;
+        for (text, expected) in [
+            ("2", "User answer: 二"),
+            ("custom", "User answer: custom"),
+            ("/answer 3", "User answer: 3"),
+            ("", "skipped"),
+            ("yes", "User answer: yes"),
+        ] {
+            let (engine, transport, request) = scripted(vec![
+                tool("ask_user", json!({"question":"Choose","options":["one","二"]})),
+                answer(json!({"content":"ok"}), "stop"),
+            ]);
+            let options = Options { home: request.workspace.clone(), yes: true, ..Default::default() };
+            let turn = Turn { engine: &engine, request, options: &options, skill: None };
+            let mut notes = Vec::new();
+            let end = turn
+                .run(&mut Default::default(), Some(&Keyboard::replying(text)), &mut Vec::new(), &mut notes)
+                .unwrap();
+            assert!(!end.failed && String::from_utf8_lossy(&notes).contains("2. 二"));
+            let messages = engine.threads().load(&end.session.unwrap()).unwrap();
+            assert!(messages[3]["content"].as_str().unwrap().contains(expected));
+            assert!(transport.requests.lock().unwrap()[0]["tools"].to_string().contains("ask_user"));
+        }
+    }
 
     fn fixture() -> (Engine, Request, Arc<ScriptedTransport>) {
         let home = crate::test_temp::path("keyboard");

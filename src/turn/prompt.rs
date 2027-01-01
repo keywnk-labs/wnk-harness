@@ -13,8 +13,8 @@ use crate::{
     tools::{AgentTool, ToolContext},
 };
 
-pub(super) fn system(request: &Request, context: &ToolContext<'_>, tools: &[&dyn AgentTool]) -> String {
-    let names: Vec<_> = tools.iter().map(|t| t.name()).collect();
+pub(super) fn system(request: &Request, context: &ToolContext<'_>, tools: &[&dyn AgentTool], can_ask: bool) -> String {
+    let names: Vec<_> = tools.iter().map(|t| t.name()).chain(can_ask.then_some("ask_user")).collect();
     let mut text = if let Some(label) = &request.workspace_label {
         format!(
             "You are working remotely in {label}. Use only relative remote paths. Never use a local project directory."

@@ -87,6 +87,20 @@ At an approval, use `y` or `yes` to allow, `n` or Enter to deny, or `/steer` to 
 In a conversation a late instruction starts the next turn. If a turn stops before confirming an instruction,
 the CLI shows the unconfirmed text for review. A pipe is still read as one prompt.
 
+### Answer a question
+
+In an interactive terminal the model can call `ask_user` to clarify a decision. Type a
+choice number or your own answer. Use `/answer 2` for a literal number, or press Enter
+to skip. `/status`, `/steer` and `/stop` still work. The answer goes to the model and
+the transcript, so keep secrets out of it. It grants no tool permission. Even with
+`--yes`, the CLI waits for your reply. Other calls in a batch containing a question are
+skipped so the model can reconsider them. Pipes and delegated tasks do not offer questions.
+
+Rust hosts opt in with `Engine::with_user_input(true)` and handle `Event::NeedsInput(q)`.
+Call `handle.respond(&q.id, Some(text))` with the selected option text or a free reply
+(one line of up to 4096 characters). Pass `None` to skip. An invalid or outdated
+answer returns `false`. Use `handle.answer` only for permission decisions.
+
 ## Configure models
 
 Harness reads deployment limits from the configured OpenAI-compatible model list.

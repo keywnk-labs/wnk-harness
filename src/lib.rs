@@ -3,8 +3,8 @@
 //!
 //! A host supplies paths for model configuration and conversation history
 //! to an [`Engine`]. [`Engine::start`] runs a turn and reports [`Event`]s.
-//! Each tool call waits for the host to respond to [`Event::NeedsApproval`]
-//! with [`TurnHandle::answer`].
+//! Tool operations wait for [`TurnHandle::answer`] on [`Event::NeedsApproval`].
+//! Hosts that enable questions answer [`Event::NeedsInput`] with [`TurnHandle::respond`].
 //!
 //! - [`llm`] — the model server:
 //!   - [`llm::models`] — `models.toml` (`[providers.<id>]`, `${ENV}` keys,
@@ -41,6 +41,7 @@ use std::path::PathBuf;
 
 pub use self::lang::{Lang, set_lang};
 pub use self::turn::engine::Engine;
+pub use self::turn::question::Question;
 pub use self::turn::runner::TurnHandle;
 pub use self::util::Cancel;
 
@@ -153,6 +154,8 @@ pub enum Event {
     },
     /// A tool waits for a yes or a no.
     NeedsApproval(Approval),
+    /// A question from the model, only with [`Engine::with_user_input`].
+    NeedsInput(Question),
     ToolCall {
         id: String,
         name: String,

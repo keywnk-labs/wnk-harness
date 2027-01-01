@@ -23,6 +23,7 @@ pub struct Engine {
     pub(super) tools: Arc<Vec<Box<dyn AgentTool>>>,
     native: bool,
     pub(super) subagent_edits: bool,
+    pub(super) user_input: bool,
     pub(crate) transport: Arc<dyn Transport>,
     pub(super) hook: Option<Arc<dyn super::hooks::ToolHook>>,
 }
@@ -46,6 +47,7 @@ impl Engine {
             hook: None,
             native: true,
             subagent_edits: false,
+            user_input: false,
         }
     }
 
@@ -79,6 +81,13 @@ impl Engine {
         self
     }
 
+    /// Offer the main model `ask_user`. Each [`Event::NeedsInput`] requires a
+    /// [`TurnHandle::respond`] from the host, even if all tools are allowed.
+    pub fn with_user_input(mut self, enabled: bool) -> Self {
+        self.user_input = enabled;
+        self
+    }
+
     /// Install trusted host callbacks for approved tool operations.
     pub fn with_hook(mut self, hook: impl super::hooks::ToolHook + 'static) -> Self {
         self.hook = Some(Arc::new(hook));
@@ -102,7 +111,11 @@ impl Engine {
 
     /// Names reserved by the active tool set, for hosts that add tools dynamically.
     pub fn tool_names(&self) -> impl Iterator<Item = &str> {
-        self.tools.iter().map(|tool| tool.name()).chain(self.native.then_some("subagent"))
+        self.tools
+            .iter()
+            .map(|tool| tool.name())
+            .chain(self.native.then_some("subagent"))
+            .chain(self.user_input.then_some("ask_user"))
     }
 
     /// Whether `models.toml` makes sense and lists a model. Asks no server.

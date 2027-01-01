@@ -8,6 +8,7 @@ pub mod hooks;
 pub mod plan;
 mod progress;
 mod prompt;
+pub(crate) mod question;
 pub(crate) mod runner;
 mod subagent;
 pub mod threads;

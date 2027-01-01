@@ -44,7 +44,15 @@ pub(crate) struct Shared {
     pub(super) cancel: Cancel,
     // None closes the handle atomically with the final check for more input.
     steering: Mutex<Option<Vec<(String, String)>>>,
-    approvals: (Mutex<HashMap<String, bool>>, Condvar),
+    replies: (Mutex<Replies>, Condvar),
+}
+
+#[derive(Default)]
+struct Replies {
+    approvals: HashMap<String, bool>,
+    // Only the parent asks questions. Reserve the id before emitting the event.
+    question: Option<String>,
+    input: Option<Option<String>>,
 }
 
 /// What a call that waited for the host may do.
@@ -61,7 +69,7 @@ impl Shared {
         Self {
             cancel: Cancel::new(),
             steering: Mutex::new(Some(Vec::new())),
-            approvals: (Mutex::new(HashMap::new()), Condvar::new()),
+            replies: (Mutex::new(Replies::default()), Condvar::new()),
         }
     }
 
@@ -87,8 +95,8 @@ impl Shared {
     }
 
     pub(super) fn answer(&self, request: &str, allow: bool) {
-        lock(&self.approvals.0).insert(request.to_string(), allow);
-        self.approvals.1.notify_all();
+        lock(&self.replies.0).approvals.insert(request.to_string(), allow);
+        self.replies.1.notify_all();
     }
 
     pub(super) fn stop(&self) {
@@ -99,27 +107,32 @@ impl Shared {
     /// Have a waiting turn look again at what changed.
     fn wake(&self) {
         // Held, so that it cannot come between a waiting turn's look and its wait, and be missed.
-        let _approvals = lock(&self.approvals.0);
-        self.approvals.1.notify_all();
+        let _replies = lock(&self.replies.0);
+        self.replies.1.notify_all();
     }
 
     /// Block until the host (or the user) answers `request`, new input takes its place,
     /// or the turn is stopped (`None`).
     pub(super) fn wait_approval(&self, request: &str) -> Option<Reply> {
-        let mut guard = lock(&self.approvals.0);
+        self.wait_for(Reply::Superseded, |replies| {
+            replies.approvals.remove(request).map(|yes| if yes { Reply::Allowed } else { Reply::Denied })
+        })
+    }
+
+    fn wait_for<T>(&self, superseded: T, take: impl Fn(&mut Replies) -> Option<T>) -> Option<T> {
+        let mut guard = lock(&self.replies.0);
         loop {
             if self.is_stopped() {
                 return None;
             }
-            let answer = guard.remove(request);
+            let answer = take(&mut guard);
             if self.interrupted() {
-                return Some(Reply::Superseded);
+                return Some(superseded);
             }
-            match answer {
-                Some(true) => return Some(Reply::Allowed),
-                Some(false) => return Some(Reply::Denied),
-                None => guard = self.approvals.1.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner()),
+            if answer.is_some() {
+                return answer;
             }
+            guard = self.replies.1.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
 }
@@ -150,6 +163,23 @@ impl TurnHandle {
         self.0.answer(request, allow);
     }
 
+    /// Reply to the current [`Event::NeedsInput`]. Pass `None` to skip, or a
+    /// single nonempty line up to 4096 characters. A stale or invalid reply returns false.
+    pub fn respond(&self, request: &str, text: Option<&str>) -> bool {
+        let mut replies = lock(&self.0.replies.0);
+        if replies.question.as_deref() != Some(request)
+            || self.0.is_stopped()
+            || self.0.interrupted()
+            || text.is_some_and(|s| !crate::Question::accepts(s))
+        {
+            return false;
+        }
+        replies.question = None;
+        replies.input = Some(text.map(str::to_owned));
+        self.0.replies.1.notify_all();
+        true
+    }
+
     pub fn stop(&self) {
         self.0.stop();
     }
@@ -176,6 +206,11 @@ pub(super) fn run_turn(
     let user_msg = images.prompt(&request.prompt, &request.images, model.vision)?;
     let available = tools.iter().copied().filter(|tool| model.vision || !tool.requires_vision()).collect::<Vec<_>>();
     let tools = available.as_slice();
+    let can_ask = engine.user_input && parent.is_none();
+    anyhow::ensure!(
+        !can_ask || !tools.iter().any(|t| t.name() == "ask_user"),
+        "ask_user is reserved when user input is enabled"
+    );
     if let Some(effort) = request.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         model.extra_body.insert("reasoning_effort".into(), json!(effort));
     }
@@ -193,7 +228,7 @@ pub(super) fn run_turn(
         .then(|| threads::scratch_dir(&thread_id));
     let context =
         ToolContext { workspace: &workspace, temp_dir: temp_dir.as_deref(), cancel: &shared.cancel, writer: None };
-    let mut instructions = prompt::system(request, &context, tools);
+    let mut instructions = prompt::system(request, &context, tools, can_ask);
     if let Some(project) = &guides {
         instructions.push_str(&project.text);
     }
@@ -257,7 +292,10 @@ pub(super) fn run_turn(
         progress: Progress::default(),
         unsaved: None,
     };
-    let tool_schemas = tools::openai_schemas(tools);
+    let mut tool_schemas = tools::openai_schemas(tools);
+    if can_ask && let Value::Array(schemas) = &mut tool_schemas {
+        schemas.push(super::question::schema());
+    }
     let mut window = Window {
         engine,
         thread_id: &thread_id,
@@ -426,11 +464,25 @@ pub(super) fn run_turn(
         }
         let known = calls.guides.as_ref().map_or(0, |project| project.text.len());
         batch_size = response.tool_calls.len();
+        // Calls proposed before obtaining a decision cannot act on the answer.
+        let question = can_ask.then(|| response.tool_calls.iter().position(|call| call.name == "ask_user")).flatten();
         for (ix, call) in response.tool_calls.into_iter().enumerate() {
             let parsed = serde_json::from_str::<Value>(&call.arguments);
             let key = (call.name.clone(), parsed.as_ref().map_or_else(|_| call.arguments.clone(), Value::to_string));
             let asked = Asked { call: &call, key: &key, cut_off: response.cut_off, known, step, ix };
-            let Some(Ran { mut outcome, warning, superseded }) = calls.run(asked, parsed, events) else {
+            let ran = match question {
+                Some(i) if i == ix => calls.ask(asked, parsed, events),
+                Some(_) => {
+                    events(Event::ToolCall {
+                        id: call.id.clone(),
+                        name: call.name.clone(),
+                        summary: format!("Skipped {} alongside ask_user", call.name),
+                    });
+                    Some(Ran::skipped())
+                }
+                None => calls.run(asked, parsed, events),
+            };
+            let Some(Ran { mut outcome, warning, superseded }) = ran else {
                 return Ok(());
             };
             if shared.is_stopped() {
@@ -584,6 +636,12 @@ struct Ran {
     superseded: bool,
 }
 
+impl Ran {
+    fn skipped() -> Self {
+        Self { outcome: tools::ToolOutcome::failed(threads::SUPERSEDED), warning: None, superseded: true }
+    }
+}
+
 /// What running tool calls needs across a turn.
 struct Calls<'a> {
     engine: &'a Engine,
@@ -607,6 +665,49 @@ struct Calls<'a> {
 }
 
 impl Calls<'_> {
+    fn ask(
+        &self,
+        asked: Asked<'_>,
+        parsed: serde_json::Result<Value>,
+        events: &mut (dyn FnMut(Event) + Send),
+    ) -> Option<Ran> {
+        let Asked { call, step, ix, cut_off, .. } = asked;
+        events(Event::ToolCall {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            summary: tr!("Ask user", "詢問使用者").into(),
+        });
+        if self.shared.interrupted() {
+            return Some(Ran::skipped());
+        }
+        let id = format!("wnk-harness-input-{}-{step}-{ix}", self.thread_id);
+        let question = (|| {
+            anyhow::ensure!(!cut_off, "Question was cut off. Ask a shorter question.");
+            crate::Question::parse(id, parsed?)
+        })();
+        let question = match question {
+            Ok(q) => q,
+            Err(error) => {
+                return Some(Ran {
+                    outcome: tools::ToolOutcome::failed(error.to_string()),
+                    warning: None,
+                    superseded: false,
+                });
+            }
+        };
+        lock(&self.shared.replies.0).question = Some(question.id.clone());
+        events(Event::NeedsInput(question));
+        let reply = self.shared.wait_for(Ran::skipped(), |replies| {
+            let output = match replies.input.take()? {
+                Some(text) => format!("User answer: {text}"),
+                None => "The user skipped this question. No decision was made.".to_owned(),
+            };
+            Some(Ran { outcome: tools::ToolOutcome { output, failed: false }, warning: None, superseded: false })
+        });
+        lock(&self.shared.replies.0).question = None;
+        reply
+    }
+
     /// Ask about one call and run it. `None`: the turn was stopped while it waited.
     fn run(
         &mut self,
