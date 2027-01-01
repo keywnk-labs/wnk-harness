@@ -8,6 +8,17 @@ use crate::mcp::{Config, Connection, Error, Launch, Server, Trust};
 use anyhow::{Context, ensure};
 use std::collections::BTreeMap;
 use std::io::Write;
+use std::path::PathBuf;
+
+impl Options {
+    fn mcp_dir(&self) -> PathBuf {
+        self.home().join("mcp")
+    }
+}
+
+fn source_label(project: bool) -> &'static str {
+    if project { ".mcp.json" } else { "mcp/mcp.toml" }
+}
 
 fn summary(connection: &Connection) -> String {
     let count = match connection.tools().len() {
@@ -24,7 +35,7 @@ pub(super) struct Session {
 }
 
 fn load(options: &Options) -> anyhow::Result<Config> {
-    let mut config = Config::load(&options.home().join("mcp.toml"))?;
+    let mut config = Config::load(&options.mcp_dir().join("mcp.toml"))?;
     if options.trust_project_mcp {
         config.include_project(&options.workspace().context("No workspace for project MCP")?)?;
     }
@@ -40,7 +51,7 @@ fn approve(
     if trust.allows(launch) {
         return Ok(true);
     }
-    let source = if launch.project { ".mcp.json" } else { "mcp.toml" };
+    let source = source_label(launch.project);
     let name = launch.name;
     writeln!(notes, "{}", trf!("? Start MCP server {name} ({source})", "? 啟動 MCP 伺服器 {name} ({source})"))?;
     writeln!(notes, "    {:?} {:?}", launch.program, launch.args)?;
@@ -72,7 +83,7 @@ impl Session {
             return Ok(Vec::new());
         }
         let folder = options.workspace().context("No workspace for MCP")?;
-        let trust = Trust::at(options.home().join("mcp-trust.json"));
+        let trust = Trust::at(options.mcp_dir().join("mcp-trust.json"));
         let mut plans = Vec::new();
         for (name, server) in config.servers() {
             if !only.map_or_else(|| self.enabled(name, server), |selected| name == selected) {
@@ -166,7 +177,8 @@ mod tests {
             "[providers.test]\nbase_url='http://localhost/v1'\n[[providers.test.models]]\nid='test'\n",
         )
         .unwrap();
-        fs::write(home.join("mcp.toml"), settings("modern") + "\n[servers.missing]\ncommand='wnk-does-not-exist'")
+        fs::create_dir(home.join("mcp")).unwrap();
+        fs::write(home.join("mcp/mcp.toml"), settings("modern") + "\n[servers.missing]\ncommand='wnk-does-not-exist'")
             .unwrap();
         fs::create_dir_all(home.join("skills/test")).unwrap();
         fs::write(home.join("skills/test/SKILL.md"), "---\nname: test\ndescription: demo\n---\nRead me").unwrap();
@@ -188,14 +200,17 @@ mod tests {
             assert!(tools.contains("demo__echo") && tools.contains("read_skill"), "{tools}");
         }
         assert!(home.join("closed").exists());
+        assert!(home.join("mcp/mcp-trust.json").is_file());
+        assert!(!home.join("mcp-trust.json").exists());
     }
 
     #[test]
     fn stop_during_discovery_does_not_start_a_model_request() {
         let dir = crate::test_temp::case();
         let home = dir.path();
-        fs::write(home.join("mcp.toml"), settings("silent")).unwrap();
-        let trust = Trust::at(home.join("mcp-trust.json"));
+        fs::create_dir(home.join("mcp")).unwrap();
+        fs::write(home.join("mcp/mcp.toml"), settings("silent")).unwrap();
+        let trust = Trust::at(home.join("mcp/mcp-trust.json"));
         let options = Options { home: Some(home.into()), cwd: Some(home.into()), ..Options::default() };
         load(&options).unwrap().authorize("demo", home, |l| trust.remember(l).is_ok()).unwrap();
         let keyboard = Keyboard::start(&b"/status\n/stop\nnext\n"[..]);

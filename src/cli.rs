@@ -40,7 +40,7 @@ Usage: wnk-harness [options] [prompt]
   terminal, a turn a line, in one conversation (or one prompt from a pipe).
 
 Where its files are:
-      --home <dir>       models.toml and threads/ in this folder
+      --home <dir>       models.toml, threads/, skills/, mcp/ and usage/ in this folder
                          (default: $WNK_HARNESS_HOME, else ~/.wnk-harness)
       --models <file>    the models.toml to read, wherever --home is
       --threads <dir>    the folder conversations are kept in
@@ -60,7 +60,7 @@ A turn:
       --lang <en|zh-TW>  the language of its errors and notes
 
 Instead of a turn:
-      --mcp-init         create a commented mcp.toml if missing
+      --mcp-init         create a commented mcp/mcp.toml if missing
       --mcp-list         list configured servers offline
       --mcp-test <name>  connect and list tools without invoking them
       --mcp-tools [name] show tools from one server or all enabled servers

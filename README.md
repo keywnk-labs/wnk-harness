@@ -148,8 +148,9 @@ this prompt alone. The engine itself never discovers skills for a host.
 
 ## Connect MCP tools
 
-Run `wnk-harness --mcp-init` to create a commented `mcp.toml` under the harness home.
+Run `wnk-harness --mcp-init` to create `mcp/mcp.toml` under the harness home, alongside the `skills/` directory.
 Running it again prints the path and preserves the file. No servers are configured by default.
+If you used an earlier development build, move any existing `mcp.toml` and `mcp-trust.json` into `mcp/` before initializing.
 
 ### Try a local server
 
@@ -162,7 +163,7 @@ cargo build --locked --example mcp_echo
 (Resolve-Path .\target\debug\examples\mcp_echo.exe).Path
 ```
 
-Add this entry to `.wnk-harness-dev/mcp.toml`. Replace the example path with the absolute path printed above.
+Add this entry to `.wnk-harness-dev/mcp/mcp.toml`. Replace the example path with the absolute path printed above.
 On Unix the executable is `target/debug/examples/mcp_echo`.
 
 ```toml
@@ -212,7 +213,7 @@ env = { API_KEY = "${SERVICE_KEY}" }
   Its `mcpServers` object uses the same fields. Home entries take precedence, including disabled entries.
   Review the whole file first. Project settings can start programs and send referenced environment values to remote endpoints.
 - The first local launch needs approval at a terminal, even with `--yes`. The CLI remembers the decision
-  in `mcp-trust.json` using a digest of the server, source, resolved command, arguments, directory and configured environment.
+  in `mcp/mcp-trust.json` using a digest of the server, source, resolved command, arguments, directory and configured environment.
   Delete this file to revoke remembered approvals. Keep the harness home under your control.
 - A launch approval permits the program to run under your account. Tool calls use the regular approval flow.
   `--yes` approves tool calls on connected servers. Subagents receive no MCP tools.

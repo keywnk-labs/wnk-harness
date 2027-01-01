@@ -57,8 +57,9 @@ impl Session {
         notes: &mut dyn Write,
     ) -> anyhow::Result<String> {
         if op == Operation::Init {
-            let path = options.home().join("mcp.toml");
-            std::fs::create_dir_all(options.home())?;
+            let dir = options.mcp_dir();
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join("mcp.toml");
             match std::fs::File::create_new(&path) {
                 Ok(mut file) => file.write_all(TEMPLATE.as_bytes())?,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_file() => {}
@@ -99,7 +100,7 @@ impl Session {
         for (name, server) in config.servers() {
             let state =
                 if self.enabled(name, server) { tr!("enabled", "已啟用") } else { tr!("disabled", "已停用") };
-            let source = if server.from_project() { ".mcp.json" } else { "mcp.toml" };
+            let source = super::source_label(server.from_project());
             let mut line = format!("{name} · {} · {state} · {source}", server.transport());
             if let Some(last) = self.status.get(name) {
                 line.push_str(&trf!(" · last: {last}", " · 上次：{last}"));
@@ -109,8 +110,8 @@ impl Session {
         if lines.is_empty() {
             lines.push(
                 tr!(
-                    "No MCP servers. Run --mcp-init to create mcp.toml.",
-                    "沒有 MCP 伺服器。使用 --mcp-init 建立 mcp.toml。"
+                    "No MCP servers. Run --mcp-init to create mcp/mcp.toml.",
+                    "沒有 MCP 伺服器。使用 --mcp-init 建立 mcp/mcp.toml。"
                 )
                 .into(),
             );
@@ -138,19 +139,23 @@ mod tests {
             let code = run(command, &mut &b""[..], &mut out, &mut notes).unwrap();
             (code, String::from_utf8(out).unwrap(), String::from_utf8(notes).unwrap())
         };
-        assert_eq!(run_cmd(&["--mcp-init"]).0, 0);
+        let (code, out, _) = run_cmd(&["--mcp-init"]);
+        assert_eq!(code, 0);
+        let config = path.join("mcp").join("mcp.toml");
+        assert_eq!(out.trim(), config.to_str().unwrap());
+        assert!(!path.join("mcp.toml").exists());
         assert!(run_cmd(&["--mcp-list"]).1.contains("No MCP servers"));
-        let config = path.join("mcp.toml");
         fs::write(&config, settings("modern")).unwrap();
         assert_eq!(run_cmd(&["--mcp-init"]).0, 0);
         assert_eq!(fs::read_to_string(config).unwrap(), settings("modern"));
-        assert!(run_cmd(&["--mcp-list"]).1.contains("demo"));
+        let list = run_cmd(&["--mcp-list"]).1;
+        assert!(list.contains("demo") && list.contains("mcp/mcp.toml"));
         assert_eq!(run_cmd(&["--yes", "--mcp-test", "demo"]).0, 1);
         assert!(!path.join("trace").exists());
         let opts = Options { home: Some(path.into()), cwd: Some(path.into()), ..Options::default() };
         load(&opts)
             .unwrap()
-            .authorize("demo", path, |l| Trust::at(path.join("mcp-trust.json")).remember(l).is_ok())
+            .authorize("demo", path, |l| Trust::at(path.join("mcp/mcp-trust.json")).remember(l).is_ok())
             .unwrap();
         for args in [&["--mcp-test", "demo"][..], &["--mcp-tools", "demo"], &["--mcp-tools"]] {
             let (code, out, notes) = run_cmd(args);
@@ -185,6 +190,7 @@ mod tests {
         assert!(run("reload").contains("disabled"));
         assert!(run("enable example").contains("enabled"));
         assert!(run("list").contains(".mcp.json"));
+        assert!(!path.join("mcp").exists());
         assert!(!path.join("mcp.toml").exists());
         assert!(Operation::interactive("test").is_err());
     }
