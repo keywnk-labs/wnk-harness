@@ -260,7 +260,7 @@ env = { API_KEY = "${SERVICE_KEY}" }
   `--yes` approves tool calls on connected servers. Subagents receive no MCP tools.
 - Tool descriptions, schemas and results go to the model. Treat them as untrusted input. The transcript includes tool results.
   A vision model can also receive one PNG, JPEG, GIF or WebP per successful result.
-  The MIME type must match the signature. The engine applies the turn's image budget and keeps
+  Its first bytes say which of these it is, whatever type the server names. The engine applies the turn's image budget and keeps
   bytes out of history. Text-only runs retain the text and image marker. External changes have no harness rollback.
 
 ### Sign in to an HTTP server

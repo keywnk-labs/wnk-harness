@@ -504,6 +504,5 @@ async fn invoke(
     }
     // As much as a command may say, and its end as well as its beginning: that is where a result or a failure is.
     let output = truncate_head_tail(&secrets.clean(&parts.join("\n")), OUTPUT_CHAR_CAP);
-    let failed = result.is_error.unwrap_or(false);
-    Ok((ToolOutcome { output, failed }, if failed { None } else { image.0 }))
+    Ok((ToolOutcome { output, failed: result.is_error.unwrap_or(false) }, image.0))
 }

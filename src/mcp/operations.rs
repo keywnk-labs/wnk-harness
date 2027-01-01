@@ -114,11 +114,12 @@ pub(super) struct Image(pub Option<Vec<u8>>);
 impl Image {
     pub fn take_block(&mut self, mime: &str, encoded: &str) -> &'static str {
         use base64::prelude::{BASE64_STANDARD, Engine as _};
+        // What the server calls a picture is one when its first bytes say so. They also say
+        // which kind it is: the model is told the kind by them, and not by the server.
         if self.0.is_none()
             && mime.starts_with("image/")
-            && encoded.len() <= super::MESSAGE_BYTES
             && let Ok(bytes) = BASE64_STANDARD.decode(encoded)
-            && crate::llm::images::mime_type(&bytes).ok() == Some(mime)
+            && crate::llm::images::mime_type(&bytes).is_ok()
         {
             self.0 = Some(bytes);
             "[MCP image]"

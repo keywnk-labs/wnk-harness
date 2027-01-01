@@ -192,6 +192,7 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
             json!({"resultType":"complete","content":[{"type":"text","text":status}]})
         }
         "tools/call" if mode == "images" => json!({"content":[
+            {"type":"image","mimeType":"image/png","data":"c2VjcmV0"},
             {"type":"image","mimeType":"image/gif","data":"iVBORw0KGgo="},
             {"type":"image","mimeType":"image/png","data":"invalid!"},
             {"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="},
@@ -600,12 +601,14 @@ fn prompts_keep_roles_in_tool_data_and_validate_arguments() {
 }
 
 #[test]
-fn image_bytes_are_separate_from_text_and_mime_is_checked() {
+fn image_bytes_are_separate_from_text_and_their_signature_says_what_they_are() {
     let dir = crate::test_temp::case();
     let conn = open(&settings("images"), dir.path()).unwrap();
     let (out, bytes) = conn.call_with_image("echo", &json!({}), &Cancel::new()).unwrap();
+    // The first is no picture, whatever the server calls it. The second is one, under a wrong name.
     assert_eq!(bytes.unwrap(), b"\x89PNG\r\n\x1a\n");
-    assert_eq!(out.output.matches("omitted").count(), 2);
+    assert_eq!(out.output.matches("omitted").count(), 3);
+    assert_eq!(out.output.matches("[MCP image]").count(), 1);
     assert!(out.output.contains("diagram") && !out.output.contains("iVBOR"));
     assert!(!conn.call("echo", &json!({}), &Cancel::new()).unwrap().output.contains("iVBOR"));
 }
