@@ -43,8 +43,17 @@ const UI_OUTPUT_MAX: usize = 4_000;
 pub(crate) struct Shared {
     pub(super) cancel: Cancel,
     // None closes the handle atomically with the final check for more input.
-    steering: Mutex<Option<Vec<(String, String)>>>,
-    replies: (Mutex<Replies>, Condvar),
+    steering: Mutex<Option<Vec<Input>>>,
+    replies: Mutex<Replies>,
+    /// Told when a reply or new input came, or the turn was stopped.
+    changed: Condvar,
+}
+
+/// What the user added while the turn ran.
+struct Input {
+    /// What the host calls it, to be told when the model has it ([`Event::Steered`]).
+    request: String,
+    text: String,
 }
 
 #[derive(Default)]
@@ -52,7 +61,17 @@ struct Replies {
     approvals: HashMap<String, bool>,
     // Only the parent asks questions. Reserve the id before emitting the event.
     question: Option<String>,
-    input: Option<Option<String>>,
+    /// What the user said to that question, until the turn takes it.
+    answer: Option<Answer>,
+}
+
+/// What came of a question to the user.
+enum Answer {
+    Said(String),
+    /// The user chose to give none.
+    Skipped,
+    /// New input from the user took its place. A wait ends with this: it is never kept.
+    Superseded,
 }
 
 /// What a call that waited for the host may do.
@@ -69,7 +88,8 @@ impl Shared {
         Self {
             cancel: Cancel::new(),
             steering: Mutex::new(Some(Vec::new())),
-            replies: (Mutex::new(Replies::default()), Condvar::new()),
+            replies: Mutex::default(),
+            changed: Condvar::new(),
         }
     }
 
@@ -81,7 +101,7 @@ impl Shared {
         lock(&self.steering).as_ref().is_some_and(|input| !input.is_empty())
     }
 
-    fn take_input(&self, finishing: bool) -> Vec<(String, String)> {
+    fn take_input(&self, finishing: bool) -> Vec<Input> {
         let mut input = lock(&self.steering);
         let pending = input.take().unwrap_or_default();
         if !finishing || !pending.is_empty() {
@@ -95,8 +115,8 @@ impl Shared {
     }
 
     pub(super) fn answer(&self, request: &str, allow: bool) {
-        lock(&self.replies.0).approvals.insert(request.to_string(), allow);
-        self.replies.1.notify_all();
+        lock(&self.replies).approvals.insert(request.to_string(), allow);
+        self.changed.notify_all();
     }
 
     pub(super) fn stop(&self) {
@@ -107,8 +127,8 @@ impl Shared {
     /// Have a waiting turn look again at what changed.
     fn wake(&self) {
         // Held, so that it cannot come between a waiting turn's look and its wait, and be missed.
-        let _replies = lock(&self.replies.0);
-        self.replies.1.notify_all();
+        let _replies = lock(&self.replies);
+        self.changed.notify_all();
     }
 
     /// Block until the host (or the user) answers `request`, new input takes its place,
@@ -120,7 +140,7 @@ impl Shared {
     }
 
     fn wait_for<T>(&self, superseded: T, take: impl Fn(&mut Replies) -> Option<T>) -> Option<T> {
-        let mut guard = lock(&self.replies.0);
+        let mut guard = lock(&self.replies);
         loop {
             if self.is_stopped() {
                 return None;
@@ -132,7 +152,7 @@ impl Shared {
             if answer.is_some() {
                 return answer;
             }
-            guard = self.replies.1.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = self.changed.wait(guard).unwrap_or_else(|poisoned| poisoned.into_inner());
         }
     }
 }
@@ -152,7 +172,7 @@ impl TurnHandle {
             if self.0.is_stopped() || text.trim().is_empty() {
                 return false;
             }
-            input.push((request.into(), text.into()));
+            input.push(Input { request: request.into(), text: text.into() });
         }
         self.0.wake();
         true
@@ -166,7 +186,7 @@ impl TurnHandle {
     /// Reply to the current [`Event::NeedsInput`] with what the user said. Pass `None` to skip.
     /// A reply to a different question, to a turn that no longer waits, or without text returns false.
     pub fn respond(&self, request: &str, text: Option<&str>) -> bool {
-        let mut replies = lock(&self.0.replies.0);
+        let mut replies = lock(&self.0.replies);
         if replies.question.as_deref() != Some(request)
             || self.0.is_stopped()
             || self.0.interrupted()
@@ -175,8 +195,8 @@ impl TurnHandle {
             return false;
         }
         replies.question = None;
-        replies.input = Some(text.map(str::to_owned));
-        self.0.replies.1.notify_all();
+        replies.answer = Some(text.map_or(Answer::Skipped, |said| Answer::Said(said.to_owned())));
+        self.0.changed.notify_all();
         true
     }
 
@@ -481,7 +501,10 @@ pub(super) fn run_turn(
         let question = can_ask.then(|| response.tool_calls.iter().position(|call| call.name == "ask_user")).flatten();
         for (ix, call) in response.tool_calls.into_iter().enumerate() {
             let parsed = serde_json::from_str::<Value>(&call.arguments);
-            let key = (call.name.clone(), parsed.as_ref().map_or_else(|_| call.arguments.clone(), Value::to_string));
+            let key = CallKey {
+                name: call.name.clone(),
+                arguments: parsed.as_ref().map_or_else(|_| call.arguments.clone(), Value::to_string),
+            };
             let asked = Asked { call: &call, key: &key, cut_off: response.cut_off, known, step, ix };
             let ran = match question {
                 Some(i) if i == ix => calls.ask(asked, parsed, events),
@@ -580,13 +603,8 @@ fn apart(piece: &str, said_earlier: bool) -> String {
 
 /// Keep `notice` in the transcript with the `input` of the user that it holds, if any, and confirm that
 /// input. Returns the notice as the model is sent it.
-fn steered(
-    writer: &threads::Writer,
-    mut notice: Value,
-    input: Vec<(String, String)>,
-    events: Emit<'_>,
-) -> anyhow::Result<Value> {
-    let (requests, texts): (Vec<_>, Vec<_>) = input.into_iter().unzip();
+fn steered(writer: &threads::Writer, mut notice: Value, input: Vec<Input>, events: Emit<'_>) -> anyhow::Result<Value> {
+    let (requests, texts): (Vec<_>, Vec<_>) = input.into_iter().map(|input| (input.request, input.text)).unzip();
     if !texts.is_empty() {
         notice[threads::INPUT] = json!(texts);
     }
@@ -596,10 +614,10 @@ fn steered(
     Ok(notice)
 }
 
-fn guidance(input: &[(String, String)]) -> String {
+fn guidance(input: &[Input]) -> String {
     input
         .iter()
-        .map(|(_, text)| format!("Additional input from the user for this turn:\n{text}"))
+        .map(|input| format!("Additional input from the user for this turn:\n{}", input.text))
         .collect::<Vec<_>>()
         .join("\n\n")
 }
@@ -622,7 +640,12 @@ pub(crate) fn report_usage(
     reply.tokens.total
 }
 
-type CallKey = (String, String);
+/// A call as the model wrote it. The same tool with the same arguments is the same call again.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct CallKey {
+    name: String,
+    arguments: String,
+}
 
 /// One tool call of an answer, and where it stands in the turn.
 struct Asked<'a> {
@@ -706,17 +729,16 @@ impl Calls<'_> {
             Ok(q) => q,
             Err(error) => return Some(Ran::failed(error.to_string())),
         };
-        lock(&self.shared.replies.0).question = Some(question.id.clone());
+        lock(&self.shared.replies).question = Some(question.id.clone());
         events(Event::NeedsInput(question));
-        let reply = self.shared.wait_for(Ran::skipped(threads::SUPERSEDED), |replies| {
-            let output = match replies.input.take()? {
-                Some(text) => format!("User answer: {text}"),
-                None => "The user skipped this question. No decision was made.".to_owned(),
-            };
-            Some(Ran { outcome: tools::ToolOutcome { output, failed: false }, warning: None, skipped: false })
-        });
-        lock(&self.shared.replies.0).question = None;
-        reply
+        let answer = self.shared.wait_for(Answer::Superseded, |replies| replies.answer.take());
+        lock(&self.shared.replies).question = None;
+        let output = match answer? {
+            Answer::Said(text) => format!("User answer: {text}"),
+            Answer::Skipped => "The user skipped this question. No decision was made.".to_owned(),
+            Answer::Superseded => return Some(Ran::skipped(threads::SUPERSEDED)),
+        };
+        Some(Ran { outcome: tools::ToolOutcome { output, failed: false }, warning: None, skipped: false })
     }
 
     /// Ask about one call and run it. `None`: the turn was stopped while it waited.
@@ -840,11 +862,14 @@ impl Calls<'_> {
                     }
                     round += 1;
                     let id = format!("wnk-tool-input-{thread_id}-{step}-{ix}-{round}");
-                    lock(&self.shared.replies.0).question = Some(id.clone());
+                    lock(&self.shared.replies).question = Some(id.clone());
                     events(Event::NeedsInput(crate::Question { id, question, options }));
-                    let reply = self.shared.wait_for(None, |r| r.input.take()).flatten();
-                    lock(&self.shared.replies.0).question = None;
-                    reply
+                    let answer = self.shared.wait_for(Answer::Superseded, |replies| replies.answer.take());
+                    lock(&self.shared.replies).question = None;
+                    match answer {
+                        Some(Answer::Said(text)) => Some(text),
+                        _ => None,
+                    }
                 }
             };
             let (outcome, image) = tool.execute_with(&args, &context, &mut host);
@@ -872,7 +897,7 @@ impl Calls<'_> {
         {
             self.reads.push((ix, path.clone()));
         } else if tool.stable_result() {
-            self.progress.inspect(&key.0, &key.1, &result);
+            self.progress.inspect(&key.name, &key.arguments, &result);
         } else {
             self.progress.record(&call.name, &args, &plan.action, &result);
         }
@@ -1008,7 +1033,7 @@ impl Failures {
             *self = Self::default();
             return false;
         }
-        let error = if key.0 == "shell" { tools::shell::without_duration(&outcome.output) } else { &outcome.output };
+        let error = if key.name == "shell" { tools::shell::without_duration(&outcome.output) } else { &outcome.output };
         if self.last.as_ref().is_some_and(|(call, why)| *call == key && why == error) {
             self.count += 1;
         } else {
