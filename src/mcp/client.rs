@@ -265,6 +265,7 @@ async fn serve(
     mut closing: watch::Receiver<bool>,
     _alive: mpsc::Sender<Infallible>,
 ) {
+    let mut subscriptions = tokio::task::JoinSet::new();
     let mut active = None;
     let discover = async {
         // The time to connect begins when its turn to start comes.
@@ -273,7 +274,7 @@ async fn serve(
             let service = active.insert(plan.negotiate().await?);
             let config = service.response_cache_config().await.with_serve_stale_on_error(false);
             service.set_response_cache_config(config).await;
-            discover_tools(service, &plan).await
+            discover_tools(service, &plan, &mut subscriptions).await
         };
         tokio::time::timeout(Duration::from_secs(plan.server.connect_timeout), found)
             .await
@@ -305,7 +306,7 @@ async fn serve(
                         biased;
                         _=closing.changed()=>{let _=reply.send(Err(Error::Stopped));break;}
                         _=stopped(&cancel)=>Err(Error::Stopped),
-                        result=tokio::time::timeout(Duration::from_secs(plan.server.connect_timeout),discover_tools(&service,&plan))=>result.unwrap_or(Err(Error::Timeout)),
+                        result=tokio::time::timeout(Duration::from_secs(plan.server.connect_timeout),discover_tools(&service,&plan,&mut subscriptions))=>result.unwrap_or(Err(Error::Timeout)),
                     };
                     open = result.is_ok() && !service.is_transport_closed();
                     if !open {
@@ -344,6 +345,7 @@ async fn serve(
                 }
             }
         }
+        subscriptions.shutdown().await;
         // How long a server at an address has to end its session. A program has less: see `Pipes::close`.
         let _ = service.close_with_timeout(Duration::from_secs(2)).await;
     }
@@ -352,7 +354,44 @@ async fn serve(
     tokio::task::yield_now().await;
 }
 
-async fn discover_tools(service: &Service, plan: &Authorized) -> Discovery {
+// The SDK invalidates the appropriate cached pages before routing each notification.
+// Modern peers deliver these through a subscription. Legacy peers send them directly.
+async fn listen(service: &Service, plan: &Authorized, subscriptions: &mut tokio::task::JoinSet<()>) {
+    use rmcp::model::SubscriptionFilter;
+    let Some(info) = service.peer_info() else { return };
+    if info.protocol_version != ProtocolVersion::V_2026_07_28 {
+        return;
+    }
+    while subscriptions.try_join_next().is_some() {}
+    if !subscriptions.is_empty() {
+        return;
+    }
+    let caps = &info.capabilities;
+    let mut filter = SubscriptionFilter::new();
+    filter.tools_list_changed = caps.tools.as_ref().and_then(|t| t.list_changed).filter(|v| *v);
+    filter.prompts_list_changed = caps.prompts.as_ref().and_then(|t| t.list_changed).filter(|v| *v);
+    filter.resources_list_changed = caps.resources.as_ref().and_then(|t| t.list_changed).filter(|v| *v);
+    if filter == SubscriptionFilter::default() {
+        return;
+    }
+    // Failure to acknowledge an optional subscription leaves ordinary discovery available.
+    let budget = Duration::from_millis(plan.server.connect_timeout.saturating_mul(250).min(2000));
+    if let Ok(Ok(mut stream)) = tokio::time::timeout(budget, service.listen(filter)).await {
+        let peer = service.peer().clone();
+        subscriptions.spawn(async move {
+            while let Ok(Some(_)) = stream.next().await {}
+            // The server may have changed while the stream was down.
+            peer.clear_response_cache().await;
+        });
+    }
+}
+
+async fn discover_tools(
+    service: &Service,
+    plan: &Authorized,
+    subscriptions: &mut tokio::task::JoinSet<()>,
+) -> Discovery {
+    listen(service, plan, subscriptions).await;
     let info = service.peer_info().ok_or_else(|| Error::Handshake("the server said nothing of itself".into()))?;
     if !ProtocolVersion::KNOWN_VERSIONS.contains(&info.protocol_version) {
         return Err(Error::Version);

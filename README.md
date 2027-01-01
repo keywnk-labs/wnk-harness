@@ -345,6 +345,10 @@ according to `ttlMs` and `cacheScope`. A zero or missing TTL causes another look
 Both private and public entries stay within the connection, including cached resource and prompt lists.
 Expired entries are discarded on failure. A Rust host can call `Connection::refreshed` to get a
 new snapshot while an existing turn keeps its own tool names and schemas.
+On modern servers that advertise list changes, the client opens a `subscriptions/listen`
+stream for tools, resources and prompts. Legacy servers send changes directly. A notification
+invalidates the corresponding pages before their TTL expires. New tool definitions appear
+on the next turn. If a subscription is unavailable, ordinary TTL checks still apply.
 It ends every server when it exits.
 Use `/stop` during discovery, approval or a call. Check remote state before retrying a timed-out operation.
 Only an explicit MCP `input_required` result continues the same request with its state and replies.

@@ -47,6 +47,9 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
         "server/discover" if mode == "incompatible" => {
             json!({"resultType":"complete","supportedVersions":["2099-12-31"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"})
         }
+        "server/discover" if mode == "changes" => {
+            json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true}},"ttlMs":60000,"cacheScope":"private"})
+        }
         "server/discover" if mode == "legacy" => {
             return Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"unsupported"}}));
         }
@@ -70,6 +73,10 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
         }
         "initialize" => {
             json!({"serverInfo":{"name":"fixture","version":"1"},"protocolVersion":"2025-11-25","capabilities":{"tools":{}}})
+        }
+        "tools/list" if mode == "changes" => {
+            let name = if Path::new("changed").exists() { "next" } else { "echo" };
+            json!({"tools":[{"name":name,"inputSchema":{"type":"object"}}],"ttlMs":60000,"cacheScope":"private"})
         }
         "tools/list" if matches!(mode, "fresh" | "stale") => {
             json!({"tools":[{"name":"echo","inputSchema":{"type":"object"}}],"ttlMs":if mode=="fresh"{60000}else{0},"cacheScope":"private"})
@@ -134,11 +141,27 @@ fn stdio_fixture() {
     guard.lock().unwrap();
     assert!(std::env::var_os("WNK_HARNESS_DEV_API_KEY").is_none());
     println!();
+    let mut subscription = Value::Null;
     for line in std::io::stdin().lock().lines() {
         let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
         let mut log = std::fs::OpenOptions::new().create(true).append(true).open("trace").unwrap();
         writeln!(log, "{}", req["method"]).unwrap();
         drop(log);
+        if req["method"] == "subscriptions/listen" {
+            subscription = json!({"io.modelcontextprotocol/subscriptionId":req["id"]});
+            println!(
+                "{}",
+                json!({"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":subscription,"notifications":req["params"]["notifications"]}})
+            );
+            continue;
+        }
+        if mode == "changes" && req["method"] == "tools/call" {
+            std::fs::write("changed", "yes").unwrap();
+            println!(
+                "{}",
+                json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":subscription}})
+            );
+        }
         if mode == "disconnect" && req["method"] == "tools/call" {
             return;
         }
@@ -564,4 +587,19 @@ fn catalog_ttl_is_scoped_to_one_connection_and_refresh_preserves_the_program() {
         drop(open(&settings(mode), dir.path()).unwrap());
         assert_eq!(trace().matches("tools/list").count(), requests + 1);
     }
+}
+
+#[test]
+fn list_change_invalidates_a_fresh_page_at_the_next_turn() {
+    let dir = crate::test_temp::case();
+    let first = open(&settings("changes"), dir.path()).unwrap();
+    let cancel = Cancel::new();
+    first.call("echo", &json!({}), &cancel).unwrap();
+    let next = first.refreshed(&cancel).unwrap();
+    assert_eq!(first.tools()[0].name, "echo");
+    assert_eq!(next.tools()[0].name, "next");
+    assert!(matches!(next.call("echo", &json!({}), &cancel), Err(Error::Forbidden)));
+    let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+    assert_eq!(trace.matches("subscriptions/listen").count(), 1);
+    assert_eq!(trace.matches("tools/list").count(), 2);
 }
