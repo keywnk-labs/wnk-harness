@@ -91,7 +91,7 @@ the CLI shows the unconfirmed text for review. A pipe is still read as one promp
 ### Answer a question
 
 In an interactive terminal the model can call `ask_user` to clarify a decision. Type a
-choice number or your own answer. Use `/answer 2` for a literal number, or press Enter
+choice number or your own answer. Use `/answer 2` for a literal number or for text that begins with `/`, or press Enter
 to skip. `/status`, `/steer` and `/stop` still work. The answer goes to the model and
 the transcript, so keep secrets out of it. It grants no tool permission. Even with
 `--yes`, the CLI waits for your reply. Other calls in a batch containing a question are

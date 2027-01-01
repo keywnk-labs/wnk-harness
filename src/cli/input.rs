@@ -284,8 +284,8 @@ impl<'a> Steering<'a> {
             }
             let text = if let Some(literal) = text.strip_prefix("/answer ") {
                 literal.trim()
-            } else if matches!(text.split_whitespace().next(), Some("/steer" | "/stop" | "/exit" | "/quit" | "/status"))
-            {
+            } else if text.starts_with('/') {
+                // A command of the turn: which one is told where every line of a turn is read.
                 return Entry::Command;
             } else if !ask.options.is_empty()
                 && let Ok(number) = text.parse::<usize>()
@@ -461,6 +461,7 @@ mod tests {
             ("2", "User answer: 二"),
             ("custom", "User answer: custom"),
             ("/answer 3", "User answer: 3"),
+            ("/answer /tmp", "User answer: /tmp"),
             ("", "skipped"),
             ("yes", "User answer: yes"),
         ] {

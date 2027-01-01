@@ -112,7 +112,7 @@ In a conversation:
 During a turn:
   /steer <text>         add instructions to this turn (or type a plain line)
   /status               show elapsed time and pending instructions
-  /answer <text>        give a literal answer to an active question
+  /answer <text>        answer a question with exactly this text (a number, or text that begins with /)
   /stop                 cancel the turn and return to the prompt
 ";
 
