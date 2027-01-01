@@ -28,6 +28,7 @@ pub mod lang;
 
 pub mod cli;
 pub mod llm;
+pub mod mcp;
 pub mod skills;
 #[cfg(test)]
 mod test_temp;
