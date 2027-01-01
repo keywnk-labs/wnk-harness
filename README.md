@@ -276,6 +276,10 @@ settings source. Discovery checks expiry on each turn and refreshes when possibl
 `/mcp logout docs` closes the connection and forgets local credentials.
 To revoke a grant, use the provider's account settings.
 
+A Rust host signs in with `mcp::oauth::Login`: `start` it for an allowed server, show its `url`,
+and `finish` it to get the credentials. `Credentials::authorize` adds the token to the plan of
+each later connection. Each of these waits as `connect` does and takes the `Cancel` of the host.
+
 ### Read server content
 
 When a server advertises resources, the model can use `demo__resources_list`,

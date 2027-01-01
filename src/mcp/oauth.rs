@@ -39,11 +39,16 @@ fn failed(step: &'static str, why: impl std::fmt::Display, secrets: &Secrets) ->
     Error::OAuth { step, reason: super::reason(why, secrets) }
 }
 
-pub(crate) fn wait<T>(
-    cancel: &Cancel,
-    seconds: u64,
-    future: impl Future<Output = Result<T, Error>>,
-) -> Result<T, Error> {
+/// How long the client may take to find the issuer and to register with it.
+const START_SECONDS: u64 = 45;
+/// How long the user has in the browser.
+const SIGN_IN_SECONDS: u64 = 300;
+/// How long a token may take to be renewed.
+const TOKEN_SECONDS: u64 = 30;
+
+/// Run a step on the thread of the connections until it is done, stopped or late. The caller
+/// waits here, as it does for a connection: a host needs no runtime of its own.
+fn wait<T>(cancel: &Cancel, seconds: u64, future: impl Future<Output = Result<T, Error>>) -> Result<T, Error> {
     client::worker()?.block_on(async {
         tokio::select! {
             biased;
@@ -55,7 +60,11 @@ pub(crate) fn wait<T>(
 
 impl Login {
     /// Discover resource and issuer metadata. Use a public client ID or dynamic registration.
-    pub async fn start(plan: &Authorized, client_id: Option<&str>) -> Result<Self, Error> {
+    pub fn start(plan: &Authorized, client_id: Option<&str>, cancel: &Cancel) -> Result<Self, Error> {
+        wait(cancel, START_SECONDS, Self::prepare(plan, client_id))
+    }
+
+    async fn prepare(plan: &Authorized, client_id: Option<&str>) -> Result<Self, Error> {
         let endpoint = endpoint(plan)?.to_owned();
         super::http::install_tls();
         let secrets = plan.secrets.clone();
@@ -83,8 +92,13 @@ impl Login {
         self.session.get_authorization_url()
     }
 
-    /// Check the callback, state and issuer before exchanging the code once.
-    pub async fn finish(mut self) -> Result<Credentials, Error> {
+    /// Wait for the user to sign in at [Self::url]. Check the callback, state and issuer before
+    /// exchanging the code once.
+    pub fn finish(self, cancel: &Cancel) -> Result<Credentials, Error> {
+        wait(cancel, SIGN_IN_SECONDS, self.receive())
+    }
+
+    async fn receive(mut self) -> Result<Credentials, Error> {
         let state = Url::parse(self.url()).ok().and_then(|u| param(&u, "state"));
         let state = state.ok_or_else(|| failed("state setup", "the link holds no state", &self.secrets))?;
         loop {
@@ -137,11 +151,12 @@ fn callback(line: &str, redirect: &str, state: &str) -> Option<Url> {
 
 impl Credentials {
     /// Recheck the endpoint before adding a bearer token. Refresh expired tokens through the SDK.
-    pub async fn authorize(&self, plan: &mut Authorized) -> Result<(), Error> {
+    pub fn authorize(&self, plan: &mut Authorized, cancel: &Cancel) -> Result<(), Error> {
         if endpoint(plan)? != self.endpoint || plan.server.from_project() != self.project {
             return Err(Error::Auth);
         }
-        let token = self.manager.get_access_token().await.map_err(|_| Error::Auth)?;
+        let renewed = async { self.manager.get_access_token().await.map_err(|_| Error::Auth) };
+        let token = wait(cancel, TOKEN_SECONDS, renewed)?;
         plan.variables.insert("Authorization".into(), format!("Bearer {token}"));
         plan.secrets.credential(token);
         Ok(())
@@ -168,22 +183,23 @@ mod tests {
         assert_eq!(param(&url, "code").as_deref(), Some("token"));
     }
 
-    #[tokio::test]
-    async fn loopback_flow_uses_pkce_and_binds_credentials_to_one_resource() {
+    #[test]
+    fn loopback_flow_uses_pkce_and_binds_credentials_to_one_resource() {
         use crate::mcp::Config;
-        let issuer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        use std::io::{BufRead, BufReader, Read, Write};
+        let issuer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", issuer.local_addr().unwrap());
         let base = origin.clone();
-        let mock = tokio::spawn(async move {
+        let mock = std::thread::spawn(move || {
             loop {
-                let (mut socket, _) = issuer.accept().await.unwrap();
+                let (mut socket, _) = issuer.accept().unwrap();
                 let mut input = BufReader::new(&mut socket);
                 let mut request = String::new();
-                input.read_line(&mut request).await.unwrap();
+                input.read_line(&mut request).unwrap();
                 let mut size = 0;
                 loop {
                     let mut line = String::new();
-                    input.read_line(&mut line).await.unwrap();
+                    input.read_line(&mut line).unwrap();
                     if line.trim().is_empty() {
                         break;
                     }
@@ -192,7 +208,7 @@ mod tests {
                     }
                 }
                 let mut body = vec![0; size];
-                input.read_exact(&mut body).await.unwrap();
+                input.read_exact(&mut body).unwrap();
                 let token = request.starts_with("POST /token ");
                 let (code, data) = if token {
                     assert!(String::from_utf8(body).unwrap().contains("code_verifier="));
@@ -211,7 +227,7 @@ mod tests {
                     "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}",
                     data.to_string().len()
                 );
-                socket.write_all(reply.as_bytes()).await.unwrap();
+                socket.write_all(reply.as_bytes()).unwrap();
                 if token {
                     break;
                 }
@@ -225,8 +241,10 @@ mod tests {
                 .unwrap()
                 .allow()
         };
+        // A host has no runtime of its own: each step is an ordinary call that can be stopped.
+        let cancel = Cancel::new();
         let mut server = plan("mcp");
-        let login = Login::start(&server, Some("test-client")).await.unwrap();
+        let login = Login::start(&server, Some("test-client"), &cancel).unwrap();
         let auth = Url::parse(login.url()).unwrap();
         assert_eq!(param(&auth, "code_challenge_method").as_deref(), Some("S256"));
         let mut redirect = Url::parse(&param(&auth, "redirect_uri").unwrap()).unwrap();
@@ -235,14 +253,20 @@ mod tests {
             .append_pair("code", "test")
             .append_pair("state", &param(&auth, "state").unwrap())
             .append_pair("iss", &origin);
-        let browser = async { reqwest::get(redirect).await.unwrap().status() };
-        let (result, status) = tokio::join!(login.finish(), browser);
-        let session = result.unwrap();
-        assert!(status.is_success());
-        session.authorize(&mut server).await.unwrap();
+        let browser = std::thread::spawn(move || {
+            let mut socket = std::net::TcpStream::connect(redirect.socket_addrs(|| None).unwrap()[0]).unwrap();
+            let target = format!("{}?{}", redirect.path(), redirect.query().unwrap());
+            write!(socket, "GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+            let mut answer = String::new();
+            socket.read_to_string(&mut answer).unwrap();
+            answer
+        });
+        let session = login.finish(&cancel).unwrap();
+        assert!(browser.join().unwrap().starts_with("HTTP/1.1 200 OK"));
+        session.authorize(&mut server, &cancel).unwrap();
         assert_eq!(server.variables["Authorization"], "Bearer opaque-example");
         assert!(!server.secrets.clean("opaque-example").contains("opaque-example"));
-        assert!(session.authorize(&mut plan("other")).await.is_err());
-        mock.await.unwrap();
+        assert!(session.authorize(&mut plan("other"), &cancel).is_err());
+        mock.join().unwrap();
     }
 }

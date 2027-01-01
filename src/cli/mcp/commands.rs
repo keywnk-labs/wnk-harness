@@ -97,8 +97,7 @@ impl Session {
                 ensure!(super::approve(&pending.launch(), &mut trust, input, notes)?, "MCP launch was not approved");
             }
             let plan = pending.allow();
-            let login =
-                input.wait(notes, |cancel| oauth::wait(cancel, 45, oauth::Login::start(&plan, id.as_deref())))??;
+            let login = input.wait(notes, |cancel| oauth::Login::start(&plan, id.as_deref(), cancel))??;
             writeln!(
                 notes,
                 "{}\n{}",
@@ -106,7 +105,7 @@ impl Session {
                 login.url()
             )?;
             notes.flush()?;
-            let credentials = input.wait(notes, move |cancel| oauth::wait(cancel, 300, login.finish()))??;
+            let credentials = input.wait(notes, move |cancel| login.finish(cancel))??;
             self.credentials.insert(name.clone(), credentials);
             self.status.remove(name);
             if let Some(connection) = self.live.remove(name) {

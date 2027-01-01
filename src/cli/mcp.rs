@@ -140,9 +140,7 @@ impl Session {
                 true => {
                     let mut plan = pending.allow();
                     if let Some(credentials) = self.credentials.get(name)
-                        && let Err(error) = input.wait(notes, |cancel| {
-                            crate::mcp::oauth::wait(cancel, 30, credentials.authorize(&mut plan))
-                        })?
+                        && let Err(error) = input.wait(notes, |cancel| credentials.authorize(&mut plan, cancel))?
                     {
                         self.report(name, error, only, notes)?;
                         continue;
