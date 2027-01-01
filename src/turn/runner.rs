@@ -207,8 +207,15 @@ pub(super) fn run_turn(
     // Validation must precede creating or repairing the transcript and announcing Started.
     let mut images = images::Images::default();
     let user_msg = images.prompt(&request.prompt, &request.images, model.vision)?;
-    let available = tools.iter().copied().filter(|tool| model.vision || !tool.requires_vision()).collect::<Vec<_>>();
+    let mut available =
+        tools.iter().copied().filter(|tool| model.vision || !tool.requires_vision()).collect::<Vec<_>>();
+    let search = crate::mcp::Search::new(engine.tool_search, &available, model.context_window)?;
+    if let Some(search) = &search {
+        available.retain(|t| t.deferred_schema().is_none());
+        available.push(search);
+    }
     let tools = available.as_slice();
+    let permanent = tools.len();
     let can_ask = engine.user_input && parent.is_none();
     anyhow::ensure!(
         !can_ask || !tools.iter().any(|t| t.name() == "ask_user"),
@@ -279,9 +286,17 @@ pub(super) fn run_turn(
         };
         *text = json!(format!("{}\n\n{}", request.prompt_context, request.prompt));
     }
+    let schemas = |tools: &[&dyn AgentTool]| {
+        let mut schemas = tools::openai_schemas(tools);
+        if can_ask && let Value::Array(list) = &mut schemas {
+            list.push(super::question::schema());
+        }
+        schemas
+    };
+    let mut tool_schemas = schemas(tools);
     let mut calls = Calls {
         engine,
-        tools,
+        tools: available,
         shared,
         thread_id: &thread_id,
         context,
@@ -295,10 +310,6 @@ pub(super) fn run_turn(
         progress: Progress::default(),
         unsaved: None,
     };
-    let mut tool_schemas = tools::openai_schemas(tools);
-    if can_ask && let Value::Array(schemas) = &mut tool_schemas {
-        schemas.push(super::question::schema());
-    }
     let mut window = Window {
         engine,
         thread_id: &thread_id,
@@ -511,6 +522,12 @@ pub(super) fn run_turn(
                 ));
             }
         }
+        if let Some(loaded) = search.as_ref().and_then(|s| s.take_update()) {
+            calls.tools.truncate(permanent);
+            calls.tools.extend(loaded);
+            tool_schemas = schemas(&calls.tools);
+            window.change_tools(&tool_schemas);
+        }
         if !calls.reads.is_empty() {
             // The transcript has the full results. Only visible lines count as evidence.
             window.fit(&mut messages, false, batch_size, events)?;
@@ -648,7 +665,7 @@ impl Ran {
 /// What running tool calls needs across a turn.
 struct Calls<'a> {
     engine: &'a Engine,
-    tools: &'a [&'a dyn AgentTool],
+    tools: Vec<&'a dyn AgentTool>,
     shared: &'a Shared,
     thread_id: &'a str,
     context: ToolContext<'a>,
@@ -723,8 +740,8 @@ impl Calls<'_> {
         }
         let Asked { call, key, cut_off, known, step, ix } = asked;
         let (engine, tools, thread_id, root, parent) =
-            (self.engine, self.tools, self.thread_id, self.root, self.parent);
-        let ready = match tools.iter().find(|tool| tool.name() == call.name) {
+            (self.engine, self.tools.as_slice(), self.thread_id, self.root, self.parent);
+        let ready = match tools.iter().copied().find(|tool| tool.name() == call.name) {
             None => {
                 let names: Vec<_> = tools.iter().map(|tool| tool.name()).collect();
                 Err(format!("Error: unknown tool {}. Available tools: {}.", call.name, names.join(", ")))
@@ -885,6 +902,16 @@ struct Window<'a> {
 }
 
 impl Window<'_> {
+    // A server count includes the tools of the preceding request. Reserve
+    // any growth now, and let the next server report correct the estimate.
+    fn change_tools(&mut self, schemas: &Value) {
+        let weight = threads::estimate_tokens(std::slice::from_ref(schemas));
+        if self.server_total > 0 {
+            self.server_total = self.server_total.saturating_add(weight.saturating_sub(self.tools_weight));
+        }
+        self.tools_weight = weight;
+    }
+
     /// A text-only retry omits tools and any private reasoning counted by the server.
     fn held(&self, messages: &[Value], finishing: bool) -> u64 {
         match self.server_total {

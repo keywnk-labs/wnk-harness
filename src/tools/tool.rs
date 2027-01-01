@@ -72,6 +72,11 @@ pub trait AgentTool: Send + Sync {
     fn description(&self) -> &str;
     /// JSON Schema of `tools[*].function.parameters`.
     fn parameters(&self) -> Value;
+    /// Opt into on-demand discovery. Return the same input schema as
+    /// [`Self::parameters`], by reference so dormant tools need no copy.
+    fn deferred_schema(&self) -> Option<&Value> {
+        None
+    }
     /// Describe the call for UI and approval before running.
     fn describe(&self, args: &Value, workspace: &Path) -> ToolPlan;
     /// Execute the tool after approval. A file change goes through [`ToolContext::write`].

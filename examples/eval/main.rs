@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 use wnk_harness::{
     Action, Cancel, Engine, Event, Request,
     llm::models::ModelsStore,
-    mcp::Config,
+    mcp::{Config, ToolSearch},
     tools::{core_tools, shell::StdShell},
     turn::threads::ThreadStore,
     usage::Usage,
@@ -194,7 +194,10 @@ impl Case {
         engine = engine.with_tools(tools);
         let started = Instant::now();
         let mut more = Vec::new();
-        let connection = if self.name == "mcp" {
+        if self.name == "mcp-search" {
+            engine = engine.with_tool_search(ToolSearch::Always);
+        }
+        let connection = if matches!(self.name.as_str(), "mcp" | "mcp-search") {
             let exe = std::env::current_exe()?;
             let config =
                 Config::parse(&format!("[servers.demo]\ncommand = {}\nargs = ['--echo-fixture']\n", json!(exe)))?;
@@ -228,13 +231,14 @@ impl Case {
             };
             match event {
                 Event::NeedsApproval(ask) => {
-                    let allowed = match ask.action {
-                        Action::Read(paths) | Action::Write(paths) => {
-                            !paths.is_empty() && paths.iter().all(|p| p.starts_with(&project))
-                        }
-                        Action::Tool { source, name } => connection.is_some() && source == "demo" && name == "echo",
-                        Action::Run(_) => false,
-                    };
+                    let allowed = ask.is_tool_search()
+                        || match ask.action {
+                            Action::Read(paths) | Action::Write(paths) => {
+                                !paths.is_empty() && paths.iter().all(|p| p.starts_with(&project))
+                            }
+                            Action::Tool { source, name } => connection.is_some() && source == "demo" && name == "echo",
+                            Action::Run(_) => false,
+                        };
                     run.denied += usize::from(!allowed);
                     turn.answer(&ask.id, allowed);
                 }

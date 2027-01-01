@@ -58,5 +58,15 @@
     "needs": ["demo__echo"],
     "calls": [{"tool":"demo__echo","args":{"text":"回聲-42"}}],
     "answer": "回聲-42"
+  },
+  {
+    "name": "mcp-search",
+    "prompt": "Search for an MCP tool that echoes text, use it to echo wave-73 and report its reply.",
+    "files": {},
+    "contains": ["wave-73"],
+    "evidence": ["demo__echo","wave-73"],
+    "needs": ["search_tools","demo__echo"],
+    "calls": [{"tool":"search_tools","args":{"query":"echo"}},{"tool":"demo__echo","args":{"text":"wave-73"}}],
+    "answer": "wave-73"
   }
 ]

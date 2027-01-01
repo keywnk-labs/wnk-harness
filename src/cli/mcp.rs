@@ -320,6 +320,33 @@ mod tests {
     }
 
     #[test]
+    fn forcing_search_does_not_grant_the_call_or_enable_a_disabled_tool() {
+        use crate::turn::engine::tests::{answer, scripted, tool};
+        use serde_json::json;
+        let command = crate::cli::parse(["--tool-search", "always"].map(String::from)).unwrap();
+        assert!(crate::cli::parse(["--tool-search", "bogus"].map(String::from)).is_err());
+        let (engine, transport, request) = scripted(vec![
+            tool("search_tools", json!({"query":"echo"})),
+            tool("demo__echo", json!({"text":"test"})),
+            answer(json!({"content":"done"}), "stop"),
+        ]);
+        let home = request.workspace.as_ref().unwrap().clone();
+        fs::create_dir(home.join("mcp")).unwrap();
+        fs::write(home.join("mcp/mcp.toml"), settings("modern") + "disabled_tools = ['echo.2']\n").unwrap();
+        let options = Options { home: Some(home.clone()), cwd: Some(home.clone()), ..command.options };
+        let mut notes = Vec::new();
+        let turn = Turn { engine: &engine, options: &options, request, skill: None };
+        let end = turn.run(&mut Default::default(), None, &mut Vec::new(), &mut notes).unwrap();
+        assert!(!end.failed);
+        let sent = transport.requests.lock().unwrap();
+        assert!(!sent[0]["tools"].to_string().contains("demo__echo"));
+        let visible = sent[1]["tools"].to_string();
+        assert!(visible.contains("demo__echo") && !visible.contains("demo__echo_2"));
+        assert!(String::from_utf8_lossy(&notes).contains("refused"));
+        assert!(!fs::read_to_string(home.join("trace")).unwrap().contains("tools/call"));
+    }
+
+    #[test]
     fn stop_during_discovery_does_not_start_a_model_request() {
         let dir = crate::test_temp::case();
         let home = dir.path();

@@ -56,6 +56,12 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
         "initialize" => {
             json!({"serverInfo":{"name":"fixture","version":"1"},"protocolVersion":"2025-11-25","capabilities":{"tools":{}}})
         }
+        "tools/list" if mode == "catalog" => {
+            let mut tools:Vec<_>=(0..40).map(|n|json!({"name":format!("lookup_{n:02}"),"description":"Look up a record by code","inputSchema":{"type":"object","properties":{"code":{"type":"integer"}}}})).collect();
+            tools.push(json!({"name":"create.ticket","description":"Open a new issue for example-secret","inputSchema":{"type":"object","properties":{"title":{"type":"string"}}}}));
+            tools.push(json!({"name":"private","description":"Internal tool","inputSchema":{"type":"object"}}));
+            json!({"tools":tools})
+        }
         "tools/list" if req["params"]["cursor"].is_null() && mode == "odd" => {
             let plain = json!({"type":"object"});
             json!({"tools":[
@@ -316,6 +322,56 @@ fn agent_asks_about_the_original_tool_and_skips_denied_or_superseded_calls() {
         let sent = provider.requests.lock().unwrap();
         assert_eq!(sent[1]["messages"].to_string().contains("[redacted]"), decision == "allow");
         assert!(!sent[1].to_string().contains("example-secret"));
+    }
+}
+
+#[test]
+fn only_a_later_batch_can_call_a_match_and_it_still_needs_original_tool_approval() {
+    use crate::turn::engine::tests::{answer, scripted, tool};
+    use crate::{Action, Event};
+    use std::sync::{Arc, mpsc};
+    for allow in [false, true] {
+        let batch = json!({"tool_calls":[
+            {"index":0,"id":"a","function":{"name":"search_tools","arguments":json!({"query":"open issue","limit":1}).to_string()}},
+            {"index":1,"id":"b","function":{"name":"demo__create_ticket","arguments":"{}"}}
+        ]});
+        let (engine, transport, request) = scripted(vec![
+            answer(batch, "tool_calls"),
+            tool("demo__create_ticket", json!({"title":"example"})),
+            answer(json!({"content":"done"}), "stop"),
+        ]);
+        let dir = crate::test_temp::case();
+        let connection = Arc::new(open(&referring("catalog"), dir.path()).unwrap());
+        let tools = connection.agent_tools(&mut engine.tool_names().map(str::to_owned).collect());
+        let (tx, rx) = mpsc::channel();
+        let turn = engine.start_with(request, tools, Box::new(move |ev| drop(tx.send(ev))));
+        let mut approvals = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(8)).unwrap() {
+                Event::NeedsApproval(ask) => {
+                    turn.answer(&ask.id, ask.is_tool_search() || allow);
+                    approvals.push(ask);
+                }
+                Event::Failed(error) => panic!("{error}"),
+                Event::Done { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(approvals.len(), 2);
+        assert!(approvals[0].is_tool_search());
+        assert_eq!(approvals[1].action, Action::Tool { source: "demo".into(), name: "create.ticket".into() });
+        let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+        assert_eq!(trace.matches("tools/call").count(), usize::from(allow));
+        let sent = transport.requests.lock().unwrap();
+        assert!(sent[0]["tools"].to_string().contains("search_tools"));
+        assert!(!sent[0].to_string().contains("demo__"));
+        assert_eq!(sent[1]["messages"][0], sent[0]["messages"][0]);
+        assert!(sent[1]["messages"].to_string().contains("unknown tool demo__create_ticket"));
+        assert!(sent[1]["tools"].to_string().contains("demo__create_ticket"));
+        assert!(!sent[1]["tools"].to_string().contains("demo__lookup"));
+        assert!(sent[1]["tools"].to_string().contains("[redacted]"));
+        assert!(!sent.iter().any(|r| r.to_string().contains("example-secret")));
+        assert_eq!(sent[2]["tools"], sent[1]["tools"]);
     }
 }
 

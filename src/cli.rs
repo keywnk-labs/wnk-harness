@@ -59,6 +59,7 @@ A turn:
       --skill <name>     load this skill for each turn (repeatable)
       --trust-project-skills  include .agents/skills under -C or the current directory
       --trust-project-mcp  include .mcp.json under -C or the current directory
+      --tool-search <mode>  load MCP schemas on demand: auto (default), always or off
       --shared-skills    include ~/.agents/skills
       --thinking         show what the model thinks
       --lang <en|zh-TW>  the language of its errors and notes
@@ -131,6 +132,7 @@ pub struct Options {
     pub skills: Vec<String>,
     pub trust_project_skills: bool,
     pub trust_project_mcp: bool,
+    pub tool_search: crate::mcp::ToolSearch,
     pub shared_skills: bool,
     pub lang: Option<Lang>,
     /// Empty: prompts are read.
@@ -228,6 +230,15 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "--skill" => options.skills.push(value("--skill")?),
             "--trust-project-skills" => options.trust_project_skills = true,
             "--trust-project-mcp" => options.trust_project_mcp = true,
+            "--tool-search" => {
+                use crate::mcp::ToolSearch;
+                options.tool_search = match value("--tool-search")?.as_str() {
+                    "auto" => ToolSearch::Auto,
+                    "always" => ToolSearch::Always,
+                    "off" => ToolSearch::Off,
+                    _ => return Err("--tool-search expects auto, always or off".into()),
+                };
+            }
             "--shared-skills" => options.shared_skills = true,
             "--compact" => what = What::Local(Local::Compact),
             "--plan" => what = What::Local(Local::Plan),
@@ -372,7 +383,7 @@ impl Turn<'_> {
         let mode = mode.unwrap_or(options.mode);
         *proposal = None;
         let policy = Policy::new(options, mode, request.workspace.as_deref());
-        let engine = engine.clone().with_user_input(keyboard.is_some());
+        let engine = engine.clone().with_user_input(keyboard.is_some()).with_tool_search(options.tool_search);
         let mut tools = match skills::prepare(options, skill, &mut request, notes) {
             Ok(tools) => tools,
             Err(error) => {

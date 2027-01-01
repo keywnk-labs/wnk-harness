@@ -12,8 +12,9 @@ Run from the repository root.
 The script prints a report path under `.wnk-harness-dev/evals/`. The default
 replay follows the calls in [cases.json](cases.json) using an in-memory
 transport. A replay score checks the engine, tool availability, permissions
-and task verification. It measures no model quality. The MCP case launches
-only the bundled echo fixture over stdio.
+and task verification. It measures no model quality. The two MCP cases launch
+only the bundled echo fixture over stdio. `mcp` offers echo directly.
+`mcp-search` requires local discovery before the call and checks both outputs.
 
 Use `-Live` to send each selected task and its tool results to a configured
 model. This can incur charges. The default is `.wnk-harness-dev/models.toml`.

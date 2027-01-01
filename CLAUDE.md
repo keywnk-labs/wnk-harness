@@ -43,6 +43,8 @@ This repository builds one Rust package with the `wnk_harness` library and the `
   Keep credentials out of output. Keep a server for the session while its plan is the same (`Connection::serves`),
   and end each one when the session ends.
   Use local MCP fixtures for tests. Never replay an external tool call after a transport failure.
+  Index only filtered MCP tools. Apply search results between model requests, keeping the system
+  prompt stable. Each selected tool keeps its original approval and execution path.
 - Keep the full transcript for history and forks. Repair interrupted exchanges with `threads::mend`.
   Store summaries separately. Fold tool results only in messages prepared for the model.
 - Preserve the cached prefix during each turn. Add newly discovered folder guidance as an engine

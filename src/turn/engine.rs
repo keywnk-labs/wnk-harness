@@ -25,6 +25,7 @@ pub struct Engine {
     pub(super) subagent_edits: bool,
     pub(super) user_input: bool,
     pub(super) planning: bool,
+    pub(super) tool_search: crate::mcp::ToolSearch,
     pub(crate) transport: Arc<dyn Transport>,
     pub(super) hook: Option<Arc<dyn super::hooks::ToolHook>>,
 }
@@ -50,6 +51,7 @@ impl Engine {
             subagent_edits: false,
             user_input: false,
             planning: false,
+            tool_search: crate::mcp::ToolSearch::default(),
         }
     }
 
@@ -80,6 +82,13 @@ impl Engine {
     /// each file operation still pass through the host's approval flow.
     pub fn with_subagent_edits(mut self, enabled: bool) -> Self {
         self.subagent_edits = enabled;
+        self
+    }
+
+    /// Select when to defer MCP tools behind the local `search_tools` index.
+    /// The default is [`crate::mcp::ToolSearch::Auto`].
+    pub fn with_tool_search(mut self, mode: crate::mcp::ToolSearch) -> Self {
+        self.tool_search = mode;
         self
     }
 
@@ -118,6 +127,7 @@ impl Engine {
             .map(|tool| tool.name())
             .chain(self.native.then_some("subagent"))
             .chain(self.user_input.then_some("ask_user"))
+            .chain((self.tool_search != crate::mcp::ToolSearch::Off).then_some("search_tools"))
     }
 
     /// Whether `models.toml` makes sense and lists a model. Asks no server.

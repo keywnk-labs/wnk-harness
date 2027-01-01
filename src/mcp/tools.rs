@@ -70,6 +70,10 @@ impl AgentTool for External {
         self.tool().schema.clone()
     }
 
+    fn deferred_schema(&self) -> Option<&Value> {
+        Some(&self.tool().schema)
+    }
+
     fn describe(&self, args: &Value, _: &Path) -> ToolPlan {
         let source = self.connection.name().to_owned();
         let name = self.tool().name.clone();

@@ -262,6 +262,33 @@ env = { API_KEY = "${SERVICE_KEY}" }
 - Tool descriptions, schemas and results go to the model. Treat them as untrusted input. The transcript includes tool results.
   The client supports text and structured results. It omits non-text blocks. External changes have no harness rollback.
 
+### Find tools on demand
+
+The default `--tool-search auto` offers MCP tools directly when there are at most
+16 and their schemas fit within an estimated 10% of the model context. Otherwise
+the model starts with `search_tools` and its usual non-MCP tools. Try
+`--tool-search always` to exercise search with the echo example. Use
+`--tool-search off` for models that require a fixed set of tools.
+
+The local index contains only tools already discovered and allowed by the
+server filters. Discovery still happens when connecting. A lookup sends no
+request to a server. It matches keywords against tool aliases and descriptions.
+For instance, `{"query":"echo","limit":1}` loads the best match. Use `*` and
+the returned `next_offset` to browse. Each page returns up to eight tools.
+Use the returned aliases in the **next** model step. Calling one requires
+normal tool approval. The CLI automatically accepts the local lookup unless
+hooks require approval.
+
+Up to 16 recent matches stay available within an estimated 20% of the model
+context. A narrower query can help if results appear in `over_schema_budget`.
+For a single schema larger than the budget, use a larger context or switch
+search off if the full catalog fits. Selections reset each turn. The CLI
+`/mcp tools` diagnostic still lists the allowed catalog without using a model.
+
+Rust hosts select `Engine::with_tool_search(mcp::ToolSearch::Auto)`,
+`Always` or `Off`. Handle the local lookup via `Approval::is_tool_search()`.
+Results are ordinary OpenAI-compatible function calls and tool messages.
+
 ### Inspect and control servers
 
 | Command | Effect |
@@ -519,7 +546,7 @@ An existing environment variable takes precedence. A home or model file override
 
 ### Evaluate agent tasks
 
-Run `./scripts/eval.ps1` or `cargo run --locked --example eval` for six offline
+Run `./scripts/eval.ps1` or `cargo run --locked --example eval` for seven offline
 tasks in disposable workspaces. The [evaluation guide](evals/README.md) covers
 live model runs, selecting and repeating cases, scoring and JSON reports.
 

@@ -637,14 +637,14 @@ mod tests {
             let (engine, request, _) = fixture();
             let (sink, received) = events();
             let handle = engine.start(request, sink);
-            // The turn asks and then says nothing, and nothing is typed yet.
+            // The keyboard delay measures an idle wait, not the time it takes
+            // to start a worker and prepare the project on a busy machine.
+            let asked = received.iter().find(|event| matches!(event, Event::NeedsApproval(_)));
+            assert!(asked.is_some());
             let keyboard = Keyboard::start(io::BufReader::new(Late(b"/stop\n")));
             let mut steering = Steering::new(Some(&keyboard));
-            steering.start(handle.clone(), &mut Vec::new()).unwrap();
-            let mut seen = Vec::new();
-            while let Some(event) = steering.next(&received, &mut Vec::new()).unwrap() {
-                seen.push(event);
-            }
+            steering.start(handle, &mut Vec::new()).unwrap();
+            let after = steering.next(&received, &mut Vec::new()).unwrap();
             // A turn that is gone without a last event, and a keyboard at which nothing is typed.
             let (_open, lines) = mpsc::channel();
             let silent = Keyboard { lines, visible: Default::default(), asked: Cell::new(0) };
@@ -654,10 +654,11 @@ mod tests {
                 drop(sink);
             });
             let gone = Steering::new(Some(&silent)).next(&received, &mut Vec::new()).unwrap();
-            done.send((seen, steering.stopped, gone)).unwrap();
+            done.send((after, steering.stopped, gone)).unwrap();
         });
-        let (seen, stopped, gone) = finished.recv_timeout(Duration::from_secs(5)).expect("nothing ended the wait");
-        assert!(matches!(seen.last(), Some(Event::NeedsApproval(_))) && stopped, "{seen:?}");
+        let (after, stopped, gone) = finished.recv_timeout(Duration::from_secs(5)).expect("nothing ended the wait");
+        assert!(stopped);
+        assert_eq!(after, None);
         assert_eq!(gone, None);
     }
 }

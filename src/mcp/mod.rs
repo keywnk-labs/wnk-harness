@@ -40,6 +40,9 @@
 mod client;
 mod config;
 mod http;
+mod search;
+pub(crate) use search::Search;
+pub use search::ToolSearch;
 mod stdio;
 #[cfg(test)]
 pub(crate) mod tests;
