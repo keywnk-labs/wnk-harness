@@ -211,7 +211,7 @@ pub(super) fn run_turn(
         tools.iter().copied().filter(|tool| model.vision || !tool.requires_vision()).collect::<Vec<_>>();
     let search = crate::mcp::Search::new(engine.tool_search, &available, model.context_window)?;
     if let Some(search) = &search {
-        available.retain(|t| t.deferred_schema().is_none());
+        available.retain(|t| !t.deferrable());
         available.push(search);
     }
     let tools = available.as_slice();

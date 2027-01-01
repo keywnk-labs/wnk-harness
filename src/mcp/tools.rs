@@ -70,8 +70,8 @@ impl AgentTool for External {
         self.tool().schema.clone()
     }
 
-    fn deferred_schema(&self) -> Option<&Value> {
-        Some(&self.tool().schema)
+    fn deferrable(&self) -> bool {
+        true
     }
 
     fn describe(&self, args: &Value, _: &Path) -> ToolPlan {

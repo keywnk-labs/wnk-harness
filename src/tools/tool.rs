@@ -72,10 +72,10 @@ pub trait AgentTool: Send + Sync {
     fn description(&self) -> &str;
     /// JSON Schema of `tools[*].function.parameters`.
     fn parameters(&self) -> Value;
-    /// Opt into on-demand discovery. Return the same input schema as
-    /// [`Self::parameters`], by reference so dormant tools need no copy.
-    fn deferred_schema(&self) -> Option<&Value> {
-        None
+    /// Whether the model may be given this tool only once it has searched for it, when the
+    /// tools of this kind are many ([`ToolSearch`](crate::mcp::ToolSearch)).
+    fn deferrable(&self) -> bool {
+        false
     }
     /// Describe the call for UI and approval before running.
     fn describe(&self, args: &Value, workspace: &Path) -> ToolPlan;

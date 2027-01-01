@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 
 use crate::{
     Action,
-    tools::{AgentTool, ToolContext, ToolOutcome, ToolPlan},
+    tools::{AgentTool, ToolContext, ToolOutcome, ToolPlan, openai_schemas},
     turn::threads::estimate_tokens,
     util::{cut, lock},
 };
@@ -88,9 +88,11 @@ impl<'a> Search<'a> {
         let mut catalog = Vec::new();
         let mut total = 0;
         for &tool in tools {
-            let Some(schema) = tool.deferred_schema() else { continue };
-            let meta = json!({"type":"function","function":{"name":tool.name(),"description":tool.description()}});
-            let weight = estimate_tokens(std::slice::from_ref(schema)) + estimate_tokens(&[meta]) + 4;
+            if !tool.deferrable() {
+                continue;
+            }
+            // As it is sent to the model, and so as the turn counts the tools it sends.
+            let weight = estimate_tokens(&[openai_schemas(&[tool])]);
             total += weight;
             catalog.push(Entry {
                 tool,
