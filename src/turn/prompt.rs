@@ -106,9 +106,7 @@ impl Guides {
         });
         for notice in notices.filter(|text| text.starts_with(NOTICE)) {
             let labels = notice.lines().filter_map(|line| line.strip_prefix("--- ")?.strip_suffix(" ---"));
-            for label in labels {
-                // Older notices have no version. Refresh them on the next visit.
-                let (file, revision) = label.rsplit_once(" | ").unwrap_or((label, ""));
+            for (file, revision) in labels.filter_map(|label| label.rsplit_once(" | ")) {
                 if revision == "withdrawn" {
                     self.seen.remove(Path::new(file));
                 } else {
@@ -261,7 +259,7 @@ mod tests {
         let path = dir.join("CLAUDE.md");
         let action = Action::Read(vec![dir]);
         let prefix = "style guide\n".repeat(1000);
-        let mut history = vec![notice(&format!("\n\n--- {} ---\nold", Path::new("src").join("CLAUDE.md").display()))];
+        let mut history = Vec::new();
         for ending in ["one", "two"] {
             fs::write(&path, format!("{prefix}{ending}")).unwrap();
             let mut guides = Guides::new(&root, 4096);
@@ -270,7 +268,7 @@ mod tests {
             assert!(guides.text.contains("[Excerpt.") && !guides.text.contains(ending));
             history.push(notice(&guides.text));
         }
-        assert_ne!(history[1], history[2]);
+        assert_ne!(history[0], history[1]);
     }
 
     #[test]

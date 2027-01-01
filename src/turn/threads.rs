@@ -43,7 +43,7 @@ pub(super) const EMPTY_RETRY: &str =
 pub(super) const CONTINUE_RETRY: &str =
     "Continue the truncated reply exactly where it ended. Finish briefly without repeating text or calling tools.";
 /// Stored on the assistant row itself, so a crash before the retry cannot
-/// make a partial answer look complete. Older rows have no such key.
+/// make a partial answer look complete.
 pub(super) const TRUNCATED: &str = "_wnk_truncated";
 
 /// Stored on the engine notice that gave the model what the user added during the turn: those words
