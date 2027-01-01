@@ -18,7 +18,6 @@ mod usage;
 
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use std::sync::mpsc;
 
 use crate::llm::models::{self, ModelsStore};
 use crate::turn::threads::ThreadStore;
@@ -290,8 +289,8 @@ impl Turn<'_> {
             }
         };
         let mut meter = usage::Meter::begin();
-        let (sender, received) = mpsc::channel();
-        let running = engine.start_with(request, tools, Box::new(move |event| drop(sender.send(event))));
+        let (sink, received) = input::events();
+        let running = engine.start_with(request, tools, sink);
         let mut steering = Steering::new(keyboard, options.yes, running.clone());
         let (mut session, mut failed, mut said) = (None, false, false);
         // The line of what the model says is ended before anything about the turn.

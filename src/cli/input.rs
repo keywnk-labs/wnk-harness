@@ -1,14 +1,18 @@
 //! The keyboard of a terminal, read on one thread for the lifetime of the process, and what is
 //! typed at it while a turn runs. A pipe has no keyboard: it is read once, for its prompt.
+//!
+//! One thread waits for both a line and an event of the turn. It sleeps until one of them
+//! arrives: the keyboard and the turn each wake it after they send.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::thread::Thread;
+use std::time::Instant;
 
-use crate::{Event, TurnHandle};
+use crate::{Event, Sink, TurnHandle};
 
 struct Line {
     text: String,
@@ -23,15 +27,19 @@ pub(super) struct Keyboard {
 }
 
 impl Keyboard {
+    /// Read `reader` on a thread of its own, for the thread that calls this: each line wakes it.
     pub fn start(reader: impl BufRead + Send + 'static) -> Self {
         let (tx, lines) = mpsc::sync_channel(32);
         let visible = Arc::new(AtomicU64::new(0));
         let approval = visible.clone();
+        let waiter = std::thread::current();
         std::thread::spawn(move || {
             for line in reader.lines() {
                 let line = line.map(|text| Line { text, approval: approval.load(Ordering::SeqCst) });
                 let failed = line.is_err();
-                if tx.send(line).is_err() || failed {
+                let gone = tx.send(line).is_err();
+                waiter.unpark();
+                if gone || failed {
                     break;
                 }
             }
@@ -57,6 +65,35 @@ fn answer(line: &str) -> Option<bool> {
         "y" | "yes" => Some(true),
         "" | "n" | "no" => Some(false),
         _ => None,
+    }
+}
+
+/// Where a turn sends its events, and where the thread that calls this reads them. Each event
+/// wakes that thread, and so does the end of a turn that says no more.
+pub(super) fn events() -> (Sink, mpsc::Receiver<Event>) {
+    let (events, received) = mpsc::channel();
+    let report = Report { events, waiter: Waiter(std::thread::current()) };
+    (Box::new(move |event| report.send(event)), received)
+}
+
+struct Report {
+    events: mpsc::Sender<Event>,
+    // Dropped after `events`, as the fields are in this order: the thread that it wakes must find the channel closed.
+    waiter: Waiter,
+}
+
+impl Report {
+    fn send(&self, event: Event) {
+        drop(self.events.send(event));
+        self.waiter.0.unpark();
+    }
+}
+
+struct Waiter(Thread);
+
+impl Drop for Waiter {
+    fn drop(&mut self) {
+        self.0.unpark();
     }
 }
 
@@ -93,6 +130,8 @@ impl<'a> Steering<'a> {
         }
     }
 
+    /// The next event of the turn, after what was typed before it. `None`: the turn is over.
+    /// `events` are those of [`events`], made on this thread like the keyboard.
     pub fn next(&mut self, events: &mpsc::Receiver<Event>, notes: &mut dyn Write) -> io::Result<Option<Event>> {
         loop {
             // What is typed once the turn takes no more input is the next prompt.
@@ -100,14 +139,19 @@ impl<'a> Steering<'a> {
                 return Ok(events.recv().ok());
             };
             match keyboard.lines.try_recv() {
-                Ok(line) => self.line(line?, notes)?,
+                Ok(line) => {
+                    self.line(line?, notes)?;
+                    continue;
+                }
                 Err(mpsc::TryRecvError::Disconnected) => return Ok(events.recv().ok()),
                 Err(mpsc::TryRecvError::Empty) => {}
             }
-            match events.recv_timeout(Duration::from_millis(20)) {
+            match events.try_recv() {
                 Ok(event) => return Ok(Some(event)),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::TryRecvError::Disconnected) => return Ok(None),
+                // Neither has anything. Each wakes this thread after it sends, so one that sent
+                // since the two looks above ends this wait at once.
+                Err(mpsc::TryRecvError::Empty) => std::thread::park(),
             }
         }
     }
@@ -232,7 +276,7 @@ impl Keyboard {
         std::thread::spawn(move || {
             loop {
                 match shown.load(Ordering::SeqCst) {
-                    0 => std::thread::sleep(Duration::from_millis(1)),
+                    0 => std::thread::sleep(std::time::Duration::from_millis(1)),
                     approval => break drop(tx.send(Ok(Line { text: reply.into(), approval }))),
                 }
             }
@@ -246,6 +290,7 @@ mod tests {
     use super::*;
     use crate::turn::engine::tests::ScriptedTransport;
     use crate::{Action, Approval, Engine, Request};
+    use std::time::Duration;
 
     fn fixture() -> (Engine, Request, Arc<ScriptedTransport>) {
         let home = crate::test_temp::path("keyboard");
@@ -297,8 +342,8 @@ mod tests {
     #[test]
     fn steering_while_waiting_takes_the_place_of_the_call_and_confirms_only_after_append() {
         let (engine, req, transport) = fixture();
-        let (tx, rx) = mpsc::channel();
-        let handle = engine.start(req, Box::new(move |event| tx.send(event).unwrap()));
+        let (sink, rx) = events();
+        let handle = engine.start(req, sink);
         let recv = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let Event::Started { session, .. } = recv() else { panic!() };
         assert!(matches!(recv(), Event::Usage(_)));
@@ -338,5 +383,49 @@ mod tests {
         assert!(steering.stopped && !steering.exit);
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected));
         assert_eq!(keyboard.prompt().unwrap().as_deref(), Some("next prompt"));
+    }
+
+    /// Input that is typed after a while.
+    struct Late(&'static [u8]);
+
+    impl io::Read for Late {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            std::thread::sleep(Duration::from_millis(100));
+            let n = self.0.len().min(buffer.len());
+            buffer[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_wait_with_nothing_to_read_ends_with_a_line_and_with_the_end_of_the_turn() {
+        // On a thread of its own: a wait that nothing ends fails the test and does not hang it.
+        let (done, finished) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (engine, request, _) = fixture();
+            let (sink, received) = events();
+            let handle = engine.start(request, sink);
+            // The turn asks and then says nothing, and nothing is typed yet.
+            let keyboard = Keyboard::start(io::BufReader::new(Late(b"/stop\n")));
+            let mut steering = Steering::new(Some(&keyboard), false, handle.clone());
+            let mut seen = Vec::new();
+            while let Some(event) = steering.next(&received, &mut Vec::new()).unwrap() {
+                seen.push(event);
+            }
+            // A turn that is gone without a last event, and a keyboard at which nothing is typed.
+            let (_open, lines) = mpsc::channel();
+            let silent = Keyboard { lines, visible: Default::default(), asked: Cell::new(0) };
+            let (sink, received) = events();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                drop(sink);
+            });
+            let gone = Steering::new(Some(&silent), false, handle).next(&received, &mut Vec::new()).unwrap();
+            done.send((seen, steering.stopped, gone)).unwrap();
+        });
+        let (seen, stopped, gone) = finished.recv_timeout(Duration::from_secs(5)).expect("nothing ended the wait");
+        assert!(matches!(seen.last(), Some(Event::NeedsApproval(_))) && stopped, "{seen:?}");
+        assert_eq!(gone, None);
     }
 }
