@@ -23,16 +23,15 @@ impl External {
 }
 
 impl Connection {
-    /// Hand the returned tools to [crate::Engine::start_with]. Reserve native and host names in `taken` first.
-    pub fn into_tools(self, taken: &mut HashSet<String>) -> Vec<Box<dyn AgentTool>> {
-        let connection = Arc::new(self);
-        connection
-            .tools()
+    /// Its tools for one turn: hand them to [crate::Engine::start_with]. Reserve native and host
+    /// names in `taken` first. The connection stays with whoever else holds it, for the next turn.
+    pub fn agent_tools(self: &Arc<Self>, taken: &mut HashSet<String>) -> Vec<Box<dyn AgentTool>> {
+        self.tools()
             .iter()
             .enumerate()
             .map(|(index, tool)| {
-                let alias = alias(connection.name(), &tool.name, taken);
-                Box::new(External { connection: connection.clone(), index, alias }) as Box<dyn AgentTool>
+                let alias = alias(self.name(), &tool.name, taken);
+                Box::new(External { connection: self.clone(), index, alias }) as Box<dyn AgentTool>
             })
             .collect()
     }

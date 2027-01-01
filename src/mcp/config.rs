@@ -29,7 +29,7 @@ struct File {
 }
 
 /// Settings for a single tool provider. Deliberately lacks Debug to avoid printing credentials.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, PartialEq, Deserialize)]
 pub struct Server {
     #[serde(default = "on")]
     enabled: bool,

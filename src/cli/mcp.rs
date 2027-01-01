@@ -1,14 +1,17 @@
-//! A CLI session keeps enable/disable choices, never a live server. Read the files again on each turn.
+//! A CLI session keeps the enable/disable choices and the servers that are connected. The files
+//! are read again on each turn: a server whose settings are as before goes on, with what it
+//! holds in its process, and one whose settings changed is connected anew.
 
 mod commands;
 pub use commands::Operation;
 
 use super::{Options, input::Connecting};
-use crate::mcp::{Config, Connection, Error, Launch, Server, Target, Trust};
+use crate::mcp::{Authorized, Config, Connection, Error, Launch, Server, Target, Trust};
 use anyhow::{Context, ensure};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 impl Options {
     fn mcp_dir(&self) -> PathBuf {
@@ -32,6 +35,15 @@ fn summary(connection: &Connection) -> String {
 pub(super) struct Session {
     overrides: BTreeMap<String, bool>,
     status: BTreeMap<String, String>,
+    /// The servers that are connected, by name.
+    live: BTreeMap<String, Arc<Connection>>,
+}
+
+impl Drop for Session {
+    /// The programs it started are gone when it is, whoever still holds a tool of theirs.
+    fn drop(&mut self) {
+        self.close();
+    }
 }
 
 fn load(options: &Options) -> anyhow::Result<Config> {
@@ -86,7 +98,7 @@ impl Session {
         only: Option<&str>,
         input: &mut Connecting<'_>,
         notes: &mut dyn Write,
-    ) -> anyhow::Result<Vec<Connection>> {
+    ) -> anyhow::Result<Vec<Arc<Connection>>> {
         let config = load(options)?;
         if let Some(name) = only {
             if let Some(reason) = config.rejected().get(name) {
@@ -100,11 +112,12 @@ impl Session {
             }
         }
         if config.servers().is_empty() {
+            self.keep(only, &[]);
             return Ok(Vec::new());
         }
         let folder = options.workspace().context("No workspace for MCP")?;
         let trust = Trust::at(options.mcp_dir().join("mcp-trust.json"));
-        let mut plans = Vec::new();
+        let mut wanted = Vec::new();
         for (name, server) in config.servers() {
             if !only.map_or_else(|| self.enabled(name, server), |selected| name == selected) {
                 continue;
@@ -123,34 +136,77 @@ impl Session {
                 return Ok(Vec::new());
             }
             match allowed {
-                true => plans.push((name, pending.allow())),
+                true => wanted.push((name, pending.allow())),
                 false => self.report(name, Error::Denied, only, notes)?,
             }
         }
-        if plans.is_empty() {
-            return Ok(Vec::new());
-        }
-        // Prompt serially, then connect together. Keep config order for stable tool names.
-        let (names, plans): (Vec<_>, Vec<_>) = plans.into_iter().unzip();
-        let results = input.wait(notes, move |cancel| crate::mcp::connect(plans, cancel))?;
-        if input.stopped {
-            return Ok(Vec::new());
-        }
-        let mut connections = Vec::new();
-        for (name, result) in names.into_iter().zip(results) {
-            match result {
-                Ok(connection) => {
-                    let message = summary(&connection);
-                    if only.is_none() {
-                        writeln!(notes, "[MCP {name} · {message}]")?;
-                    }
-                    self.status.insert(name.clone(), message);
-                    connections.push(connection);
+        self.keep(only, &wanted);
+        // One that is connected as its settings say now goes on. The others connect together,
+        // after the questions. Config order is kept for stable tool names.
+        let (mut found, mut names, mut plans) = (Vec::new(), Vec::new(), Vec::new());
+        for (name, plan) in wanted {
+            match self.live.get(name).filter(|connection| connection.is_open() && connection.serves(&plan)) {
+                Some(connection) => found.push((name, Ok(connection.clone()))),
+                None => {
+                    found.push((name, Err(plans.len())));
+                    names.push(name);
+                    plans.push(plan);
                 }
-                Err(err) => self.report(name, err, only, notes)?,
             }
         }
+        let mut connected = Vec::new();
+        if !plans.is_empty() {
+            connected = input.wait(notes, move |cancel| crate::mcp::connect(plans, cancel))?;
+            if input.stopped {
+                return Ok(Vec::new());
+            }
+        }
+        let mut connected: Vec<_> = connected.into_iter().map(Some).collect();
+        let mut connections = Vec::new();
+        for (name, place) in found {
+            let connection = match place {
+                Ok(connection) => connection,
+                Err(index) => match connected[index].take() {
+                    Some(Ok(connection)) => {
+                        let message = summary(&connection);
+                        let connection = Arc::new(connection);
+                        if only.is_none() {
+                            writeln!(notes, "[MCP {name} · {message}]")?;
+                            self.live.insert(name.clone(), connection.clone());
+                        }
+                        self.status.insert(name.clone(), message);
+                        connection
+                    }
+                    Some(Err(err)) => {
+                        self.report(name, err, only, notes)?;
+                        continue;
+                    }
+                    None => continue,
+                },
+            };
+            connections.push(connection);
+        }
         Ok(connections)
+    }
+
+    /// End each connection that the next turn does not use as it is: one that is off, gone from
+    /// the settings, changed or no longer open. A look at one server (`only`) ends none.
+    fn keep(&mut self, only: Option<&str>, wanted: &[(&String, Authorized)]) {
+        if only.is_some() {
+            return;
+        }
+        let used = |name: &String, connection: &Connection| {
+            connection.is_open() && wanted.iter().any(|(wanted, plan)| *wanted == name && connection.serves(plan))
+        };
+        let ended: Vec<_> =
+            self.live.extract_if(.., |name, connection| !used(name, connection)).map(|(_, c)| c).collect();
+        crate::mcp::close(&ended);
+    }
+
+    /// End every connection. The next turn connects anew.
+    fn close(&mut self) {
+        let ended: Vec<_> = std::mem::take(&mut self.live).into_values().collect();
+        crate::mcp::close(&ended);
     }
 
     fn report(&mut self, name: &str, error: Error, only: Option<&str>, notes: &mut dyn Write) -> anyhow::Result<()> {
@@ -166,7 +222,7 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{Keyboard, Turn};
+    use crate::cli::{Keyboard, McpCommand as Operation, Turn};
     use crate::mcp::tests::{project, settings};
     use crate::{Engine, Request, turn::engine::tests::ScriptedTransport};
     use std::{fs, sync::Arc};
@@ -218,6 +274,48 @@ mod tests {
         assert!(home.join("closed").exists());
         assert!(home.join("mcp/mcp-trust.json").is_file());
         assert!(!home.join("mcp-trust.json").exists());
+    }
+
+    #[test]
+    fn a_server_goes_on_from_turn_to_turn_until_its_settings_change_or_the_session_ends() {
+        let dir = crate::test_temp::case();
+        let home = dir.path();
+        fs::create_dir(home.join("mcp")).unwrap();
+        let settings_file = home.join("mcp/mcp.toml");
+        fs::write(&settings_file, settings("modern")).unwrap();
+        let options = Options { home: Some(home.into()), cwd: Some(home.into()), ..Options::default() };
+        let started = || fs::read_to_string(home.join("trace")).unwrap_or_default().matches("server/discover").count();
+        // The fixture writes this file as it ends.
+        let ended = || fs::remove_file(home.join("closed")).is_ok();
+        let turn = |session: &mut Session| {
+            let mut notes = Vec::new();
+            let found = session.discover(&options, None, &mut Connecting::default(), &mut notes).unwrap();
+            (found.len(), String::from_utf8(notes).unwrap())
+        };
+        let switch = |session: &mut Session, on: bool| {
+            let op = Operation::Enable("demo".into(), on);
+            session.command(op, &options, &mut Connecting::default(), &mut Vec::new()).unwrap();
+        };
+        let mut session = Session::default();
+        assert!(turn(&mut session).1.contains("MCP demo · 2 tools"));
+        // The next turn has the same program, and says nothing of it again.
+        assert_eq!(turn(&mut session), (1, String::new()));
+        assert_eq!((started(), ended()), (1, false));
+        // Other settings: the program that ran with the old ones is ended, and one is started.
+        fs::write(&settings_file, settings("modern").replace("call_timeout = 3", "call_timeout = 4")).unwrap();
+        assert_eq!(turn(&mut session).0, 1);
+        assert_eq!((started(), ended()), (2, true));
+        // Off for the session: ended at once, and not started by a turn.
+        switch(&mut session, false);
+        assert!(ended());
+        assert_eq!((turn(&mut session).0, started()), (0, 2));
+        switch(&mut session, true);
+        assert_eq!((turn(&mut session).0, started(), ended()), (1, 3, false));
+        // A look at one server leaves the others as they are, and uses one that is connected.
+        assert!(session.discover(&options, Some("demo"), &mut Connecting::default(), &mut Vec::new()).is_ok());
+        assert_eq!((started(), ended()), (3, false));
+        drop(session);
+        assert!(ended());
     }
 
     #[test]

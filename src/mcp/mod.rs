@@ -1,12 +1,13 @@
 //! Connect approved MCP servers and register their tools for a single turn.
 //!
 //! The CLI reads settings from its home. Library hosts explicitly select every server and supply a
-//! launch policy. [Connection::into_tools] preserves the engine's normal approval flow.
+//! launch policy. [Connection::agent_tools] preserves the engine's normal approval flow.
 //! Discovery and calls block the caller. One worker thread with its own Tokio runtime serves
 //! every connection, so several servers connect together ([connect]).
 //!
 //! ```no_run
 //! use std::path::Path;
+//! use std::sync::Arc;
 //! use wnk_harness::{Cancel, Engine, Request, Sink, TurnHandle};
 //! use wnk_harness::mcp::{Config, Error, Launch};
 //!
@@ -24,7 +25,9 @@
 //!             if !allow(&pending.launch()) {
 //!                 return Err(Error::Denied);
 //!             }
-//!             tools.extend(pending.allow().connect(cancel)?.into_tools(&mut taken));
+//!             // Kept for the next turn as well, a connection goes on: see Connection::serves.
+//!             let connection = Arc::new(pending.allow().connect(cancel)?);
+//!             tools.extend(connection.agent_tools(&mut taken));
 //!         }
 //!     }
 //!     Ok(engine.start_with(request, tools, events))
@@ -44,7 +47,7 @@ mod tools;
 mod trust;
 
 const MESSAGE_BYTES: usize = 8 * 1024 * 1024;
-pub use client::{Connection, Tool, connect};
+pub use client::{Connection, Tool, close, connect};
 
 pub use config::{Config, Server};
 pub use trust::{Authorized, Launch, Pending, Target, Trust};

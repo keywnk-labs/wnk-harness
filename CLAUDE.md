@@ -37,7 +37,8 @@ This repository builds one Rust package with the `wnk_harness` library and the `
   Share the parent approval channel, cancellation and checkpoints.
 - Ask the user before a server from a project's file starts or is reached, separately from tool approval.
   The home settings need no question. Never invoke a tool in a connection test.
-  Keep credentials out of output and stop each server when the turn releases its tools.
+  Keep credentials out of output. Keep a server for the session while its plan is the same (`Connection::serves`),
+  and end each one when the session ends.
   Use local MCP fixtures for tests. Never replay an external tool call after a transport failure.
 - Keep the full transcript for history and forks. Repair interrupted exchanges with `threads::mend`.
   Store summaries separately. Fold tool results only in messages prepared for the model.

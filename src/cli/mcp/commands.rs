@@ -88,10 +88,16 @@ impl Session {
         }
         let config = load(options)?;
         match op {
-            Operation::Reload => self.status.clear(),
+            Operation::Reload => {
+                self.status.clear();
+                self.close();
+            }
             Operation::Enable(name, enabled) => {
                 ensure!(config.servers().contains_key(&name), "Unknown MCP server");
                 self.status.remove(&name);
+                if let Some(connection) = self.live.remove(&name).filter(|_| !enabled) {
+                    connection.close();
+                }
                 self.overrides.insert(name, enabled);
             }
             _ => {}

@@ -237,8 +237,6 @@ impl Engine {
                 turn_shared.close();
                 emit(Event::Failed(format!("{error:#}")));
             }
-            // A host waiting for its event stream to close can then exit without stranding tool processes.
-            drop(more);
         });
         TurnHandle(shared)
     }

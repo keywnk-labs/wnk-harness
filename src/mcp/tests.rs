@@ -263,6 +263,8 @@ fn a_timeout_or_stop_does_not_replay_the_call() {
             conn.call("echo", &json!({}), &cancel)
         });
         assert!(matches!((stop, result), (true, Err(Error::Stopped)) | (false, Err(Error::Timeout))));
+        // A host that keeps connections sees that this one has to be made anew.
+        assert!(!conn.is_open());
         drop(conn);
         check_released(dir.path());
         assert_eq!(std::fs::read_to_string(trace).unwrap().matches("tools/call").count(), 1);
@@ -286,9 +288,8 @@ fn agent_asks_about_the_original_tool_and_skips_denied_or_superseded_calls() {
         let done = r#"data: {"choices":[{"delta":{"content":"done"}}]}"#;
         let provider = Arc::new(ScriptedTransport::new(vec![call.into(), done.into()]));
         let engine = Engine::in_folder(dir.path()).with_transport(provider.clone());
-        let tools = open(&referring("mocked"), dir.path())
-            .unwrap()
-            .into_tools(&mut engine.tool_names().map(String::from).collect());
+        let tools = std::sync::Arc::new(open(&referring("mocked"), dir.path()).unwrap())
+            .agent_tools(&mut engine.tool_names().map(String::from).collect());
         let (tx, rx) = mpsc::channel();
         let req = Request { prompt: "test".into(), workspace: Some(dir.path().into()), ..Default::default() };
         let handle = engine.start_with(req, tools, Box::new(move |event| tx.send(event).unwrap()));

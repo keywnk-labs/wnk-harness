@@ -237,11 +237,14 @@ env = { API_KEY = "${SERVICE_KEY}" }
 | `--mcp-test NAME` or `/mcp test NAME` | Verify a server, show the negotiated revision and count allowed tools. |
 | `--mcp-tools [NAME]` or `/mcp tools [NAME]` | Discover tools on one server or all enabled servers. |
 | `/mcp enable NAME` or `/mcp disable NAME` | Override the setting for this CLI session only. |
-| `/mcp reload` | Reread settings and clear previous results. Session overrides stay in effect. |
+| `/mcp reload` | Reread settings, clear previous results and end every connection. Session overrides stay in effect. |
 
 Each turn reads the files again. The CLI asks about a project's servers in order, then connects to all of them together
 and starts at most eight at a time.
-One unavailable server leaves the others usable. Connections close at the end of the turn.
+One unavailable server leaves the others usable. A server stays connected for the conversation while its settings,
+its program and the values of its variables stay the same, so a program keeps what it holds from turn to turn.
+The CLI connects again after a change, after `/mcp reload`, and after a call that timed out or was stopped.
+It ends every server when it exits.
 Use `/stop` during discovery, approval or a call. Check remote state before retrying a timed-out operation.
 The client never resends a tool call automatically.
 

@@ -85,6 +85,26 @@ impl Connection {
         let _ = self.closing.send(true);
         let _ = lock(&self.ended).recv();
     }
+
+    /// Whether it still takes a call. One that was stopped or took too long ended it, and so
+    /// did a server that went away.
+    pub fn is_open(&self) -> bool {
+        !self.calls.is_closed()
+    }
+
+    /// Whether it was made from this plan: the same settings, program, folder and credentials.
+    /// A host that keeps a connection for the next turn asks this before it uses it again.
+    pub fn serves(&self, plan: &Authorized) -> bool {
+        *self.plan == *plan
+    }
+}
+
+/// End these together, and wait until the program of each is gone.
+pub fn close(connections: &[Arc<Connection>]) {
+    for connection in connections {
+        let _ = connection.closing.send(true);
+    }
+    connections.iter().for_each(|connection| connection.close());
 }
 
 /// The thread that drives every connection. It starts with the first of them and lasts as long
@@ -257,9 +277,13 @@ async fn serve(
             };
             // A server that did not answer in time, or was stopped, is not asked again.
             open = !matches!(result, Err(Error::Stopped | Error::Timeout)) && !service.is_transport_closed();
+            if !open {
+                // Before the answer: who gets it can then see that the connection is over.
+                calls.close();
+            }
             let _ = call.reply.send(result);
         }
-        // A call that comes from here on was never sent, and is told so.
+        // A call that came since was never sent, and is told so.
         calls.close();
         while let Ok(call) = calls.try_recv() {
             let _ = call.reply.send(Err(Error::Closed));

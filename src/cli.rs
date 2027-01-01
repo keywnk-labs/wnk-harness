@@ -329,11 +329,10 @@ impl Turn<'_> {
         if connecting.stopped {
             return Ok(Ended { failed: true, exit: connecting.exit, ..Default::default() });
         }
-        let has_connections = !connections.is_empty();
-        if has_connections {
+        if !connections.is_empty() {
             let mut taken = engine.tool_names().chain(tools.iter().map(|t| t.name())).map(String::from).collect();
-            for conn in connections {
-                tools.extend(conn.into_tools(&mut taken));
+            for connection in &connections {
+                tools.extend(connection.agent_tools(&mut taken));
             }
         }
         let mut meter = usage::Meter::begin();
@@ -409,10 +408,6 @@ impl Turn<'_> {
                     break;
                 }
             }
-        }
-        // A one-shot CLI can exit immediately after Done. Wait for connector cleanup first.
-        if has_connections {
-            for _ in received {}
         }
         if steering.stopped {
             end_line(&mut said, out)?;
