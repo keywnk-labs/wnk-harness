@@ -227,6 +227,7 @@ url = "https://example.com/mcp"
 headers = { Authorization = "Bearer ${DOCS_TOKEN}" }
 allowed_tools = ["search", "read"]
 disabled_tools = ["read"]
+operations = ["resources"]
 connect_timeout = 20
 call_timeout = 300
 
@@ -282,14 +283,18 @@ each later connection. Each of these waits as `connect` does and takes the `Canc
 
 ### Read server content
 
-When a server advertises resources, the model can use `demo__resources_list`,
+A server can offer more than tools: resources, prompts, skills and tasks. The model gets
+none of these unless `operations` names the group, as in `operations = ["resources", "prompts"]`.
+Each group adds two to four tools to every request of the model, whether they are used or not.
+
+With `resources`, when a server advertises resources, the model can use `demo__resources_list`,
 `demo__resources_templates_list` and `demo__resources_read`. Use the original names
 `resources/list`, `resources/templates/list` and `resources/read` in the tool filters or
 `Connection::call`. List operations accept an optional `cursor` from the preceding page's
 `nextCursor`. Reading requires a `uri` and asks the server to resolve it. Discovery reads
 no content. Each operation goes through normal tool approval.
 
-For servers with prompts, `prompts/list` describes templates and `prompts/get` accepts
+With `prompts`, for servers with prompts, `prompts/list` describes templates and `prompts/get` accepts
 a `name` and optional string-valued `arguments`. The returned roles and messages stay
 inside a tool result. They cannot set the harness system prompt.
 
@@ -316,14 +321,14 @@ outstanding questions via `tasks/update` once per input ID. A completed task pro
 same text, structured content and optional image as a synchronous tool.
 
 Hosts receive `Event::ToolTask` and can retain the task ID for recovery. After a disconnect,
-use `tasks/get` with `{"taskId":"…"}` on the same server to resume waiting. The harness
+with `tasks` in `operations`, use `tasks/get` with `{"taskId":"…"}` on the same server to resume waiting. The harness
 does not reissue the original tool call. Use `tasks/cancel` with that ID to request cancellation.
 `/stop` and the call timeout also request cancellation when the task ID is known.
 The server decides whether it can stop the work. Check remote state before starting it again.
 
 ### Use skills from an MCP server
 
-On a server with resources and the skills extension, `skills/list` discovers entries.
+With `skills` in `operations`, on a server with resources and the skills extension, `skills/list` discovers entries.
 `skills/get` looks up or refreshes the manifest using the full `SKILL.md` URI.
 The harness adapter `skills/read` accepts that same `uri` and an optional `resource`
 such as `references/guide.md`. It requires permission for `skills/get` and `resources/read`.

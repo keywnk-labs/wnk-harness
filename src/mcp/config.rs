@@ -53,6 +53,9 @@ pub struct Server {
     allowed_tools: Option<Vec<String>>,
     #[serde(default)]
     disabled_tools: Vec<String>,
+    /// The groups of protocol methods that the model gets as tools of this server.
+    #[serde(default)]
+    operations: Vec<String>,
     #[serde(skip)]
     project: bool,
     /// Settings that are not known here.
@@ -87,9 +90,19 @@ impl Server {
             && !self.disabled_tools.iter().any(|s| s == tool)
     }
 
+    /// Whether the methods of this group are offered to the model as tools, where the server
+    /// has them: resources, prompts, skills or tasks. None is, unless the settings name it:
+    /// each is one more tool in every request of the model, whether it is used or not.
+    pub fn offers(&self, group: &str) -> bool {
+        self.operations.iter().any(|named| named == group)
+    }
+
     /// What is wrong with these settings, if anything. Names a setting and never a value.
     fn check(&self) -> Result<(), String> {
         let fail = |why: &str| Err(why.to_owned());
+        if self.operations.iter().any(|named| !["resources", "prompts", "skills", "tasks"].contains(&named.as_str())) {
+            return fail("operations are resources, prompts, skills and tasks");
+        }
         if !(1..=600).contains(&self.connect_timeout) {
             return fail("connect_timeout is 1 to 600 seconds");
         }
@@ -292,6 +305,7 @@ mod tests {
             "url='https://user:key@example.com'",
             "command='x'\nurl='https://localhost'",
             "command='x'\nconnect_timeout=0",
+            "command='x'\noperations=['all']",
             "command='x'\nallowed_tool=[]",
         ] {
             let config = Config::parse(&format!("[servers.x]\n{text}")).unwrap();

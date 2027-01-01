@@ -13,6 +13,7 @@ command = '{}'
 args = ['--exact','mcp::tests::stdio_fixture','--nocapture','--quiet']
 connect_timeout = 6
 call_timeout = 3
+operations = ['resources', 'prompts', 'skills', 'tasks']
 env = {{ WNK_MCP_TEST_FIXTURE = '{mode}', TOKEN = 'example-secret' }}
 "#,
         std::env::current_exe().unwrap().display()
@@ -577,6 +578,18 @@ fn resource_operations_are_lazy_filtered_and_redacted() {
     drop(conn);
     let conn = open(&settings("resources"), dir.path()).unwrap();
     assert!(conn.call("resources/templates/list", &json!({}), &cancel).unwrap().output.contains("docs://{name}"));
+}
+
+#[test]
+fn a_method_of_the_protocol_is_a_tool_only_where_the_settings_name_its_group() {
+    let dir = crate::test_temp::case();
+    let named = |groups: &str| {
+        let all = "operations = ['resources', 'prompts', 'skills', 'tasks']";
+        open(&settings("resources").replace(all, groups), dir.path()).unwrap().tools().len()
+    };
+    assert_eq!(named(""), 0);
+    assert_eq!(named("operations = ['prompts', 'tasks']"), 0);
+    assert_eq!(named("operations = ['resources']"), 3);
 }
 
 #[test]

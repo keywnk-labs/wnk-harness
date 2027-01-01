@@ -15,6 +15,7 @@ const TEMPLATE: &str = r#"# Enable only servers you have reviewed. Use environme
 # call_timeout = 300
 # allowed_tools = ["search"]
 # disabled_tools = ["delete"]
+# operations = ["resources", "prompts"]
 #
 # [servers.local]
 # enabled = false

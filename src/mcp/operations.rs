@@ -1,4 +1,5 @@
-//! Protocol methods exposed through the same approval and filtering path as tools.
+//! Protocol methods exposed through the same approval and filtering path as tools, for the
+//! groups that the settings of the server name.
 use super::{Error, Server, Tool, skills::Manifests, trust::Secrets};
 use crate::tools::{OUTPUT_CHAR_CAP, ToolOutcome, truncate_head_tail};
 use rmcp::{
@@ -43,7 +44,7 @@ pub(super) fn add(tools: &mut Vec<Tool>, caps: &ServerCapabilities, server: &Ser
     use Operation::*;
     let mut methods = Vec::new();
     let page = json!({"cursor":{"type":"string","description":"nextCursor from the previous page"}});
-    if caps.resources.is_some() {
+    if server.offers("resources") && caps.resources.is_some() {
         methods.push(operation(
             ResourcesList,
             "resources/list",
@@ -66,7 +67,7 @@ pub(super) fn add(tools: &mut Vec<Tool>, caps: &ServerCapabilities, server: &Ser
             &["uri"],
         ));
     }
-    if has_skills(caps) {
+    if server.offers("skills") && has_skills(caps) {
         methods.push(operation(
             SkillsList,
             "skills/list",
@@ -101,7 +102,7 @@ pub(super) fn add(tools: &mut Vec<Tool>, caps: &ServerCapabilities, server: &Ser
             ));
         }
     }
-    if caps.supports_tasks() {
+    if server.offers("tasks") && caps.supports_tasks() {
         methods.push(operation(
             TaskGet,
             "tasks/get",
@@ -117,7 +118,7 @@ pub(super) fn add(tools: &mut Vec<Tool>, caps: &ServerCapabilities, server: &Ser
             &["taskId"],
         ));
     }
-    if caps.prompts.is_some() {
+    if server.offers("prompts") && caps.prompts.is_some() {
         methods.push(operation(
             PromptsList,
             "prompts/list",
