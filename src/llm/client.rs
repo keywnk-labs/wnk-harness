@@ -924,6 +924,7 @@ mod tests {
             context_window: 16_384,
             max_tokens: Some(8_192),
             vision: false,
+            price: None,
             extra_body,
         };
         let message = [json!({"role": "user", "content": "hi"})];

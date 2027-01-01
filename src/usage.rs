@@ -59,13 +59,7 @@ impl Engine {
         self
     }
 
-    pub(crate) fn record_attempt(
-        &self,
-        model: &ResolvedModel,
-        price: Option<Price>,
-        kind: UsageKind,
-        result: &anyhow::Result<StepResponse>,
-    ) {
+    pub(crate) fn record_attempt(&self, model: &ResolvedModel, kind: UsageKind, result: &anyhow::Result<StepResponse>) {
         let Some(observe) = &self.observe else { return };
         let tokens = match result {
             Ok(reply) => Tokens::from(reply),
@@ -75,7 +69,7 @@ impl Engine {
             model: model.key.clone(),
             kind,
             window: model.context_window,
-            price,
+            price: model.price,
             tokens,
             failed: result.is_err(),
         });

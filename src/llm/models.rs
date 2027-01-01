@@ -157,6 +157,8 @@ pub struct ResolvedModel {
     pub context_window: u64,
     pub max_tokens: Option<u32>,
     pub vision: bool,
+    /// What its tokens cost, for a host that keeps accounts.
+    pub price: Option<Price>,
     pub extra_body: BTreeMap<String, Value>,
 }
 
@@ -353,6 +355,7 @@ impl ModelsBook {
             context_window: model.context_window.unwrap_or(DEFAULT_CONTEXT_WINDOW),
             max_tokens: model.max_tokens,
             vision: model.vision.unwrap_or_default(),
+            price: model.price,
             extra_body,
         })
     }

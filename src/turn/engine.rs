@@ -254,10 +254,9 @@ impl Engine {
     }
 
     /// `models.toml` is read for each turn, so a change counts at once.
-    pub(crate) fn resolve_model(&self, wanted: Option<&str>) -> anyhow::Result<(ResolvedModel, Option<models::Price>)> {
+    pub(crate) fn resolve_model(&self, wanted: Option<&str>) -> anyhow::Result<ResolvedModel> {
         let book = self.discovered(wanted, true).map_err(anyhow::Error::msg)?;
-        let model = book.resolve(wanted, &|name| std::env::var(name).ok())?;
-        Ok((model, book.find_spec(wanted).and_then(|(_, _, spec)| spec.price)))
+        book.resolve(wanted, &|name| std::env::var(name).ok())
     }
 
     /// `models.toml` with what the providers said of their deployments laid over it. `fetch`: the
@@ -388,7 +387,7 @@ pub(crate) mod tests {
         std::fs::write(dir.join("models.toml"), config).unwrap();
         let server = Arc::new(Away(AtomicUsize::new(0)));
         let engine = Engine::in_folder(&dir).with_transport(server.clone());
-        let window = || engine.resolve_model(None).unwrap().0.context_window;
+        let window = || engine.resolve_model(None).unwrap().context_window;
         // One turn asks more than once: a provider that is away is waited for once.
         assert_eq!((window(), window()), (models::DEFAULT_CONTEXT_WINDOW, models::DEFAULT_CONTEXT_WINDOW));
         assert_eq!(server.0.load(Ordering::SeqCst), 1);
