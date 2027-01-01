@@ -10,6 +10,7 @@ use super::{Config, Error, Server};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// What a server would start or reach. Safe to show: the names of its variables, no value.
 pub struct Launch<'a> {
@@ -30,26 +31,33 @@ pub enum Target<'a> {
 }
 
 /// Persistent approvals contain only digests. The host selects the trusted store, outside the project.
-pub struct Trust(PathBuf);
+/// The file is read when the first server is asked about, and once for all of them.
+pub struct Trust {
+    path: PathBuf,
+    known: OnceLock<BTreeSet<String>>,
+}
 
 impl Trust {
     pub fn at(path: PathBuf) -> Self {
-        Self(path)
+        Self { path, known: OnceLock::new() }
     }
-    fn entries(&self) -> BTreeSet<String> {
-        std::fs::read(&self.0).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
+    fn read(&self) -> BTreeSet<String> {
+        std::fs::read(&self.path).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
     }
     pub fn allows(&self, launch: &Launch<'_>) -> bool {
-        self.entries().contains(launch.fingerprint)
+        self.known.get_or_init(|| self.read()).contains(launch.fingerprint)
     }
-    pub fn remember(&self, launch: &Launch<'_>) -> Result<(), Error> {
-        let mut entries = self.entries();
+    pub fn remember(&mut self, launch: &Launch<'_>) -> Result<(), Error> {
+        // Read anew: another CLI may have kept an approval since.
+        let mut entries = self.read();
         entries.insert(launch.fingerprint.to_owned());
-        if let Some(dir) = self.0.parent() {
+        if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(Error::Trust)?;
         }
         let data = serde_json::to_vec(&entries).map_err(|error| Error::Trust(error.into()))?;
-        std::fs::write(&self.0, data).map_err(Error::Trust)
+        std::fs::write(&self.path, data).map_err(Error::Trust)?;
+        self.known = OnceLock::from(entries);
+        Ok(())
     }
 }
 
@@ -239,7 +247,7 @@ mod tests {
     fn trust_is_scoped_and_does_not_record_credentials() {
         let dir = crate::test_temp::case();
         let file = dir.path().join("trust.json");
-        let trust = Trust::at(file.clone());
+        let mut trust = Trust::at(file.clone());
         let cfg = |arg: &str| {
             Config::parse(&format!(
                 "[servers.local]\ncommand='{}'\nargs=['{}']\nenv={{KEY='secret-value'}}",
@@ -268,7 +276,7 @@ mod tests {
     #[test]
     fn a_renewed_credential_is_no_new_question_and_an_address_can_be_asked_about() {
         let dir = crate::test_temp::case();
-        let trust = Trust::at(dir.path().join("trust.json"));
+        let mut trust = Trust::at(dir.path().join("trust.json"));
         let config =
             Config::parse("[servers.docs]\nurl='https://example.org/mcp'\nheaders={Authorization='Bearer ${TOKEN}'}")
                 .unwrap();

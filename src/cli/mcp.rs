@@ -56,7 +56,7 @@ fn load(options: &Options) -> anyhow::Result<Config> {
 
 fn approve(
     launch: &Launch<'_>,
-    trust: &Trust,
+    trust: &mut Trust,
     input: &mut Steering<'_>,
     notes: &mut dyn Write,
 ) -> anyhow::Result<bool> {
@@ -116,7 +116,7 @@ impl Session {
             return Ok(Vec::new());
         }
         let folder = options.workspace().context("No workspace for MCP")?;
-        let trust = Trust::at(options.mcp_dir().join("mcp-trust.json"));
+        let mut trust = Trust::at(options.mcp_dir().join("mcp-trust.json"));
         let mut wanted = Vec::new();
         for (name, server) in config.servers() {
             if !only.map_or_else(|| self.enabled(name, server), |selected| name == selected) {
@@ -131,7 +131,7 @@ impl Session {
             };
             // The home settings are the user's own. What a project asks for is the user's to allow,
             // whether it starts a program or sends a credential to an address.
-            let allowed = !server.from_project() || approve(&pending.launch(), &trust, input, notes)?;
+            let allowed = !server.from_project() || approve(&pending.launch(), &mut trust, input, notes)?;
             if input.stopped {
                 return Ok(Vec::new());
             }
