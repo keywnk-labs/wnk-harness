@@ -1,4 +1,5 @@
-//! Poll a server-created tool task without replaying the original tool call.
+//! Call a tool to its end: answer what the server asks in between, and poll the task that it
+//! makes of the call, without replaying the original tool call.
 use super::{Error, client::Service, operations::failure, trust::Secrets};
 use rmcp::model::*;
 use serde_json::{Value, json};
@@ -50,8 +51,8 @@ pub(super) async fn call(
     active: &mut Option<String>,
 ) -> Result<CallToolResult, Error> {
     let fail = |e| failure(e, secrets);
-    // A server with the extension may return an ordinary result or an MRTR round
-    // before materializing a task. Only input_required permits a continuation.
+    // Every call goes this way. A server may answer at once, ask for input first, or, with the
+    // tasks extension, make a task of the call. Only input_required permits a continuation.
     let mut params = CallToolRequestParams::new(name).with_arguments(args);
     for round in 0..DEFAULT_MRTR_MAX_ROUNDS {
         match service.call_tool_once(params.clone()).await.map_err(fail)? {

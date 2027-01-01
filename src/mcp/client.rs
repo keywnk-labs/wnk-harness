@@ -20,7 +20,7 @@ use crate::{
 };
 use rmcp::{
     ClientLifecycleMode, ClientServiceExt, RoleClient,
-    model::{CallToolRequestParams, ContentBlock, PaginatedRequestParams, ProtocolVersion},
+    model::{ContentBlock, PaginatedRequestParams, ProtocolVersion},
     service::RunningService,
 };
 use serde_json::Value;
@@ -494,15 +494,7 @@ async fn invoke(
         Some(operation) => {
             super::operations::run(service, operation, &args, secrets, &mut image, active_task, manifests).await?
         }
-        None => {
-            let result = if service.peer_info().is_some_and(|i| i.capabilities.supports_tasks()) {
-                super::tasks::call(service, name, args, secrets, active_task).await?
-            } else {
-                let request = CallToolRequestParams::new(name).with_arguments(args);
-                service.call_tool(request).await.map_err(|error| super::operations::failure(error, secrets))?
-            };
-            render(result, secrets, &mut image)
-        }
+        None => render(super::tasks::call(service, name, args, secrets, active_task).await?, secrets, &mut image),
     };
     Ok((outcome, image.0))
 }
