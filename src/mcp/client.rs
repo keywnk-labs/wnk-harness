@@ -137,9 +137,9 @@ impl Authorized {
             preferred_versions: vec![ProtocolVersion::V_2026_07_28],
             legacy_version: Some(ProtocolVersion::V_2025_11_25),
         };
-        let service = match &self.local {
-            Some((program, folder)) => {
-                let pipes = super::stdio::spawn(program, folder, &self.server.args, &self.variables)?;
+        let service = match &self.program {
+            Some(program) => {
+                let pipes = super::stdio::spawn(program, &self.folder, &self.server.args, &self.variables)?;
                 client.serve_with_lifecycle(pipes, mode).await
             }
             None => {

@@ -178,7 +178,7 @@ command = 'C:\work\wnk-harness\target\debug\examples\mcp_echo.exe'
 .\scripts\dev.ps1 --mcp-tools demo
 ```
 
-Review the executable and working directory before typing `y`. The result should list one tool named `echo`.
+The result should list one tool named `echo`. The CLI starts a server from your own `mcp.toml` without asking.
 An explicit diagnostic can check a disabled server. Diagnostics only discover tools.
 To try a call with your configured model, start `.\scripts\dev.ps1`, type `/mcp enable demo`,
 and ask it to use `demo__echo` with the text `hello`. Review the proposed arguments.
@@ -187,7 +187,7 @@ and ask it to use `demo__echo` with the text `hello`. Review the proposed argume
 
 Use `command` and optional `args` and `env` for stdio, or `url` and optional `headers` for Streamable HTTP.
 Use HTTPS for remote endpoints. Plain HTTP is available on loopback for development.
-Put credentials in environment variables. Command arguments appear in launch prompts.
+Put credentials in environment variables. Command arguments and URLs appear in approval prompts.
 
 ```toml
 [servers.docs]
@@ -217,10 +217,14 @@ env = { API_KEY = "${SERVICE_KEY}" }
   Its `mcpServers` object uses the same fields. Settings that this client does not know are ignored there,
   because other programs read the file too. Home entries take precedence, including disabled entries.
   Review the whole file first. Project settings can start programs and send referenced environment values to remote endpoints.
-- The first local launch needs approval at a terminal, even with `--yes`. The CLI remembers the decision
-  in `mcp/mcp-trust.json` using a digest of the server, source, resolved command, arguments, directory and configured environment.
-  Delete this file to revoke remembered approvals. Keep the harness home under your control.
-- A launch approval permits the program to run under your account. Tool calls use the regular approval flow.
+- Servers in your own `mcp.toml` start and connect without a question, also from a pipe.
+  Each server from a project's `.mcp.json` needs your approval at a terminal first, even with `--yes`:
+  a program before it starts, and an address before it is sent a referenced value.
+- The CLI remembers an approval in `mcp/mcp-trust.json` as a digest of the server, its source, the resolved program
+  or the URL, the arguments, the project directory and the settings as written. The value of a variable is not part of it,
+  so a renewed credential needs no new approval. Delete this file to revoke remembered approvals.
+  Keep the harness home under your control.
+- An approval permits the program to run under your account. Tool calls use the regular approval flow.
   `--yes` approves tool calls on connected servers. Subagents receive no MCP tools.
 - Tool descriptions, schemas and results go to the model. Treat them as untrusted input. The transcript includes tool results.
   The client supports text and structured results. It omits non-text blocks. External changes have no harness rollback.
@@ -235,7 +239,7 @@ env = { API_KEY = "${SERVICE_KEY}" }
 | `/mcp enable NAME` or `/mcp disable NAME` | Override the setting for this CLI session only. |
 | `/mcp reload` | Reread settings and clear previous results. Session overrides stay in effect. |
 
-Each turn reads the files again. The CLI asks about local launches in order, then connects in batches of up to eight.
+Each turn reads the files again. The CLI asks about a project's servers in order, then connects in batches of up to eight.
 One unavailable server leaves the others usable. Connections close at the end of the turn.
 Use `/stop` during discovery, approval or a call. Check remote state before retrying a timed-out operation.
 The client never resends a tool call automatically.

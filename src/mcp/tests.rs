@@ -19,6 +19,18 @@ env = {{ WNK_MCP_TEST_FIXTURE = '{mode}', TOKEN = 'example-secret' }}
     )
 }
 
+/// The same server as a project names it in its `.mcp.json`.
+pub(crate) fn project(mode: &str) -> String {
+    json!({"mcpServers": {"demo": {
+        "command": std::env::current_exe().unwrap(),
+        "args": ["--exact", "mcp::tests::stdio_fixture", "--nocapture", "--quiet"],
+        "connect_timeout": 6,
+        "call_timeout": 3,
+        "env": {"WNK_MCP_TEST_FIXTURE": mode, "TOKEN": "example-secret"},
+    }}})
+    .to_string()
+}
+
 /// The same, with the credential in an environment variable, as a user keeps it.
 fn referring(mode: &str) -> String {
     settings(mode).replace("TOKEN = 'example-secret'", "TOKEN = '${WNK_TEST_TOKEN}'")
@@ -85,7 +97,7 @@ fn stdio_fixture() {
 }
 
 pub(crate) fn open(text: &str, folder: &Path) -> Result<Connection, Error> {
-    Config::parse(text)?.authorize("demo", folder, &variable, |_| true)?.connect(&Cancel::new())
+    Config::parse(text)?.resolve("demo", folder, &variable)?.allow().connect(&Cancel::new())
 }
 
 #[test]
@@ -299,7 +311,7 @@ fn check_released(path: &Path) {
 fn cancelled_startup_releases_an_unresponsive_program() {
     let dir = crate::test_temp::case();
     let config = Config::parse(&settings("silent")).unwrap();
-    let plan = config.authorize("demo", dir.path(), &variable, |_| true).unwrap();
+    let plan = config.resolve("demo", dir.path(), &variable).unwrap().allow();
     let cancel = Cancel::new();
     std::thread::scope(|scope| {
         scope.spawn(|| {

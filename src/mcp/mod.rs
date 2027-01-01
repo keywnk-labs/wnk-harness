@@ -9,6 +9,8 @@
 //! use wnk_harness::{Cancel, Engine, Request, Sink, TurnHandle};
 //! use wnk_harness::mcp::{Config, Error, Launch};
 //!
+//! // `allow` is the rule of the host: what it asks the user about, and what it remembers.
+//!
 //! fn run(engine: &Engine, request: Request, events: Sink, settings: &Path,
 //!        folder: &Path, cancel: &Cancel, mut allow: impl FnMut(&Launch<'_>) -> bool)
 //!        -> Result<TurnHandle, Error> {
@@ -17,16 +19,19 @@
 //!     let mut tools = Vec::new();
 //!     for (name, server) in config.servers() {
 //!         if server.enabled() {
-//!             let plan = config.authorize(name, folder, &|key| std::env::var(key).ok(), &mut allow)?;
-//!             tools.extend(plan.connect(cancel)?.into_tools(&mut taken));
+//!             let pending = config.resolve(name, folder, &|key| std::env::var(key).ok())?;
+//!             if !allow(&pending.launch()) {
+//!                 return Err(Error::Denied);
+//!             }
+//!             tools.extend(pending.allow().connect(cancel)?.into_tools(&mut taken));
 //!         }
 //!     }
 //!     Ok(engine.start_with(request, tools, events))
 //! }
 //! ```
 //!
-//! Answer [crate::Event::NeedsApproval] through [crate::TurnHandle::answer]. A launch grant
-//! allows a local server to start. It grants no permission to invoke a tool.
+//! Answer [crate::Event::NeedsApproval] through [crate::TurnHandle::answer]. Allowing a server
+//! lets it start or be reached. It grants no permission to invoke a tool.
 
 mod client;
 mod config;
@@ -41,7 +46,7 @@ const MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 pub use client::{Connection, Tool};
 
 pub use config::{Config, Server};
-pub use trust::{Authorized, Launch, Trust};
+pub use trust::{Authorized, Launch, Pending, Target, Trust};
 
 /// Why something failed, with its cause in words that are safe to show. What a server, the SDK
 /// or the system said is cut short and holds no value of a referenced variable.

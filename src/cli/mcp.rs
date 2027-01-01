@@ -4,7 +4,7 @@ mod commands;
 pub use commands::Operation;
 
 use super::{Options, input::Connecting};
-use crate::mcp::{Config, Connection, Error, Launch, Server, Trust};
+use crate::mcp::{Config, Connection, Error, Launch, Server, Target, Trust};
 use anyhow::{Context, ensure};
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -53,9 +53,21 @@ fn approve(
     }
     let source = source_label(launch.project);
     let name = launch.name;
-    writeln!(notes, "{}", trf!("? Start MCP server {name} ({source})", "? 啟動 MCP 伺服器 {name} ({source})"))?;
-    writeln!(notes, "    {:?} {:?}", launch.program, launch.args)?;
-    writeln!(notes, "    cwd: {:?} · env: {:?}", launch.folder, launch.variables)?;
+    match launch.target {
+        Target::Program { program, args } => {
+            writeln!(notes, "{}", trf!("? Start MCP server {name} ({source})", "? 啟動 MCP 伺服器 {name} ({source})"))?;
+            writeln!(notes, "    {program:?} {args:?}")?;
+            writeln!(notes, "    cwd: {:?} · env: {:?}", launch.folder, launch.variables)?;
+        }
+        Target::Url(url) => {
+            writeln!(
+                notes,
+                "{}",
+                trf!("? Connect to MCP server {name} ({source})", "? 連線到 MCP 伺服器 {name} ({source})")
+            )?;
+            writeln!(notes, "    {url} · headers: {:?}", launch.variables)?;
+        }
+    }
     if input.allow(notes)? {
         trust.remember(launch)?;
         return Ok(true);
@@ -97,25 +109,22 @@ impl Session {
             if !only.map_or_else(|| self.enabled(name, server), |selected| name == selected) {
                 continue;
             }
-            let mut failure = None;
-            let variable = |key: &str| std::env::var(key).ok();
-            let result =
-                config.authorize(name, &folder, &variable, |launch| match approve(launch, &trust, input, notes) {
-                    Ok(yes) => yes,
-                    Err(err) => {
-                        failure = Some(err);
-                        false
-                    }
-                });
-            if let Some(err) = failure {
-                return Err(err);
-            }
+            let pending = match config.resolve(name, &folder, &|key| std::env::var(key).ok()) {
+                Ok(pending) => pending,
+                Err(err) => {
+                    self.report(name, err, only, notes)?;
+                    continue;
+                }
+            };
+            // The home settings are the user's own. What a project asks for is the user's to allow,
+            // whether it starts a program or sends a credential to an address.
+            let allowed = !server.from_project() || approve(&pending.launch(), &trust, input, notes)?;
             if input.stopped {
                 return Ok(Vec::new());
             }
-            match result {
-                Ok(plan) => plans.push((name, plan)),
-                Err(err) => self.report(name, err, only, notes)?,
+            match allowed {
+                true => plans.push((name, pending.allow())),
+                false => self.report(name, Error::Denied, only, notes)?,
             }
         }
         if plans.is_empty() {
@@ -174,35 +183,47 @@ impl Session {
 mod tests {
     use super::*;
     use crate::cli::{Keyboard, Turn};
-    use crate::mcp::tests::settings;
+    use crate::mcp::tests::{project, settings};
     use crate::{Engine, Request, turn::engine::tests::ScriptedTransport};
     use std::{fs, sync::Arc};
 
     #[test]
-    fn yes_does_not_approve_launch_and_one_connector_failure_does_not_hide_other_tools() {
+    fn yes_does_not_allow_what_a_project_asks_for_and_one_failure_does_not_hide_other_tools() {
         let dir = crate::test_temp::case();
         let home = dir.path();
-        let options = Options { home: Some(home.into()), cwd: Some(home.into()), yes: true, ..Options::default() };
+        let options = Options {
+            home: Some(home.into()),
+            cwd: Some(home.into()),
+            yes: true,
+            trust_project_mcp: true,
+            ..Options::default()
+        };
         fs::write(
             home.join("models.toml"),
             "[providers.test]\nbase_url='http://localhost/v1'\n[[providers.test.models]]\nid='test'\n",
         )
         .unwrap();
         fs::create_dir(home.join("mcp")).unwrap();
-        fs::write(home.join("mcp/mcp.toml"), settings("modern") + "\n[servers.missing]\ncommand='wnk-does-not-exist'")
-            .unwrap();
+        // The user's own settings name a program that is not there. The project names the fixture.
+        fs::write(home.join("mcp/mcp.toml"), "[servers.missing]\ncommand='wnk-does-not-exist'").unwrap();
+        fs::write(home.join(".mcp.json"), project("modern")).unwrap();
         fs::create_dir_all(home.join("skills/test")).unwrap();
         fs::write(home.join("skills/test/SKILL.md"), "---\nname: test\ndescription: demo\n---\nRead me").unwrap();
         let done = r#"data: {"choices":[{"delta":{"content":"done"}}]}"#;
         let transport = Arc::new(ScriptedTransport::new(vec![done.into(), done.into(), done.into()]));
         let engine = Engine::in_folder(home).with_transport(transport.clone());
-        for keyboard in [None, Some(Keyboard::replying("y")), None] {
+        for (round, keyboard) in [None, Some(Keyboard::replying("y")), None].into_iter().enumerate() {
             let request = Request { prompt: "go".into(), workspace: Some(home.into()), ..Default::default() };
             let turn = Turn { engine: &engine, options: &options, request, skill: None };
             let mut notes = Vec::new();
             let ended = turn.run(&mut Session::default(), keyboard.as_ref(), &mut Vec::new(), &mut notes).unwrap();
             let text = String::from_utf8(notes).unwrap();
             assert!(!ended.failed && text.contains("MCP missing") && !text.contains("example-secret"), "{text}");
+            // Nobody is asked about a server of the home settings: it is only not found.
+            assert!(text.contains("wnk-does-not-exist was not found"), "{text}");
+            // What the project asks for is shown until it is allowed once, and allowed only at a keyboard.
+            assert_eq!(text.contains("? Start MCP server demo (.mcp.json)"), round < 2, "{text}");
+            assert_eq!(text.contains("MCP launch was not approved"), round == 0, "{text}");
         }
         let sent = transport.requests.lock().unwrap();
         assert!(!sent[0]["tools"].to_string().contains("demo__echo"));
@@ -221,9 +242,7 @@ mod tests {
         let home = dir.path();
         fs::create_dir(home.join("mcp")).unwrap();
         fs::write(home.join("mcp/mcp.toml"), settings("silent")).unwrap();
-        let trust = Trust::at(home.join("mcp/mcp-trust.json"));
         let options = Options { home: Some(home.into()), cwd: Some(home.into()), ..Options::default() };
-        load(&options).unwrap().authorize("demo", home, &|_| None, |l| trust.remember(l).is_ok()).unwrap();
         let keyboard = Keyboard::start(&b"/status\n/stop\nnext\n"[..]);
         let mut notes = Vec::new();
         let request = Request { prompt: "go".into(), workspace: Some(home.into()), ..Default::default() };

@@ -127,7 +127,7 @@ impl Session {
 mod tests {
     use super::*;
     use crate::cli::{parse, run};
-    use crate::mcp::{Trust, tests::settings};
+    use crate::mcp::tests::settings;
     use std::fs;
 
     #[test]
@@ -153,13 +153,8 @@ mod tests {
         assert_eq!(fs::read_to_string(config).unwrap(), settings("modern"));
         let list = run_cmd(&["--mcp-list"]).1;
         assert!(list.contains("demo") && list.contains("mcp/mcp.toml"));
-        assert_eq!(run_cmd(&["--yes", "--mcp-test", "demo"]).0, 1);
+        // A server of the home settings is the user's own: it runs with nobody to ask.
         assert!(!path.join("trace").exists());
-        let opts = Options { home: Some(path.into()), cwd: Some(path.into()), ..Options::default() };
-        load(&opts)
-            .unwrap()
-            .authorize("demo", path, &|_| None, |l| Trust::at(path.join("mcp/mcp-trust.json")).remember(l).is_ok())
-            .unwrap();
         for args in [&["--mcp-test", "demo"][..], &["--mcp-tools", "demo"], &["--mcp-tools"]] {
             let (code, out, notes) = run_cmd(args);
             assert_eq!(code, 0, "{notes}");

@@ -35,7 +35,8 @@ This repository builds one Rust package with the `wnk_harness` library and the `
   Cancellation must also interrupt approval waits.
 - Only load CLI hook commands from an explicit `--hooks` file. Keep subagents one level deep.
   Share the parent approval channel, cancellation and checkpoints.
-- Require launch approval separately from tool approval. Never invoke a tool in a connection test.
+- Ask the user before a server from a project's file starts or is reached, separately from tool approval.
+  The home settings need no question. Never invoke a tool in a connection test.
   Keep credentials out of output and stop each server when the turn releases its tools.
   Use local MCP fixtures for tests. Never replay an external tool call after a transport failure.
 - Keep the full transcript for history and forks. Repair interrupted exchanges with `threads::mend`.

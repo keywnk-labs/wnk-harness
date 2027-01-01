@@ -1,19 +1,32 @@
-//! Resolve variables only for selected servers. Approval binds the actual program, arguments, folder and environment.
+//! Resolve variables only for selected servers, and leave it to the host whether one may run.
+//!
+//! A host allows a server in two steps: [Config::resolve] says what would start or be reached
+//! ([Launch]), and [Pending::allow] is the host's word that it may. What needs the user is the
+//! host's rule. An approval that is kept binds the program or the address, the arguments, the
+//! folder and the settings as they are written, and never the value of a variable: a credential
+//! that is renewed is no new question.
 
 use super::{Config, Error, Server};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// Details a host can show without revealing credentials.
+/// What a server would start or reach. Safe to show: the names of its variables, no value.
 pub struct Launch<'a> {
     pub name: &'a str,
+    /// From the file of a project, which someone else may have written.
     pub project: bool,
-    pub program: &'a Path,
-    pub args: &'a [String],
+    pub target: Target<'a>,
+    /// Where a program runs, and the project that a project's entry belongs to.
     pub folder: &'a Path,
+    /// The environment variables a program is given, or the headers an address is sent.
     pub variables: Vec<&'a str>,
-    fingerprint: String,
+    fingerprint: &'a str,
+}
+
+pub enum Target<'a> {
+    Program { program: &'a Path, args: &'a [String] },
+    Url(&'a str),
 }
 
 /// Persistent approvals contain only digests. The host selects the trusted store, outside the project.
@@ -27,11 +40,11 @@ impl Trust {
         std::fs::read(&self.0).ok().and_then(|data| serde_json::from_slice(&data).ok()).unwrap_or_default()
     }
     pub fn allows(&self, launch: &Launch<'_>) -> bool {
-        self.entries().contains(&launch.fingerprint)
+        self.entries().contains(launch.fingerprint)
     }
     pub fn remember(&self, launch: &Launch<'_>) -> Result<(), Error> {
         let mut entries = self.entries();
-        entries.insert(launch.fingerprint.clone());
+        entries.insert(launch.fingerprint.to_owned());
         if let Some(dir) = self.0.parent() {
             std::fs::create_dir_all(dir).map_err(Error::Trust)?;
         }
@@ -113,55 +126,77 @@ impl Secrets {
     }
 }
 
-/// An approved connection plan. No program runs until the caller connects.
+/// A connection plan that the host allowed. No program runs until the caller connects.
 pub struct Authorized {
     pub(super) name: String,
     pub(super) server: Server,
-    pub(super) local: Option<(PathBuf, PathBuf)>,
+    /// The program of a local server.
+    pub(super) program: Option<PathBuf>,
+    pub(super) folder: PathBuf,
     pub(super) variables: Variables,
     pub(super) secrets: Secrets,
+}
+
+/// A server with its variables resolved, which the host has not allowed yet. Nothing has run.
+pub struct Pending {
+    plan: Authorized,
+    fingerprint: String,
+}
+
+impl Pending {
+    pub fn launch(&self) -> Launch<'_> {
+        let Authorized { name, server, program, folder, .. } = &self.plan;
+        let (target, given) = match (program, &server.url) {
+            (Some(program), _) => (Target::Program { program, args: &server.args }, &server.env),
+            (None, url) => (Target::Url(url.as_deref().unwrap_or_default()), &server.headers),
+        };
+        Launch {
+            name,
+            project: server.from_project(),
+            target,
+            folder,
+            variables: given.keys().map(String::as_str).collect(),
+            fingerprint: &self.fingerprint,
+        }
+    }
+
+    /// The host says that this server may run or be reached: the user agreed, or the host asks
+    /// nobody about a server of this kind.
+    pub fn allow(self) -> Authorized {
+        self.plan
+    }
 }
 
 impl Config {
     /// Explicitly select a server. For automatic selection check [Server::enabled] first.
     /// `variable` says what an environment variable holds, as `std::env::var` does.
-    pub fn authorize(
+    pub fn resolve(
         &self,
         name: &str,
         folder: &Path,
         variable: &dyn Fn(&str) -> Option<String>,
-        approve: impl FnOnce(&Launch<'_>) -> bool,
-    ) -> Result<Authorized, Error> {
+    ) -> Result<Pending, Error> {
         let unusable = || self.rejected().get(name).map_or(Error::Unknown, |why| Error::Invalid(why.clone()));
         let (name, server) = self.servers().get_key_value(name).ok_or_else(unusable)?;
         let mut secrets = Secrets::default();
-        let values = if server.command.is_some() { &server.env } else { &server.headers };
-        let variables = secrets.expand(values, variable)?;
-        let local = if let Some(command) = &server.command {
-            let lost = |error: std::io::Error| Error::Program(format!("the working directory is not usable: {error}"));
-            let folder = folder.canonicalize().map_err(lost)?;
-            let missing = || Error::Program(format!("the program {command} was not found"));
-            let program = which::which_in(command, std::env::var_os("PATH"), &folder).map_err(|_| missing())?;
-            let program = std::path::absolute(program).map_err(|_| missing())?;
-            let identity = (name, server.from_project(), command, &program, &server.args, &folder, values, &variables);
-            let bytes = serde_json::to_vec(&identity).map_err(|_| missing())?;
-            let launch = Launch {
-                name,
-                project: server.from_project(),
-                program: &program,
-                args: &server.args,
-                folder: &folder,
-                variables: values.keys().map(String::as_str).collect(),
-                fingerprint: crate::util::base64(&Sha256::digest(bytes)),
-            };
-            if !approve(&launch) {
-                return Err(Error::Denied);
+        let written = if server.command.is_some() { &server.env } else { &server.headers };
+        let variables = secrets.expand(written, variable)?;
+        let lost = |error: std::io::Error| Error::Program(format!("the working directory is not usable: {error}"));
+        let folder = folder.canonicalize().map_err(lost)?;
+        let program = match &server.command {
+            Some(command) => {
+                let missing = || Error::Program(format!("the program {command} was not found"));
+                let found = which::which_in(command, std::env::var_os("PATH"), &folder).map_err(|_| missing())?;
+                Some(std::path::absolute(found).map_err(|_| missing())?)
             }
-            Some((program, folder))
-        } else {
-            None
+            None => None,
         };
-        Ok(Authorized { name: name.clone(), server: server.clone(), local, variables, secrets })
+        // What the user is asked about, as it is written: the value of a variable is not part of it.
+        let identity =
+            (name, server.from_project(), &server.command, &program, &server.args, &server.url, &folder, written);
+        let fingerprint = crate::util::base64(&Sha256::digest(serde_json::to_vec(&identity).unwrap_or_default()));
+        let plan = Authorized { name: name.clone(), server: server.clone(), program, folder, variables, secrets };
+        Ok(Pending { plan, fingerprint })
     }
 }
 
@@ -214,17 +249,34 @@ mod tests {
         };
         let first = cfg("a");
         let none = |_: &str| None;
-        assert!(matches!(first.authorize("local", dir.path(), &none, |_| false), Err(Error::Denied)));
         let absent = Config::parse("[servers.local]\ncommand='wnk-does-not-exist'").unwrap();
-        let why = absent.authorize("local", dir.path(), &none, |_| true).err().unwrap();
+        let why = absent.resolve("local", dir.path(), &none).err().unwrap();
         assert_eq!(why.to_string(), "the program wnk-does-not-exist was not found");
-        first.authorize("local", dir.path(), &none, |launch| trust.remember(launch).is_ok()).unwrap();
+        let pending = first.resolve("local", dir.path(), &none).unwrap();
+        assert!(!trust.allows(&pending.launch()));
+        trust.remember(&pending.launch()).unwrap();
         assert!(!std::fs::read_to_string(&file).unwrap().contains("secret-value"));
         let check = |config: &Config, folder: &Path| {
-            config.authorize("local", folder, &none, |l| Trust::at(file.clone()).allows(l)).is_ok()
+            Trust::at(file.clone()).allows(&config.resolve("local", folder, &none).unwrap().launch())
         };
         assert!(check(&first, dir.path()));
         assert!(!check(&cfg("b"), dir.path()));
         assert!(!check(&first, dir.path().parent().unwrap()));
+    }
+
+    #[test]
+    fn a_renewed_credential_is_no_new_question_and_an_address_can_be_asked_about() {
+        let dir = crate::test_temp::case();
+        let trust = Trust::at(dir.path().join("trust.json"));
+        let config =
+            Config::parse("[servers.docs]\nurl='https://example.org/mcp'\nheaders={Authorization='Bearer ${TOKEN}'}")
+                .unwrap();
+        let with = |token: &'static str| config.resolve("docs", dir.path(), &move |_| Some(token.to_owned())).unwrap();
+        let first = with("first-credential");
+        let launch = first.launch();
+        assert!(matches!(launch.target, Target::Url("https://example.org/mcp")));
+        assert_eq!(launch.variables, ["Authorization"]);
+        trust.remember(&launch).unwrap();
+        assert!(trust.allows(&with("second-credential").launch()));
     }
 }
