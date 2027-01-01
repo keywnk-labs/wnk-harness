@@ -55,8 +55,8 @@ Run `wnk-harness --help` for all options.
 
 The default covers `read`, `list`, `search` and `repo_map` under the working directory.
 Writes cover `write`, `edit` and `patch`. Direct access outside it, to dot paths or common
-credential files needs a separate decision and is refused in read-only mode. Search skips
-common key and credential files. These checks apply at the tool level. They provide no OS sandbox.
+credential files needs a separate decision and is refused in read-only mode. Search leaves out the text
+of common key and credential files and says how many. These checks apply at the tool level. They provide no OS sandbox.
 Use a trusted workspace. Tools can send file content to the configured model.
 Hooks run around each call that is allowed, with or without a question. Read-only mode disables
 hooks, rollback, edit delegation and MCP connections. Internal progress updates are automatic when available.

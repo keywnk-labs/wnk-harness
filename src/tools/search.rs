@@ -28,7 +28,7 @@ impl AgentTool for Browse {
         match self {
             Self::List => "List immediate files and folders. Hidden and ignored entries are skipped.",
             Self::Search => {
-                "Find files recursively by glob, or literal text in UTF-8 files with line numbers. Skips hidden, ignored and large files."
+                "Find files recursively by glob, or literal text in UTF-8 files with line numbers. Skips hidden, ignored and large files, and the text of key and credential files."
             }
         }
     }
@@ -81,7 +81,7 @@ impl Browse {
         let glob = (!list && !pattern.is_empty()).then(|| Glob::new(pattern)).transpose()?.map(|g| g.compile_matcher());
         let mut left = args["limit"].as_u64().unwrap_or(50).clamp(1, 200);
         let mut output = String::new();
-        let mut skipped = 0;
+        let (mut skipped, mut withheld) = (0, 0);
         // Start inside the approved project so subdirectory searches also see its ignore files.
         let project = resolve_path(".", ctx.workspace);
         let start = if root.starts_with(&project) { &project } else { &root };
@@ -132,9 +132,11 @@ impl Browse {
                 left -= 1;
                 continue;
             }
-            if super::sensitive_file(&entry.file_name().to_string_lossy())
-                || !entry.metadata().is_ok_and(|m| m.len() <= super::files::READ_MAX_BYTES)
-            {
+            if super::sensitive_file(&entry.file_name().to_string_lossy()) {
+                withheld += 1;
+                continue;
+            }
+            if !entry.metadata().is_ok_and(|m| m.len() <= super::files::READ_MAX_BYTES) {
                 skipped += 1;
                 continue;
             }
@@ -161,7 +163,12 @@ impl Browse {
             output.push_str("[Result limit reached. Narrow the search.]\n");
         }
         if skipped > 0 {
-            output.push_str(&format!("[Skipped {skipped} unreadable, binary or large entries.]"));
+            output.push_str(&format!("[Skipped {skipped} unreadable, binary or large entries.]\n"));
+        }
+        if withheld > 0 {
+            output.push_str(&format!(
+                "[Left out {withheld} key or credential files. Read one by its path if the task needs it.]"
+            ));
         }
         Ok(output.trim_end().to_string())
     }
@@ -192,5 +199,21 @@ mod tests {
         let args = json!({"path":"src"});
         assert_eq!(Browse::List.describe(&args, &root).action, Action::Read(vec![resolve_path("src", &root)]));
         assert_eq!(search(args).output, "lib.rs");
+    }
+
+    #[test]
+    fn a_search_names_a_key_file_and_says_that_it_left_its_text_out() {
+        let root = crate::test_temp::path("agent-browse-keys");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("server.pem"), "needle").unwrap();
+        fs::write(root.join("notes.txt"), "needle").unwrap();
+        let ctx = ToolContext { workspace: &root, temp_dir: None, cancel: &Cancel::new(), writer: None };
+        let search = |args: Value| Browse::Search.execute(&args, &ctx).output;
+        assert_eq!(search(json!({"glob":"*"})), "notes.txt\nserver.pem");
+        let found = search(json!({"query":"needle"}));
+        assert_eq!(
+            found,
+            "notes.txt:1: needle\n[Left out 1 key or credential files. Read one by its path if the task needs it.]"
+        );
     }
 }

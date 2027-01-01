@@ -28,8 +28,9 @@ pub use self::tool::{
     AgentTool, FileWriter, ToolContext, ToolOutcome, ToolPlan, openai_schemas, resolve_path, truncate_head_tail,
 };
 
-// Shared by automatic CLI grants and recursive text search. Read individual
-// matches with explicit permission instead of returning them in a directory scan.
+// A file that holds a key by its name: those of common tools, and the two of this library.
+// A search is allowed for a whole folder, so it gives no text of such a file and says how many
+// it left out. Each is read by its own path, with a decision of its own. The CLI asks by the same list.
 pub(crate) fn sensitive_file(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     matches!(name.as_str(), "id_rsa" | "id_ed25519" | "credentials" | "credentials.json" | "models.toml" | "mcp.toml")
