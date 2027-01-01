@@ -187,3 +187,52 @@ fn a_timeout_or_stop_does_not_replay_the_call() {
         assert_eq!(std::fs::read_to_string(trace).unwrap().matches("tools/call").count(), 1);
     }
 }
+
+#[test]
+fn agent_asks_about_the_original_tool_and_skips_denied_or_superseded_calls() {
+    use crate::turn::engine::tests::ScriptedTransport;
+    use crate::{Action, Engine, Event, Request};
+    use std::sync::{Arc, mpsc};
+
+    for decision in ["allow", "deny", "steer"] {
+        let dir = crate::test_temp::case();
+        std::fs::write(
+            dir.path().join("models.toml"),
+            "[providers.mock]\nbase_url='http://localhost/v1'\n[[providers.mock.models]]\nid='test'",
+        )
+        .unwrap();
+        let call = r#"data: {"choices":[{"delta":{"tool_calls":[{"id":"a","function":{"name":"demo__echo_2","arguments":"{\"x\":2}"}}]}}]}"#;
+        let done = r#"data: {"choices":[{"delta":{"content":"done"}}]}"#;
+        let provider = Arc::new(ScriptedTransport::new(vec![call.into(), done.into()]));
+        let engine = Engine::in_folder(dir.path()).with_transport(provider.clone());
+        let tools = open(&settings("mocked"), dir.path())
+            .unwrap()
+            .into_tools(&mut engine.tool_names().map(String::from).collect());
+        let (tx, rx) = mpsc::channel();
+        let req = Request { prompt: "test".into(), workspace: Some(dir.path().into()), ..Default::default() };
+        let handle = engine.start_with(req, tools, Box::new(move |event| tx.send(event).unwrap()));
+        let mut asked = 0;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(8)).unwrap() {
+                Event::NeedsApproval(ask) => {
+                    asked += 1;
+                    assert_eq!(ask.action, Action::Tool { source: "demo".into(), name: "echo.2".into() });
+                    if decision == "steer" {
+                        assert!(handle.steer("1", "stop using tools"));
+                    } else {
+                        handle.answer(&ask.id, decision == "allow");
+                    }
+                }
+                Event::Failed(why) => panic!("{why}"),
+                Event::Done { .. } => break,
+                _ => {}
+            }
+        }
+        assert_eq!(asked, 1);
+        let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+        assert_eq!(trace.matches("tools/call").count(), usize::from(decision == "allow"));
+        let sent = provider.requests.lock().unwrap();
+        assert_eq!(sent[1]["messages"].to_string().contains("[redacted]"), decision == "allow");
+        assert!(!sent[1].to_string().contains("example-secret"));
+    }
+}

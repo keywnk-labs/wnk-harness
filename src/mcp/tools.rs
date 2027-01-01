@@ -1,0 +1,108 @@
+//! Only names exposed to the model are normalized. The server receives the original name.
+
+use std::{collections::HashSet, path::Path, sync::Arc};
+
+use super::{Connection, Tool};
+use crate::{
+    Action,
+    tools::{AgentTool, ToolContext, ToolOutcome, ToolPlan},
+    util::cut,
+};
+use serde_json::Value;
+
+struct External {
+    connection: Arc<Connection>,
+    index: usize,
+    alias: String,
+}
+
+impl External {
+    fn tool(&self) -> &Tool {
+        &self.connection.tools()[self.index]
+    }
+}
+
+impl Connection {
+    /// Hand the returned tools to [crate::Engine::start_with]. Reserve native and host names in `taken` first.
+    pub fn into_tools(self, taken: &mut HashSet<String>) -> Vec<Box<dyn AgentTool>> {
+        let connection = Arc::new(self);
+        connection
+            .tools()
+            .iter()
+            .enumerate()
+            .map(|(index, tool)| {
+                let alias = alias(connection.name(), &tool.name, taken);
+                Box::new(External { connection: connection.clone(), index, alias }) as Box<dyn AgentTool>
+            })
+            .collect()
+    }
+}
+
+fn alias(server: &str, tool: &str, taken: &mut HashSet<String>) -> String {
+    let safe = |name: &str, max: usize| {
+        name.chars()
+            .take(max)
+            .map(|ch| match ch {
+                'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' => ch,
+                _ => '_',
+            })
+            .collect::<String>()
+    };
+    let source = safe(server, 32);
+    let base = format!("{source}__{}", safe(tool, 62 - source.len()));
+    let mut target = base.clone();
+    let mut n = 1;
+    while !taken.insert(target.clone()) {
+        n += 1;
+        let suffix = format!("_{n}");
+        target = format!("{}{suffix}", &base[..base.len().min(64 - suffix.len())]);
+    }
+    target
+}
+
+impl AgentTool for External {
+    fn name(&self) -> &str {
+        &self.alias
+    }
+    fn description(&self) -> &str {
+        &self.tool().description
+    }
+    fn parameters(&self) -> Value {
+        self.tool().schema.clone()
+    }
+
+    fn describe(&self, args: &Value, _: &Path) -> ToolPlan {
+        let source = self.connection.name().to_owned();
+        let name = self.tool().name.clone();
+        ToolPlan {
+            summary: format!("MCP {source} / {name}"),
+            detail: cut(&format!("{args:#}"), 2000),
+            action: Action::Tool { source, name },
+        }
+    }
+
+    fn execute(&self, args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
+        match self.connection.call(&self.tool().name, args, ctx.cancel) {
+            Ok(result) => result,
+            Err(error) => {
+                ToolOutcome::failed(format!("MCP {}: {error}. The request was not repeated.", self.connection.name()))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserve_names_across_tools_servers_and_long_names() {
+        let mut taken = HashSet::from(["docs__get".to_owned()]);
+        assert_eq!(alias("docs", "get", &mut taken), "docs__get_2");
+        assert_eq!(alias("a.b", "test/call", &mut taken), "a_b__test_call");
+        assert_eq!(alias("a_b", "test.call", &mut taken), "a_b__test_call_2");
+        for _ in 0..12 {
+            assert_eq!(alias(&"a".repeat(64), &"b".repeat(90), &mut taken).len(), 64)
+        }
+    }
+}

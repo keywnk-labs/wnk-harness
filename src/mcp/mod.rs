@@ -6,6 +6,7 @@ mod http;
 mod stdio;
 #[cfg(test)]
 pub(crate) mod tests;
+mod tools;
 mod trust;
 
 const MESSAGE_BYTES: usize = 8 * 1024 * 1024;
