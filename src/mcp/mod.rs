@@ -43,6 +43,10 @@ pub enum Error {
     Start,
     #[error("MCP connection failed during protocol negotiation. Check the server and credentials.")]
     Handshake,
+    #[error("MCP server requires authorization. Check credentials and permissions.")]
+    Auth,
+    #[error("no compatible MCP protocol version")]
+    Version,
     #[error("MCP server did not return a valid tool list")]
     List,
     #[error("MCP tool call failed. Its effects are unknown. Do not retry automatically.")]

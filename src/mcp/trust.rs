@@ -92,9 +92,9 @@ impl Secrets {
 }
 
 /// An approved connection plan. No program runs until the caller connects.
-pub struct Authorized<'a> {
-    pub(super) name: &'a str,
-    pub(super) server: &'a Server,
+pub struct Authorized {
+    pub(super) name: String,
+    pub(super) server: Server,
     pub(super) local: Option<(PathBuf, PathBuf)>,
     pub(super) variables: Variables,
     pub(super) secrets: Secrets,
@@ -102,12 +102,12 @@ pub struct Authorized<'a> {
 
 impl Config {
     /// Explicitly select a server. For automatic selection check [Server::enabled] first.
-    pub fn authorize<'a>(
-        &'a self,
+    pub fn authorize(
+        &self,
         name: &str,
         folder: &Path,
         approve: impl FnOnce(&Launch<'_>) -> bool,
-    ) -> Result<Authorized<'a>, Error> {
+    ) -> Result<Authorized, Error> {
         let (name, server) = self.servers().get_key_value(name).ok_or(Error::Unknown)?;
         let mut secrets = Secrets::default();
         let get = |k: &str| std::env::var(k).ok();
@@ -135,7 +135,7 @@ impl Config {
         } else {
             None
         };
-        Ok(Authorized { name, server, local, variables, secrets })
+        Ok(Authorized { name: name.clone(), server: server.clone(), local, variables, secrets })
     }
 }
 

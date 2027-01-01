@@ -12,7 +12,7 @@ command = '{}'
 args = ['--exact','mcp::tests::stdio_fixture','--nocapture','--quiet']
 connect_timeout = 6
 call_timeout = 3
-env = {{ FIXTURE = '{mode}', TOKEN = 'example-secret' }}
+env = {{ WNK_MCP_TEST_FIXTURE = '{mode}', TOKEN = 'example-secret' }}
 "#,
         std::env::current_exe().unwrap().display()
     )
@@ -46,8 +46,10 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
 // Run this test alone as a separate process. Its working directory belongs to the parent test.
 #[test]
 fn stdio_fixture() {
-    let Ok(mode) = std::env::var("FIXTURE") else { return };
+    let Ok(mode) = std::env::var("WNK_MCP_TEST_FIXTURE") else { return };
     assert_eq!(std::env::var("TOKEN").unwrap(), "example-secret");
+    let guard = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open("active").unwrap();
+    guard.lock().unwrap();
     assert!(std::env::var_os("WNK_HARNESS_DEV_API_KEY").is_none());
     println!();
     for line in std::io::stdin().lock().lines() {
@@ -184,6 +186,7 @@ fn a_timeout_or_stop_does_not_replay_the_call() {
         });
         assert!(matches!((stop, result), (true, Err(Error::Stopped)) | (false, Err(Error::Timeout))));
         drop(conn);
+        check_released(dir.path());
         assert_eq!(std::fs::read_to_string(trace).unwrap().matches("tools/call").count(), 1);
     }
 }
@@ -235,4 +238,37 @@ fn agent_asks_about_the_original_tool_and_skips_denied_or_superseded_calls() {
         assert_eq!(sent[1]["messages"].to_string().contains("[redacted]"), decision == "allow");
         assert!(!sent[1].to_string().contains("example-secret"));
     }
+}
+
+// A blocked fixture cannot release this lock voluntarily for 30 seconds.
+fn check_released(path: &Path) {
+    let guard = std::fs::OpenOptions::new().write(true).open(path.join("active")).unwrap();
+    for _ in 0..100 {
+        if guard.try_lock().is_ok() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("MCP program still alive after client shutdown");
+}
+
+#[test]
+fn cancelled_startup_releases_an_unresponsive_program() {
+    let dir = crate::test_temp::case();
+    let config = Config::parse(&settings("silent")).unwrap();
+    let plan = config.authorize("demo", dir.path(), |_| true).unwrap();
+    let cancel = Cancel::new();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for _ in 0..300 {
+                if dir.path().join("trace").exists() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            cancel.cancel();
+        });
+        assert!(matches!(plan.connect(&cancel), Err(Error::Stopped)));
+    });
+    check_released(dir.path());
 }

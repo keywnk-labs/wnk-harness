@@ -95,89 +95,99 @@ async fn limited<T>(
     }
 }
 
-impl Authorized<'_> {
+type Discovery = Result<(String, Vec<Tool>), Error>;
+
+impl Authorized {
     /// Start the approved transport, negotiate a revision and list tools, without calling any of them.
     pub fn connect(self, cancel: &Cancel) -> Result<Connection, Error> {
         if cancel.is_cancelled() {
             return Err(Error::Stopped);
         }
-        let Self { name, server, local, variables, secrets } = self;
-        let server = server.clone();
+        let name = self.name.clone();
         let cancel = cancel.clone();
         let (ready, wait) = mpsc::channel();
-        let (send, mut incoming) = tokio::sync::mpsc::unbounded_channel::<Call>();
+        let (send, incoming) = tokio::sync::mpsc::unbounded_channel();
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().map_err(|_| Error::Start)?;
         let worker = std::thread::Builder::new()
             .name(format!("mcp-{name}"))
             .spawn(move || {
                 runtime.block_on(async move {
-                    let open = async {
-                        let client = ClientConfig::new(
-                            Default::default(),
-                            Implementation::new("wnk-harness", env!("CARGO_PKG_VERSION")),
-                        );
-                        let mode = ClientLifecycleMode::Auto {
-                            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-                            legacy_version: Some(ProtocolVersion::V_2025_11_25),
-                        };
-                        let service = match local {
-                            Some((program, folder)) => {
-                                let pipes = super::stdio::spawn(&program, &folder, &server.args, &variables)?;
-                                client.serve_with_lifecycle(pipes, mode).await
-                            }
-                            None => {
-                                let http =
-                                    super::http::transport(server.url.as_deref().ok_or(Error::Start)?, &variables)?;
-                                client.serve_with_lifecycle(http, mode).await
-                            }
-                        }
-                        .map_err(|_| Error::Handshake)?;
-                        let info = service.peer_info().ok_or(Error::Handshake)?;
-                        if !ProtocolVersion::KNOWN_VERSIONS.contains(&info.protocol_version) {
-                            return Err(Error::Handshake);
-                        }
-                        let tools = if info.capabilities.tools.is_some() {
-                            catalog(&service, &server, &secrets).await?
-                        } else {
-                            Vec::new()
-                        };
-                        let version = info.protocol_version.to_string();
-                        Ok((service, version, tools))
-                    };
-                    match limited(&cancel, server.connect_timeout, open).await {
-                        Err(error) => {
-                            let _ = ready.send(Err(error));
-                        }
-                        Ok((mut service, version, tools)) => {
-                            if ready.send(Ok((version, tools))).is_ok() {
-                                while let Some(call) = incoming.recv().await {
-                                    let response = invoke(&service, call.name, call.args, &secrets);
-                                    let result = limited(&call.cancel, server.call_timeout, response).await;
-                                    let interrupted = matches!(result, Err(Error::Stopped | Error::Timeout));
-                                    let _ = call.reply.send(result);
-                                    if interrupted {
-                                        break;
-                                    }
-                                }
-                            }
-                            let _ = service.close_with_timeout(Duration::from_secs(2)).await;
-                        }
-                    }
-                    // Give the SDK's child-on-drop cleanup a chance to run after a cancelled startup.
+                    self.serve(&cancel, ready, incoming).await;
+                    // On a cancelled startup, the transport schedules child cleanup as it drops.
                     tokio::task::yield_now().await;
                 });
                 runtime.shutdown_timeout(Duration::from_secs(1));
             })
             .map_err(|_| Error::Start)?;
         match wait.recv().unwrap_or(Err(Error::Start)) {
-            Ok((version, tools)) => {
-                Ok(Connection { name: name.into(), version, tools, send: Some(send), worker: Some(worker) })
-            }
+            Ok((version, tools)) => Ok(Connection { name, version, tools, send: Some(send), worker: Some(worker) }),
             Err(error) => {
                 let _ = worker.join();
                 Err(error)
             }
         }
+    }
+
+    async fn negotiate(&self) -> Result<Service, Error> {
+        let client =
+            ClientConfig::new(Default::default(), Implementation::new("wnk-harness", env!("CARGO_PKG_VERSION")));
+        let mode = ClientLifecycleMode::Auto {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            legacy_version: Some(ProtocolVersion::V_2025_11_25),
+        };
+        let service = match &self.local {
+            Some((program, folder)) => {
+                let pipes = super::stdio::spawn(program, folder, &self.server.args, &self.variables)?;
+                client.serve_with_lifecycle(pipes, mode).await
+            }
+            None => {
+                let http = super::http::transport(self.server.url.as_deref().ok_or(Error::Start)?, &self.variables)?;
+                client.serve_with_lifecycle(http, mode).await
+            }
+        };
+        service.map_err(|error| match error {
+            _ if error.is_authorization_required() => Error::Auth,
+            rmcp::service::ClientInitializeError::NoCompatibleProtocolVersion { .. } => Error::Version,
+            _ => Error::Handshake,
+        })
+    }
+
+    async fn serve(
+        &self,
+        cancel: &Cancel,
+        ready: mpsc::Sender<Discovery>,
+        mut incoming: tokio::sync::mpsc::UnboundedReceiver<Call>,
+    ) {
+        let mut active = None;
+        let discover = async {
+            let service = active.insert(self.negotiate().await?);
+            let info = service.peer_info().ok_or(Error::Handshake)?;
+            if !ProtocolVersion::KNOWN_VERSIONS.contains(&info.protocol_version) {
+                return Err(Error::Version);
+            }
+            let tools = if info.capabilities.tools.is_some() {
+                catalog(service, &self.server, &self.secrets).await?
+            } else {
+                Vec::new()
+            };
+            Ok((info.protocol_version.to_string(), tools))
+        };
+        let result = limited(cancel, self.server.connect_timeout, discover).await;
+        let available = result.is_ok();
+        let listening = ready.send(result).is_ok();
+        let Some(mut service) = active else { return };
+        if available && listening {
+            while let Some(call) = incoming.recv().await {
+                let response = invoke(&service, call.name, call.args, &self.secrets);
+                let result = limited(&call.cancel, self.server.call_timeout, response).await;
+                let interrupted = matches!(result, Err(Error::Stopped | Error::Timeout));
+                let _ = call.reply.send(result);
+                if interrupted {
+                    break;
+                }
+            }
+        }
+        let _ = service.close_with_timeout(Duration::from_secs(2)).await;
     }
 }
 
@@ -189,7 +199,10 @@ async fn catalog(service: &Service, server: &Server, secrets: &Secrets) -> Resul
     let mut size = 0;
     for _ in 0..100 {
         let params = cursor.map(|next| PaginatedRequestParams::default().with_cursor(Some(next)));
-        let page = service.list_tools(params).await.map_err(|_| Error::List)?;
+        let page = service
+            .list_tools(params)
+            .await
+            .map_err(|error| if error.is_authorization_required() { Error::Auth } else { Error::List })?;
         for item in page.tools {
             let name = item.name.into_owned();
             if !server.permits(&name) {
@@ -231,7 +244,10 @@ async fn invoke(
     secrets: &Secrets,
 ) -> Result<ToolOutcome, Error> {
     let request = CallToolRequestParams::new(name).with_arguments(args);
-    let result = service.call_tool(request).await.map_err(|_| Error::Call)?;
+    let result = service
+        .call_tool(request)
+        .await
+        .map_err(|error| if error.is_authorization_required() { Error::Auth } else { Error::Call })?;
     let mut parts = Vec::new();
     for block in result.content {
         match block {
