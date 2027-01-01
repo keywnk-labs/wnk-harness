@@ -261,6 +261,15 @@ env = { API_KEY = "${SERVICE_KEY}" }
 - Tool descriptions, schemas and results go to the model. Treat them as untrusted input. The transcript includes tool results.
   The client supports text and structured results. It omits non-text blocks. External changes have no harness rollback.
 
+### Read server content
+
+When a server advertises resources, the model can use `demo__resources_list`,
+`demo__resources_templates_list` and `demo__resources_read`. Use the original names
+`resources/list`, `resources/templates/list` and `resources/read` in the tool filters or
+`Connection::call`. List operations accept an optional `cursor` from the preceding page's
+`nextCursor`. Reading requires a `uri` and asks the server to resolve it. Discovery reads
+no content. Each operation goes through normal tool approval.
+
 ### Find tools on demand
 
 The default `--tool-search auto` offers MCP tools directly when there are at most

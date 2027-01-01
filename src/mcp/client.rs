@@ -22,7 +22,7 @@ use rmcp::{
 use serde_json::Value;
 use tokio::sync::{Notify, Semaphore, mpsc::unbounded_channel, watch};
 
-type Service = RunningService<RoleClient, ClientConfig>;
+pub(super) type Service = RunningService<RoleClient, ClientConfig>;
 
 /// An allowed tool, with its original server name.
 pub struct Tool {
@@ -239,11 +239,12 @@ async fn serve(
             if !ProtocolVersion::KNOWN_VERSIONS.contains(&info.protocol_version) {
                 return Err(Error::Version);
             }
-            let tools = if info.capabilities.tools.is_some() {
+            let mut tools = if info.capabilities.tools.is_some() {
                 catalog(service, &plan.server, &plan.secrets).await?
             } else {
                 Vec::new()
             };
+            super::operations::add(&mut tools, &info.capabilities, &plan.server);
             Ok((info.protocol_version.to_string(), tools))
         };
         tokio::time::timeout(Duration::from_secs(plan.server.connect_timeout), found)
@@ -348,11 +349,11 @@ async fn invoke(
     args: serde_json::Map<String, Value>,
     secrets: &Secrets,
 ) -> Result<ToolOutcome, Error> {
+    if let Some(result) = super::operations::run(service, &name, &args, secrets).await? {
+        return Ok(result);
+    }
     let request = CallToolRequestParams::new(name).with_arguments(args);
-    let result = service.call_tool(request).await.map_err(|error| match error.is_authorization_required() {
-        true => Error::Auth,
-        false => Error::Call(super::reason(error, secrets)),
-    })?;
+    let result = service.call_tool(request).await.map_err(|error| super::operations::failure(error, secrets))?;
     let mut parts = Vec::new();
     for block in result.content {
         match block {

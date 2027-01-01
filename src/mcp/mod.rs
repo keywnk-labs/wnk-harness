@@ -40,6 +40,7 @@
 mod client;
 mod config;
 mod http;
+mod operations;
 mod search;
 pub(crate) use search::Search;
 pub use search::ToolSearch;

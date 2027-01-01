@@ -50,6 +50,14 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
         "server/discover" if mode == "legacy" => {
             return Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"unsupported"}}));
         }
+        "server/discover" if mode == "resources" => {
+            json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"resources":{}},"ttlMs":0,"cacheScope":"private"})
+        }
+        "resources/list" => json!({"resources":[{"uri":"docs://one","name":"intro"}],"nextCursor":"p2"}),
+        "resources/templates/list" => json!({"resourceTemplates":[{"uriTemplate":"docs://{name}","name":"docs"}]}),
+        "resources/read" => {
+            json!({"contents":[{"uri":req["params"]["uri"],"text":"hello example-secret"},{"uri":"docs://raw","blob":"c2VjcmV0"}]})
+        }
         "server/discover" => {
             json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"})
         }
@@ -406,4 +414,23 @@ fn cancelled_startup_releases_an_unresponsive_program() {
         assert!(matches!(plan.connect(&cancel), Err(Error::Stopped)));
     });
     check_released(dir.path());
+}
+
+#[test]
+fn resource_operations_are_lazy_filtered_and_redacted() {
+    let dir = crate::test_temp::case();
+    let conn = open(&(referring("resources") + "disabled_tools = ['resources/templates/list']\n"), dir.path()).unwrap();
+    let cancel = Cancel::new();
+    assert_eq!(conn.tools().len(), 2);
+    assert!(!std::fs::read_to_string(dir.path().join("trace")).unwrap().contains("resources/"));
+    assert!(matches!(conn.call("resources/templates/list", &json!({}), &cancel), Err(Error::Forbidden)));
+    let page = conn.call("resources/list", &json!({}), &cancel).unwrap();
+    assert!(page.output.contains("docs://one") && page.output.contains("p2"));
+    assert!(matches!(conn.call("resources/read", &json!({}), &cancel), Err(Error::Format { .. })));
+    let result = conn.call("resources/read", &json!({"uri":"docs://two"}), &cancel).unwrap();
+    assert!(result.output.contains("docs://two") && result.output.contains("hello"));
+    assert!(!result.output.contains("example-secret") && !result.output.contains("c2VjcmV0"));
+    drop(conn);
+    let conn = open(&settings("resources"), dir.path()).unwrap();
+    assert!(conn.call("resources/templates/list", &json!({}), &cancel).unwrap().output.contains("docs://{name}"));
 }
