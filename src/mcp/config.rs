@@ -15,7 +15,7 @@ pub struct Config {
 }
 
 /// Settings for a single tool provider. Deliberately lacks Debug to avoid printing credentials.
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Server {
     #[serde(default = "on")]

@@ -1,0 +1,189 @@
+use super::*;
+use crate::Cancel;
+use serde_json::{Value, json};
+use std::io::{BufRead, Write};
+use std::path::Path;
+use std::time::Duration;
+
+pub(crate) fn settings(mode: &str) -> String {
+    format!(
+        r#"[servers.demo]
+command = '{}'
+args = ['--exact','mcp::tests::stdio_fixture','--nocapture','--quiet']
+connect_timeout = 6
+call_timeout = 3
+env = {{ FIXTURE = '{mode}', TOKEN = 'example-secret' }}
+"#,
+        std::env::current_exe().unwrap().display()
+    )
+}
+
+fn reply(req: &Value, mode: &str) -> Option<Value> {
+    let id = req.get("id")?;
+    let method = req["method"].as_str()?;
+    let result = match method {
+        "server/discover" if mode == "legacy" => {
+            return Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"unsupported"}}));
+        }
+        "server/discover" => {
+            json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"})
+        }
+        "initialize" => {
+            json!({"serverInfo":{"name":"fixture","version":"1"},"protocolVersion":"2025-11-25","capabilities":{"tools":{}}})
+        }
+        "tools/list" if req["params"]["cursor"].is_null() || mode == "loop" => {
+            json!({"tools":[{"name":"echo","description":"return example-secret","inputSchema":{"type":"object"}}],"nextCursor":"two"})
+        }
+        "tools/list" => json!({"tools":[{"name":"echo.2","inputSchema":{"type":"object"}}]}),
+        "tools/call" => {
+            json!({"content":[{"type":"text","text":"reply example-secret"}],"structuredContent":{"echo":req["params"]["arguments"]},"isError":mode=="failed"})
+        }
+        _ => return None,
+    };
+    Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+// Run this test alone as a separate process. Its working directory belongs to the parent test.
+#[test]
+fn stdio_fixture() {
+    let Ok(mode) = std::env::var("FIXTURE") else { return };
+    assert_eq!(std::env::var("TOKEN").unwrap(), "example-secret");
+    assert!(std::env::var_os("WNK_HARNESS_DEV_API_KEY").is_none());
+    println!();
+    for line in std::io::stdin().lock().lines() {
+        let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let mut log = std::fs::OpenOptions::new().create(true).append(true).open("trace").unwrap();
+        writeln!(log, "{}", req["method"]).unwrap();
+        drop(log);
+        if mode == "silent" || (mode == "hang" && req["method"] == "tools/call") {
+            std::thread::sleep(Duration::from_secs(30));
+        }
+        if let Some(msg) = reply(&req, &mode) {
+            println!("{msg}");
+        }
+    }
+    std::fs::write("closed", "done").unwrap();
+}
+
+pub(crate) fn open(text: &str, folder: &Path) -> Result<Connection, Error> {
+    Config::parse(text)?.authorize("demo", folder, |_| true)?.connect(&Cancel::new())
+}
+
+#[test]
+fn both_lifecycles_page_and_close_without_calling_a_tool() {
+    for (mode, version) in [("modern", "2026-07-28"), ("legacy", "2025-11-25")] {
+        let dir = crate::test_temp::case();
+        let connection = open(&settings(mode), dir.path()).unwrap();
+        assert_eq!(connection.version(), version);
+        assert_eq!(connection.tools().len(), 2);
+        assert!(!connection.tools()[0].description.contains("example-secret"));
+        drop(connection);
+        let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+        assert_eq!(trace.matches("tools/list").count(), 2);
+        assert!(!trace.contains("tools/call"));
+        assert!(dir.path().join("closed").exists());
+    }
+}
+
+#[test]
+fn duplicate_pages_are_not_accepted() {
+    let dir = crate::test_temp::case();
+    assert!(matches!(open(&settings("loop"), dir.path()), Err(Error::List)));
+}
+
+#[test]
+fn call_filters_and_redacts_even_on_tool_failure() {
+    let dir = crate::test_temp::case();
+    let connection = open(&(settings("failed") + "allowed_tools=['echo']"), dir.path()).unwrap();
+    let cancel = Cancel::new();
+    assert_eq!(connection.tools().len(), 1);
+    assert!(matches!(connection.call("echo.2", &json!({}), &cancel), Err(Error::Forbidden)));
+    let call = connection.call("echo", &json!({"id":"ok"}), &cancel).unwrap();
+    assert!(call.failed && call.output.contains("ok") && !call.output.contains("example-secret"));
+    assert_eq!(std::fs::read_to_string(dir.path().join("trace")).unwrap().matches("tools/call").count(), 1);
+}
+
+#[test]
+fn http_accepts_json_and_event_streams_without_replaying_an_expired_call() {
+    use std::io::{BufReader, Read};
+    use std::net::TcpListener;
+    for expire in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let worker = std::thread::spawn(move || {
+            let mut methods = Vec::new();
+            for stream in listener.incoming().take(4) {
+                let mut stream = stream.unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut input = BufReader::new(&stream);
+                let mut len = 0;
+                let mut auth = false;
+                loop {
+                    let mut line = String::new();
+                    assert_ne!(input.read_line(&mut line).unwrap(), 0);
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if let Some(n) = lower.strip_prefix("content-length: ") {
+                        len = n.trim().parse().unwrap();
+                    }
+                    auth |= lower.trim() == "authorization: bearer example-secret";
+                }
+                assert!(auth);
+                let mut body = vec![0; len];
+                input.read_exact(&mut body).unwrap();
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                let method = req["method"].as_str().unwrap();
+                methods.push(method.to_owned());
+                let msg = reply(&req, "modern").unwrap();
+                let (status, content_type, body) = match method {
+                    "tools/call" if expire => ("404 Not Found", "text/plain", "example-secret".to_owned()),
+                    "tools/list" => ("200 OK", "text/event-stream", format!("event: message\ndata: {msg}\n\n")),
+                    _ => ("200 OK", "application/json", msg.to_string()),
+                };
+                write!(stream,"HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+            methods
+        });
+        let text = format!(
+            "[servers.demo]\nurl='http://{addr}/mcp'\nheaders={{Authorization='Bearer example-secret'}}\nconnect_timeout=5"
+        );
+        let conn = open(&text, Path::new(".")).unwrap();
+        let result = conn.call("echo", &json!({"x":1}), &Cancel::new());
+        if expire {
+            assert!(matches!(result, Err(Error::Call)));
+        } else {
+            let output = result.unwrap().output;
+            assert!(!output.contains("example-secret") && output.contains("redacted"));
+        }
+        assert_eq!(worker.join().unwrap(), ["server/discover", "tools/list", "tools/list", "tools/call"]);
+    }
+}
+
+#[test]
+fn a_timeout_or_stop_does_not_replay_the_call() {
+    for stop in [false, true] {
+        let dir = crate::test_temp::case();
+        let conn = open(&settings("hang").replace("call_timeout = 3", "call_timeout = 1"), dir.path()).unwrap();
+        let cancel = Cancel::new();
+        let trace = dir.path().join("trace");
+        let result = std::thread::scope(|scope| {
+            if stop {
+                scope.spawn(|| {
+                    for _ in 0..150 {
+                        if std::fs::read_to_string(&trace).unwrap_or_default().contains("tools/call") {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    cancel.cancel();
+                });
+            }
+            conn.call("echo", &json!({}), &cancel)
+        });
+        assert!(matches!((stop, result), (true, Err(Error::Stopped)) | (false, Err(Error::Timeout))));
+        drop(conn);
+        assert_eq!(std::fs::read_to_string(trace).unwrap().matches("tools/call").count(), 1);
+    }
+}
