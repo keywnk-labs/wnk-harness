@@ -2271,6 +2271,7 @@ name = "wnk-harness"
 version = "0.6.1"
 dependencies = [
  "anyhow",
+ "base64",
  "cap-std",
  "chrono",
  "dirs",

@@ -63,19 +63,44 @@ pub(super) fn failure(error: ServiceError, secrets: &Secrets) -> Error {
     if error.is_authorization_required() { Error::Auth } else { Error::Call(super::reason(error, secrets)) }
 }
 
+/// The engine accepts one image per tool result and shares the turn budget with host attachments.
+#[derive(Default)]
+pub(super) struct Image(pub Option<Vec<u8>>);
+
+impl Image {
+    pub fn take_block(&mut self, mime: &str, encoded: &str) -> &'static str {
+        use base64::prelude::{BASE64_STANDARD, Engine as _};
+        if self.0.is_none()
+            && mime.starts_with("image/")
+            && encoded.len() <= super::MESSAGE_BYTES
+            && let Ok(bytes) = BASE64_STANDARD.decode(encoded)
+            && crate::llm::images::mime_type(&bytes).ok() == Some(mime)
+        {
+            self.0 = Some(bytes);
+            "[MCP image]"
+        } else {
+            "[binary content omitted]"
+        }
+    }
+}
+
 // Remove protocol metadata and encoded bytes before rendering untrusted content as text.
-fn clean(value: &mut Value) {
+fn clean(value: &mut Value, image: &mut Image) {
     match value {
-        Value::Array(items) => items.iter_mut().for_each(clean),
+        Value::Array(items) => items.iter_mut().for_each(|v| clean(v, image)),
         Value::Object(fields) => {
             fields.remove("_meta");
-            if matches!(fields.get("type").and_then(Value::as_str), Some("image" | "audio")) {
-                fields.remove("data");
+            let key = if matches!(fields.get("type").and_then(Value::as_str), Some("image" | "audio")) {
+                "data"
+            } else {
+                "blob"
+            };
+            if let Some(Value::String(encoded)) = fields.remove(key) {
+                let mime = fields.get("mimeType").and_then(Value::as_str).unwrap_or("");
+                let note = image.take_block(mime, &encoded);
+                fields.insert(key.into(), json!(note));
             }
-            if let Some(blob) = fields.get_mut("blob") {
-                *blob = json!("[binary content omitted]");
-            }
-            fields.values_mut().for_each(clean);
+            fields.values_mut().for_each(|v| clean(v, image));
         }
         _ => {}
     }
@@ -86,6 +111,7 @@ pub(super) async fn run(
     name: &str,
     args: &Map<String, Value>,
     secrets: &Secrets,
+    image: &mut Image,
 ) -> Result<Option<ToolOutcome>, Error> {
     let caps = &service.peer_info().ok_or(Error::Closed)?.capabilities;
     let page = || -> Result<_, Error> {
@@ -117,7 +143,7 @@ pub(super) async fn run(
         }
         _ => return Ok(None),
     };
-    clean(&mut data);
+    clean(&mut data, image);
     secrets.scrub(&mut data);
     Ok(Some(ToolOutcome { output: truncate_head_tail(&data.to_string(), OUTPUT_CHAR_CAP), failed: false }))
 }

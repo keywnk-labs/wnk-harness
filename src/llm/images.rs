@@ -118,16 +118,20 @@ fn read_image(path: &Path, limit: usize) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn image_part(bytes: &[u8]) -> anyhow::Result<Value> {
+pub(crate) fn mime_type(bytes: &[u8]) -> anyhow::Result<&'static str> {
     // The host decodes images before use. Check the signature again here so that
     // changing the filename cannot label arbitrary data as an image.
-    let mime = match bytes {
+    Ok(match bytes {
         [0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', ..] => "image/png",
         [0xff, 0xd8, 0xff, ..] => "image/jpeg",
         [b'G', b'I', b'F', b'8', b'7' | b'9', b'a', ..] => "image/gif",
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
         _ => anyhow::bail!(tr!("Expected PNG, JPEG, GIF or WebP.", "請使用 PNG、JPEG、GIF 或 WebP 圖片。")),
-    };
+    })
+}
+
+fn image_part(bytes: &[u8]) -> anyhow::Result<Value> {
+    let mime = mime_type(bytes)?;
     let mut part = json!({ "type": "image_url", "image_url": {} });
     part["image_url"]["url"] = Value::String(format!("data:{mime};base64,{}", base64(bytes)));
     Ok(part)

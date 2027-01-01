@@ -85,11 +85,15 @@ impl AgentTool for External {
     }
 
     fn execute(&self, args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
-        match self.connection.call(&self.tool().name, args, ctx.cancel) {
+        self.execute_with_image(args, ctx).0
+    }
+    fn execute_with_image(&self, args: &Value, ctx: &ToolContext<'_>) -> (ToolOutcome, Option<Vec<u8>>) {
+        match self.connection.call_with_image(&self.tool().name, args, ctx.cancel) {
             Ok(result) => result,
-            Err(error) => {
-                ToolOutcome::failed(format!("MCP {}: {error}. The request was not repeated.", self.connection.name()))
-            }
+            Err(error) => (
+                ToolOutcome::failed(format!("MCP {}: {error}. The request was not repeated.", self.connection.name())),
+                None,
+            ),
         }
     }
 }

@@ -259,7 +259,9 @@ env = { API_KEY = "${SERVICE_KEY}" }
 - An approval permits the program to run under your account. Tool calls use the regular approval flow.
   `--yes` approves tool calls on connected servers. Subagents receive no MCP tools.
 - Tool descriptions, schemas and results go to the model. Treat them as untrusted input. The transcript includes tool results.
-  The client supports text and structured results. It omits non-text blocks. External changes have no harness rollback.
+  A vision model can also receive one PNG, JPEG, GIF or WebP per successful result.
+  The MIME type must match the signature. The engine applies the turn's image budget and keeps
+  bytes out of history. Text-only runs retain the text and image marker. External changes have no harness rollback.
 
 ### Read server content
 

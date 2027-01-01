@@ -91,6 +91,11 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
             json!({"tools":[{"name":"echo","description":"return example-secret","inputSchema":{"type":"object"}}],"nextCursor":"two"})
         }
         "tools/list" => json!({"tools":[{"name":"echo.2","inputSchema":{"type":"object"}}]}),
+        "tools/call" if mode == "images" => json!({"content":[
+            {"type":"image","mimeType":"image/gif","data":"iVBORw0KGgo="},
+            {"type":"image","mimeType":"image/png","data":"invalid!"},
+            {"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="},
+            {"type":"text","text":"diagram"}]}),
         "tools/call" if mode == "oversize" => json!({"content":[{"type":"text","text":"字".repeat(20000)}]}),
         "tools/call" => {
             json!({"content":[{"type":"text","text":"reply example-secret"}],"structuredContent":{"echo":req["params"]["arguments"]},"isError":mode=="failed"})
@@ -456,4 +461,15 @@ fn prompts_keep_roles_in_tool_data_and_validate_arguments() {
     assert_eq!(value["messages"][0]["content"]["text"], "Rust");
     assert_eq!(value["messages"][1]["role"], "assistant");
     assert_eq!(std::fs::read_to_string(dir.path().join("trace")).unwrap().matches("prompts/get").count(), 1);
+}
+
+#[test]
+fn image_bytes_are_separate_from_text_and_mime_is_checked() {
+    let dir = crate::test_temp::case();
+    let conn = open(&settings("images"), dir.path()).unwrap();
+    let (out, bytes) = conn.call_with_image("echo", &json!({}), &Cancel::new()).unwrap();
+    assert_eq!(bytes.unwrap(), b"\x89PNG\r\n\x1a\n");
+    assert_eq!(out.output.matches("omitted").count(), 2);
+    assert!(out.output.contains("diagram") && !out.output.contains("iVBOR"));
+    assert!(!conn.call("echo", &json!({}), &Cancel::new()).unwrap().output.contains("iVBOR"));
 }

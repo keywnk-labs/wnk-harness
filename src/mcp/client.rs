@@ -31,11 +31,12 @@ pub struct Tool {
     pub schema: Value,
 }
 
+type Output = (ToolOutcome, Option<Vec<u8>>);
 struct Call {
     name: String,
     args: serde_json::Map<String, Value>,
     cancel: Cancel,
-    reply: mpsc::Sender<Result<ToolOutcome, Error>>,
+    reply: mpsc::Sender<Result<Output, Error>>,
 }
 
 /// A server that is connected. Closing it, or dropping it, ends the program it started and
@@ -69,6 +70,11 @@ impl Connection {
 
     /// Low-level operation for a host that has already obtained tool approval.
     pub fn call(&self, tool: &str, args: &Value, cancel: &Cancel) -> Result<ToolOutcome, Error> {
+        self.call_with_image(tool, args, cancel).map(|(outcome, _)| outcome)
+    }
+
+    /// Like [Self::call], also returning the first supported image outside the transcript.
+    pub fn call_with_image(&self, tool: &str, args: &Value, cancel: &Cancel) -> Result<Output, Error> {
         if !self.tools.iter().any(|t| t.name == tool) {
             return Err(Error::Forbidden);
         }
@@ -348,9 +354,10 @@ async fn invoke(
     name: String,
     args: serde_json::Map<String, Value>,
     secrets: &Secrets,
-) -> Result<ToolOutcome, Error> {
-    if let Some(result) = super::operations::run(service, &name, &args, secrets).await? {
-        return Ok(result);
+) -> Result<Output, Error> {
+    let mut image = super::operations::Image::default();
+    if let Some(result) = super::operations::run(service, &name, &args, secrets, &mut image).await? {
+        return Ok((result, image.0));
     }
     let request = CallToolRequestParams::new(name).with_arguments(args);
     let result = service.call_tool(request).await.map_err(|error| super::operations::failure(error, secrets))?;
@@ -358,6 +365,7 @@ async fn invoke(
     for block in result.content {
         match block {
             ContentBlock::Text(text) => parts.push(text.text),
+            ContentBlock::Image(block) => parts.push(image.take_block(&block.mime_type, &block.data).into()),
             _ => parts.push("[non-text MCP content omitted]".into()),
         }
     }
@@ -369,5 +377,6 @@ async fn invoke(
     }
     // As much as a command may say, and its end as well as its beginning: that is where a result or a failure is.
     let output = truncate_head_tail(&secrets.clean(&parts.join("\n")), OUTPUT_CHAR_CAP);
-    Ok(ToolOutcome { output, failed: result.is_error.unwrap_or(false) })
+    let failed = result.is_error.unwrap_or(false);
+    Ok((ToolOutcome { output, failed }, if failed { None } else { image.0 }))
 }
