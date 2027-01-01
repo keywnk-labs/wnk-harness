@@ -142,18 +142,18 @@ pub(crate) fn window_exceeded(error: &anyhow::Error) -> bool {
 /// exceed `context_window` on strict vLLM servers. `held` is how many
 /// tokens `messages` come to, as far as it is known: the more of what the
 /// server last counted and what they look like.
-pub fn build_chat_body<'a>(model: &ResolvedModel, messages: &'a [Value], tools: &Value, held: u64) -> ChatBody<'a> {
+pub fn build_chat_body<'a>(model: &ResolvedModel, messages: &'a [Value], tools: &'a Value, held: u64) -> ChatBody<'a> {
     let mut map = serde_json::Map::new();
     for (k, v) in &model.extra_body {
         map.insert(k.clone(), v.clone());
     }
     map.remove("messages");
+    map.remove("tools");
     map.insert("model".into(), json!(model.id));
-    if tools.as_array().is_some_and(|arr| !arr.is_empty()) {
-        map.insert("tools".into(), tools.clone());
+    let tools = tools.as_array().is_some_and(|list| !list.is_empty()).then_some(tools);
+    if tools.is_some() {
         map.insert("tool_choice".into(), json!("auto"));
     } else {
-        map.remove("tools");
         map.remove("tool_choice");
     }
     // Apply window retries to both ways of setting the limit. Otherwise an extra_body
@@ -165,16 +165,19 @@ pub fn build_chat_body<'a>(model: &ResolvedModel, messages: &'a [Value], tools: 
     }
     map.insert("stream".into(), json!(true));
     map.insert("stream_options".into(), json!({ "include_usage": true }));
-    ChatBody { fields: map, messages }
+    ChatBody { fields: map, messages, tools }
 }
 
-/// One `/chat/completions` request. The messages are borrowed, so a long
-/// conversation is not copied for every step.
+/// One `/chat/completions` request. The messages and the tools are borrowed, so a long
+/// conversation and a long list of tools are not copied for every step.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct ChatBody<'a> {
     #[serde(flatten)]
     pub fields: serde_json::Map<String, Value>,
     pub messages: &'a [Value],
+    /// `None`: the request offers no tool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tools: Option<&'a Value>,
 }
 
 impl ChatBody<'_> {
