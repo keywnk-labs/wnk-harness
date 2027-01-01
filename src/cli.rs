@@ -155,6 +155,18 @@ pub enum What {
 
 pub use crate::turn::commands::Local;
 
+impl What {
+    /// Whether it may ask the user, or be stopped and steered. At a terminal the keyboard is
+    /// read for such a command, and left to the shell for any other.
+    pub fn takes_input(&self) -> bool {
+        match self {
+            Self::Run | Self::Continue => true,
+            Self::Mcp(command) => command.connects(),
+            _ => false,
+        }
+    }
+}
+
 impl Local {
     fn run(
         self,
@@ -478,44 +490,59 @@ enum Typed {
     Said(String),
     /// A turn with this prompt, and a skill for it alone.
     Ask(String, Option<String>),
+    /// To leave the terminal.
+    Exit,
 }
 
-impl Typed {
-    fn read(
-        line: &str,
-        engine: &Engine,
-        options: &Options,
-        resume: &mut Option<String>,
-        notes: &mut dyn Write,
-    ) -> anyhow::Result<Self> {
+/// A conversation at a keyboard: what goes on from one line to the next.
+struct Talk<'a> {
+    engine: &'a Engine,
+    options: &'a Options,
+    keyboard: &'a Keyboard,
+    /// The thread the next turn goes on with.
+    resume: Option<String>,
+    mcp: mcp::Session,
+}
+
+impl Talk<'_> {
+    /// Every command of the prompt is told apart here, and nowhere else.
+    fn read(&mut self, line: &str, notes: &mut dyn Write) -> anyhow::Result<Typed> {
+        let Self { engine, options, keyboard, resume, mcp } = self;
         let (command, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let args = args.trim();
         Ok(match (Local::parse(command), command) {
+            (None, "/exit" | "/quit") if args.is_empty() => Typed::Exit,
+            (None, "/mcp") => {
+                // Connecting can ask about a server, and can be stopped like a turn.
+                let mut steering = Steering::new(Some(keyboard), false);
+                let said = McpCommand::interactive(args).and_then(|op| mcp.command(op, options, &mut steering, notes));
+                if steering.exit { Typed::Exit } else { Typed::Said(said?) }
+            }
             (None, "/skills") => {
                 anyhow::ensure!(args.is_empty(), "usage: /skills");
-                Self::Said(skills::list(options, notes)?)
+                Typed::Said(skills::list(options, notes)?)
             }
             (None, "/skill") => {
                 let (name, task) = skills::invocation(args)?;
-                Self::Ask(task.into(), Some(name.into()))
+                Typed::Ask(task.into(), Some(name.into()))
             }
             (None, "/steer") if !args.is_empty() => {
                 writeln!(notes, "{}", tr!("Starting a new turn.", "正在開始新回合。"))?;
-                Self::Ask(args.into(), None)
+                Typed::Ask(args.into(), None)
             }
             (None, "/stop" | "/status" | "/steer") => {
-                Self::Said(tr!("No active turn.", "目前沒有執行中的回合。").into())
+                Typed::Said(tr!("No active turn.", "目前沒有執行中的回合。").into())
             }
             (Some(_), _) | (None, "/continue") if !args.is_empty() => anyhow::bail!("unexpected argument"),
-            (Some(local), _) => Self::Said(local.run(engine, resume.as_deref(), options, notes)?),
-            (None, "/continue") => Self::Ask(resume_plan(engine.threads(), resume.as_deref())?, None),
-            (None, "/repo-map") => Self::Said(repo_map(options, args)?),
+            (Some(local), _) => Typed::Said(local.run(engine, resume.as_deref(), options, notes)?),
+            (None, "/continue") => Typed::Ask(resume_plan(engine.threads(), resume.as_deref())?, None),
+            (None, "/repo-map") => Typed::Said(repo_map(options, args)?),
             (None, "/usage" | "/cost" | "/context") => {
-                Self::Said(usage::interactive(&options.home(), resume.as_deref(), command, args)?)
+                Typed::Said(usage::interactive(&options.home(), resume.as_deref(), command, args)?)
             }
             _ => match sessions::interactive(engine.threads(), resume, line)? {
-                Some(message) => Self::Said(message),
-                None => Self::Ask(line.into(), None),
+                Some(message) => Typed::Said(message),
+                None => Typed::Ask(line.into(), None),
             },
         })
     }
@@ -660,7 +687,8 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
                 return Ok(i32::from(ended.failed));
             }
             // A conversation: a turn a line, until the input ends.
-            let mut resume = options.resume.clone();
+            let mut talk =
+                Talk { engine: &engine, options: &options, keyboard: &keyboard, resume: options.resume.clone(), mcp };
             let mut late: Option<String> = None;
             loop {
                 let (prompt, skill) = if let Some(instruction) = late.take() {
@@ -678,41 +706,26 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
                     if line.is_empty() {
                         continue;
                     }
-                    if matches!(line, "/exit" | "/quit") {
-                        return Ok(0);
-                    }
-                    if line.split_whitespace().next() == Some("/mcp") {
-                        let mut controls = Steering::new(Some(&keyboard), false);
-                        let result = McpCommand::interactive(&line[4..])
-                            .and_then(|op| mcp.command(op, &options, &mut controls, notes));
-                        if controls.exit {
-                            return Ok(0);
-                        }
-                        match result {
-                            Ok(message) => writeln!(notes, "{message}")?,
-                            Err(error) => writeln!(notes, "error: {error:#}")?,
-                        }
-                        continue;
-                    }
-                    match Typed::read(line, &engine, &options, &mut resume, notes) {
+                    match talk.read(line, notes) {
                         Ok(Typed::Ask(prompt, skill)) => (prompt, skill),
                         Ok(Typed::Said(message)) => {
                             writeln!(notes, "{}", message.trim_end())?;
                             continue;
                         }
+                        Ok(Typed::Exit) => return Ok(0),
                         Err(error) => {
                             writeln!(notes, "error: {error:#}")?;
                             continue;
                         }
                     }
                 };
-                let ended = turn(prompt, resume.clone(), skill).run(&mut mcp, Some(&keyboard), out, notes)?;
+                let ended = turn(prompt, talk.resume.clone(), skill).run(&mut talk.mcp, Some(&keyboard), out, notes)?;
                 if ended.exit {
                     return Ok(0);
                 }
                 late = ended.late;
                 // A turn that failed before its thread was there goes on with the one before.
-                resume = ended.session.or(resume);
+                talk.resume = ended.session.or(talk.resume.take());
             }
         }
     }
@@ -880,15 +893,18 @@ mod tests {
         .unwrap();
         let command = parse(["--home", dir.to_str().unwrap()].map(String::from)).unwrap();
         // None of these starts a turn, so no server is asked.
-        let typed =
-            Keyboard::start(&b"/status\n\n/skills all\n/skill review\n/plan\n/usage all\n/exit\nnot read\n"[..]);
+        let typed = Keyboard::start(
+            &b"/status\n\n/skills all\n/skill review\n/plan\n/usage all\n/mcp\n/mcp bogus\n/exit\nnot read\n"[..],
+        );
         let (mut out, mut notes) = (Vec::new(), Vec::new());
         assert_eq!(run_with(command, Input::Keyboard(typed), &mut out, &mut notes).unwrap(), 0);
         assert!(out.is_empty());
         assert_eq!(
             String::from_utf8(notes).unwrap(),
             "> No active turn.\n> > error: usage: /skills\n> error: /skill <name> <task>\n\
-             > error: Select a conversation with --resume <id>\n> No usage recorded.\n> "
+             > error: Select a conversation with --resume <id>\n> No usage recorded.\n\
+             > No MCP servers. Run --mcp-init to create mcp/mcp.toml.\n\
+             > error: /mcp [list | reload | tools [name] | test <name> | enable <name> | disable <name>]\n> "
         );
     }
 }

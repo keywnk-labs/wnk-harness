@@ -34,6 +34,11 @@ pub enum Operation {
 }
 
 impl Operation {
+    /// Whether it reaches a server. The others only read the settings.
+    pub fn connects(&self) -> bool {
+        matches!(self, Self::Test(_) | Self::Tools(_))
+    }
+
     pub(in crate::cli) fn interactive(args: &str) -> anyhow::Result<Self> {
         let args: Vec<_> = args.split_whitespace().collect();
         Ok(match args.as_slice() {
@@ -67,7 +72,7 @@ impl Session {
             }
             return Ok(path.display().to_string());
         }
-        if matches!(op, Operation::Test(_) | Operation::Tools(_)) {
+        if op.connects() {
             let name = match &op {
                 Operation::Test(name) | Operation::Tools(Some(name)) => Some(name.as_str()),
                 _ => None,
