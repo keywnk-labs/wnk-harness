@@ -24,7 +24,6 @@ pub struct Engine {
     native: bool,
     pub(super) subagent_edits: bool,
     pub(crate) transport: Arc<dyn Transport>,
-    pub(crate) observe: Option<Arc<dyn Fn(crate::usage::Attempt) + Send + Sync>>,
     pub(super) hook: Option<Arc<dyn super::hooks::ToolHook>>,
 }
 
@@ -44,7 +43,6 @@ impl Engine {
             threads,
             tools: Arc::new(core_tools(Arc::new(StdShell))),
             transport: Arc::new(HttpTransport),
-            observe: None,
             hook: None,
             native: true,
             subagent_edits: false,
@@ -446,7 +444,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn meter_observes_each_completed_request_of_a_turn_its_child_and_a_manual_summary() {
+    fn usage_is_reported_once_for_each_completed_request_of_a_turn_its_child_and_a_summary() {
         use crate::UsageKind::{Compaction, Conversation, Subagent};
         let reply = answer(json!({"content":"done"}), "stop").replace(
             "data: [DONE]",
@@ -464,19 +462,20 @@ pub(crate) mod tests {
         config.push_str("max_tokens = 4096\nprice = { input = 10, output = 20 }\n");
         std::fs::write(path, config).unwrap();
         request.project_rules = true;
-        let (tx, rx) = mpsc::channel();
-        let engine = engine.with_usage_observer(move |attempt| tx.send(attempt).unwrap());
-        let events = run(&engine, request, true);
-        let Event::Started { session, .. } = &events[0] else { panic!("{events:?}") };
-        engine.compact(session, None, &crate::Cancel::new()).unwrap();
-        let records: Vec<_> = rx.try_iter().collect();
+        let mut events = run(&engine, request, true);
+        let Event::Started { session, .. } = events[0].clone() else { panic!("{events:?}") };
+        engine.compact_with(&session, None, &crate::Cancel::new(), &mut |event| events.push(event)).unwrap();
+        let used: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Usage(used) => Some(used),
+                _ => None,
+            })
+            .collect();
         // The request that the server refused reported nothing to count.
-        assert_eq!(
-            records.iter().map(|r| r.kind).collect::<Vec<_>>(),
-            [Conversation, Subagent, Conversation, Compaction]
-        );
-        assert_eq!(records[0].tokens.total, None);
-        assert_eq!(records[1].tokens.cost(records[1].price.unwrap()), Some(160));
+        assert_eq!(used.iter().map(|u| u.kind).collect::<Vec<_>>(), [Conversation, Subagent, Conversation, Compaction]);
+        assert_eq!(used[0].tokens.total, None);
+        assert_eq!(used[1].tokens.cost(used[1].price.unwrap()), Some(160));
     }
 
     #[test]
@@ -565,6 +564,7 @@ pub(crate) mod tests {
         let handle = engine.start(request, Box::new(move |event| drop(tx.send(event))));
         let recv = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let Event::Started { session, .. } = recv() else { panic!() };
+        assert!(matches!(recv(), Event::Usage(_)));
         let Event::NeedsApproval(ask) = recv() else { panic!() };
         assert!(handle.steer("one", "Avoid writes"));
         assert!(handle.steer("two", "Explain instead"));
@@ -602,6 +602,7 @@ pub(crate) mod tests {
         let handle = engine.start(request, Box::new(move |event| drop(tx.send(event))));
         let recv = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let Event::Started { session, .. } = recv() else { panic!() };
+        assert!(matches!(recv(), Event::Usage(_)));
         let Event::NeedsApproval(ask) = recv() else { panic!() };
         assert!(handle.steer("one", "Keep the public API"));
         handle.answer(&ask.id, true);
@@ -686,6 +687,7 @@ pub(crate) mod tests {
         let handle = engine.start(req.clone(), Box::new(move |event| drop(tx.send(event))));
         let recv = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let Event::Started { session, .. } = recv() else { panic!() };
+        assert!(matches!(recv(), Event::Usage(_)));
         let Event::NeedsApproval(ask) = recv() else { panic!() };
         req.resume = Some(session.clone());
         req.prompt = "other".into();
@@ -945,7 +947,7 @@ pub(crate) mod tests {
         let events = run(&engine, req.clone(), true);
         assert!(!events.iter().any(|event| matches!(event, Event::PlanUpdated(_))));
         assert!(!events.iter().any(|event| matches!(event, Event::Text(t) if t.contains("SQLite"))));
-        assert!(events.iter().any(|event| matches!(event, Event::Usage { tokens: 590, .. })));
+        assert!(events.iter().any(|event| matches!(event, Event::Usage(used) if used.tokens.total == Some(590))));
         assert!(!events.iter().any(|event| matches!(event, Event::Context { .. })));
         req.turn_context.clear();
         run(&engine, req, true);
@@ -1492,7 +1494,7 @@ pub(crate) mod tests {
         let used: u64 = first
             .iter()
             .filter_map(|event| match event {
-                Event::Usage { tokens, .. } => Some(*tokens),
+                Event::Usage(used) => used.tokens.total,
                 _ => None,
             })
             .sum();

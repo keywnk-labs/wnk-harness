@@ -5,16 +5,14 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, bail};
 use chrono::{DateTime, Datelike, Days, Local, NaiveDate};
 use serde::{Deserialize, Serialize};
 
-use crate::usage::Attempt;
-use crate::util::lock;
-use crate::{Engine, UsageKind};
+use crate::UsageKind;
+use crate::usage::Usage;
 
 #[derive(Serialize, Deserialize)]
 struct Record {
@@ -22,7 +20,7 @@ struct Record {
     session: String,
     elapsed_ms: u64,
     tools: u64,
-    requests: Vec<Attempt>,
+    requests: Vec<Usage>,
 }
 
 impl Record {
@@ -47,34 +45,25 @@ impl Record {
     }
 }
 
+/// What one turn or local command used, from its [`Event::Usage`](crate::Event::Usage) reports.
 pub(super) struct Meter {
     start: Instant,
-    requests: Arc<Mutex<Vec<Attempt>>>,
+    pub requests: Vec<Usage>,
     pub tools: u64,
 }
 
 impl Meter {
-    pub fn begin(engine: &Engine) -> (Self, Engine) {
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let collected = requests.clone();
-        let prior = engine.observe.clone();
-        let engine = engine.clone().with_usage_observer(move |attempt| {
-            if let Some(observe) = &prior {
-                observe(attempt.clone());
-            }
-            lock(&collected).push(attempt);
-        });
-        (Self { start: Instant::now(), requests, tools: 0 }, engine)
+    pub fn begin() -> Self {
+        Self { start: Instant::now(), requests: Vec::new(), tools: 0 }
     }
 
     pub fn finish(self, session: &str, home: Option<&Path>, notes: &mut dyn Write) -> io::Result<()> {
-        let requests = std::mem::take(&mut *lock(&self.requests));
+        let Self { start, requests, tools } = self;
         let Some(first) = requests.first() else { return Ok(()) };
         let mut totals = Totals::default();
         for request in &requests {
             totals.add(request);
         }
-        let tools = self.tools;
         let stats = totals.summary();
         let model = &first.model;
         let context = context(&requests).map(|s| format!(" · {s}")).unwrap_or_default();
@@ -84,7 +73,7 @@ impl Meter {
             let record = Record {
                 at: Local::now().to_rfc3339(),
                 session: session.to_owned(),
-                elapsed_ms: self.start.elapsed().as_millis() as u64,
+                elapsed_ms: start.elapsed().as_millis() as u64,
                 tools,
                 requests,
             };
@@ -96,7 +85,7 @@ impl Meter {
     }
 }
 
-fn context(requests: &[Attempt]) -> Option<String> {
+fn context(requests: &[Usage]) -> Option<String> {
     let last = requests.iter().rev().find(|r| r.kind == UsageKind::Conversation)?;
     let tokens = last.tokens.total?;
     let window = last.window.max(1);
@@ -117,8 +106,8 @@ struct Totals {
 }
 
 impl Totals {
-    fn add(&mut self, attempt: &Attempt) {
-        let t = attempt.tokens;
+    fn add(&mut self, used: &Usage) {
+        let t = used.tokens;
         let count = |sum: &mut Option<u128>, n: Option<u64>| {
             if let Some(n) = n {
                 *sum.get_or_insert(0) += u128::from(n);
@@ -133,7 +122,7 @@ impl Totals {
             self.missing += 1;
         }
         if let Some(value) =
-            attempt.price.and_then(|price| t.cost(price)).and_then(|v| v.checked_add(self.cost.unwrap_or_default()))
+            used.price.and_then(|price| t.cost(price)).and_then(|v| v.checked_add(self.cost.unwrap_or_default()))
         {
             self.cost = Some(value);
         } else {
@@ -285,11 +274,13 @@ fn no_records() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Engine;
     use crate::llm::models::Price;
     use crate::usage::Tokens;
+    use std::sync::Arc;
 
-    fn sample(kind: UsageKind) -> Attempt {
-        Attempt {
+    fn sample(kind: UsageKind) -> Usage {
+        Usage {
             model: "local/chat".into(),
             kind,
             window: 1000,
@@ -349,16 +340,16 @@ mod tests {
             ("2026-01-01", "root", UsageKind::Compaction),
             ("2026-01-02", "other", UsageKind::Subagent),
         ] {
-            let mut attempt = sample(kind);
+            let mut used = sample(kind);
             if session == "other" {
-                attempt.model = "local/other".into();
+                used.model = "local/other".into();
             }
             Record {
                 at: format!("{day}T00:00:00+08:00"),
                 session: session.into(),
                 elapsed_ms: 1,
                 tools: 2,
-                requests: vec![attempt],
+                requests: vec![used],
             }
             .append(&home)
             .unwrap();

@@ -279,10 +279,7 @@ pub(super) fn run_turn(
                     }
                 });
             let error = match answered {
-                Ok(response) => {
-                    engine.record_attempt(&model, kind, &response);
-                    break response;
-                }
+                Ok(response) => break response,
                 Err(error) if client::window_exceeded(&error) && !shared.is_stopped() => error,
                 Err(error) => return Err(error),
             };
@@ -309,7 +306,7 @@ pub(super) fn run_turn(
         }
         said_text_earlier |= step_said_text;
 
-        if let Some(total_toks) = report_usage(&response, events, kind) {
+        if let Some(total_toks) = report_usage(&response, &model, kind, events) {
             // The answer is counted in it: so is everything up to it.
             (window.server_total, window.counted) = (total_toks, messages.len() + 1);
             events(Event::Context { tokens: total_toks });
@@ -503,21 +500,22 @@ fn guidance(input: &[(String, String)]) -> String {
         .join("\n\n")
 }
 
-/// Summaries and child turns add to usage without changing the parent's context size.
+/// Report what one completed request used. Returns its total: summaries and child turns add to
+/// usage without changing the parent's context size.
 pub(crate) fn report_usage(
-    response: &client::StepResponse,
-    events: &mut (dyn FnMut(Event) + Send),
+    reply: &client::StepResponse,
+    model: &ResolvedModel,
     kind: crate::UsageKind,
+    events: &mut (dyn FnMut(Event) + Send),
 ) -> Option<u64> {
-    let tokens = response.total_tokens?;
-    events(Event::Usage {
+    events(Event::Usage(crate::usage::Usage {
+        model: model.key.clone(),
         kind,
-        tokens,
-        input: response.prompt_tokens,
-        output: response.completion_tokens,
-        cache_read: response.cached_tokens,
-    });
-    Some(tokens)
+        window: model.context_window,
+        price: model.price,
+        tokens: reply.tokens,
+    }));
+    reply.tokens.total
 }
 
 type CallKey = (String, String);

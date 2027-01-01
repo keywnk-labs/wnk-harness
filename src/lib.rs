@@ -140,14 +140,8 @@ pub enum Event {
     Text(String),
     /// The last successful structured plan update in this turn, once its answer is complete.
     PlanUpdated(turn::plan::Plan),
-    /// Total tokens reported for one model request, including its reply.
-    Usage {
-        kind: UsageKind,
-        tokens: u64,
-        input: Option<u64>,
-        output: Option<u64>,
-        cache_read: Option<u64>,
-    },
+    /// What one completed model request used, with the model and the price that applied.
+    Usage(usage::Usage),
     /// How many tokens the conversation holds now.
     Context {
         tokens: u64,

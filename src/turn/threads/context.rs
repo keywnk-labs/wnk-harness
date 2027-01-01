@@ -159,8 +159,7 @@ impl Engine {
         // Even a discarded summary costs tokens. Its separate request does not
         // measure the conversation's current context.
         if let Ok(reply) = &response {
-            self.record_attempt(model, crate::UsageKind::Compaction, reply);
-            runner::report_usage(reply, events, crate::UsageKind::Compaction);
+            runner::report_usage(reply, model, crate::UsageKind::Compaction, events);
         }
         let written = match response {
             Ok(reply) if !reply.cut_off && reply.tool_calls.is_empty() && !reply.text.trim().is_empty() => {
@@ -229,15 +228,8 @@ mod tests {
         drop(writer);
         let result = engine.compact_with("short", None, &Cancel::new(), &mut |event| events.push(event)).unwrap();
         assert!(result.is_none());
-        assert_eq!(
-            events,
-            [Event::Usage {
-                kind: crate::UsageKind::Compaction,
-                tokens: 590,
-                input: Some(560),
-                output: Some(30),
-                cache_read: Some(128)
-            }]
-        );
+        let [Event::Usage(used)] = events.as_slice() else { panic!("{events:?}") };
+        let counted = crate::usage::Tokens { total: Some(590), input: Some(560), output: Some(30), cached: Some(128) };
+        assert_eq!((used.kind, used.tokens), (crate::UsageKind::Compaction, counted));
     }
 }

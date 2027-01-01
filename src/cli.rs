@@ -150,14 +150,18 @@ impl Local {
         notes: &mut dyn Write,
     ) -> anyhow::Result<String> {
         let id = id.ok_or_else(|| anyhow::anyhow!("Select a conversation with --resume <id>"))?;
-        let (meter, engine) = usage::Meter::begin(engine);
+        let mut meter = usage::Meter::begin();
         let result = self.execute(
-            &engine,
+            engine,
             id,
             options.model.as_deref(),
             options.cwd.as_deref().unwrap_or_else(|| std::path::Path::new(".")),
             None,
-            &mut |_| {},
+            &mut |event| {
+                if let Event::Usage(used) = event {
+                    meter.requests.push(used);
+                }
+            },
         );
         meter.finish(id, Some(&options.home()), notes)?;
         result
@@ -309,7 +313,7 @@ impl Turn<'_> {
                 return Ok(Ended { session: None, failed: true });
             }
         };
-        let (mut meter, engine) = usage::Meter::begin(engine);
+        let mut meter = usage::Meter::begin();
         let (sender, received) = mpsc::channel();
         let running = engine.start_with(request, tools, Box::new(move |event| drop(sender.send(event))));
         let mut steering = Steering::new(controls.into(), running.clone());
@@ -344,7 +348,8 @@ impl Turn<'_> {
                     }
                 }
                 Event::Steered(id) => steering.applied(&id, notes)?,
-                Event::Usage { .. } | Event::Context { .. } | Event::PlanUpdated(_) | Event::ToolImage { .. } => {}
+                Event::Usage(used) => meter.requests.push(used),
+                Event::Context { .. } | Event::PlanUpdated(_) | Event::ToolImage { .. } => {}
                 Event::NeedsApproval(ask) if ask.is_plan_update() => running.answer(&ask.id, true),
                 Event::NeedsApproval(ask) => {
                     end_line(&mut said, out)?;

@@ -98,8 +98,8 @@ The CLI appends one record per turn or manual compaction to `usage/YYYY-MM.jsonl
 date when it ends. Records include the thread ID, duration, tool count and each completed model request with its price,
 including summaries and delegated work. A request that failed reported no usage and is not recorded.
 They exclude prompts, replies and credentials. Historical totals survive
-thread cleanup. Forks start at zero. Earlier transcripts have no usage records. Rust hosts can collect the same
-measurements with `Engine::with_usage_observer` on a clone for each turn.
+thread cleanup. Forks start at zero. Earlier transcripts have no usage records. Rust hosts receive the same
+measurements in `Event::Usage`, each with the model and the price that applied.
 
 ## Use Agent Skills
 
@@ -292,7 +292,7 @@ The Rust crate is `wnk_harness`. The host supplies configuration paths and handl
 4. Save the session ID from `Event::Started`. Pass it in `Request::resume` for the next turn.
 
 Use `Engine::start_with` to supply extra tools for one turn.
-Sum `Event::Usage` for all model requests, including automatic summaries and delegated work.
+Sum `Event::Usage` for all completed model requests, including automatic summaries and delegated work.
 Use `Event::Context` for the current conversation size. A summary request leaves this value unchanged.
 Calling `TurnHandle::stop` interrupts an active HTTP stream. A damaged stream ends the turn with an error.
 If you implement `ShellRunner`, apply `ctx.shell_env()?` to the child command and keep `ctx.workspace` as its working directory.

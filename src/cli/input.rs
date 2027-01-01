@@ -320,6 +320,7 @@ mod tests {
         let handle = engine.start(req, Box::new(move |event| tx.send(event).unwrap()));
         let recv = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let Event::Started { session, .. } = recv() else { panic!() };
+        assert!(matches!(recv(), Event::Usage(_)));
         let Event::NeedsApproval(ask) = recv() else { panic!() };
         let mut keyboard = Keyboard::start(&b"/steer explain instead\n"[..]);
         let mut steering = Steering::new(Controls::Live { keyboard: &mut keyboard, yes: false }, handle.clone());
@@ -349,6 +350,7 @@ mod tests {
         let handle = engine.start(request, Box::new(move |event| tx.send(event).unwrap()));
         let recv = || rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(matches!(recv(), Event::Started { .. }));
+        assert!(matches!(recv(), Event::Usage(_)));
         let Event::NeedsApproval(ask) = recv() else { panic!() };
         let mut keyboard = Keyboard::start(&b"/stop\nnext prompt\n"[..]);
         let mut steering = Steering::new(Controls::Live { keyboard: &mut keyboard, yes: false }, handle);

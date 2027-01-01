@@ -1,11 +1,10 @@
-//! Per-request measurements for hosts that need a cost ledger, including requests without usage.
-//! Use [`Engine::with_usage_observer`] on a clone for one turn. Do not also sum [`crate::Event::Usage`].
+//! What a completed model request used, as its server reported it, and what that costs.
+//! [`Event::Usage`](crate::Event::Usage) carries one [`Usage`] for each request: those of the
+//! conversation, of its summaries and of delegated work. A request that failed reports none.
 
-use crate::llm::client::StepResponse;
-use crate::llm::models::{Price, ResolvedModel};
-use crate::{Engine, UsageKind};
+use crate::UsageKind;
+use crate::llm::models::Price;
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 
 /// Token counts reported by the provider. Cached tokens are part of the input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,46 +28,17 @@ impl Tokens {
     }
 }
 
-impl From<&StepResponse> for Tokens {
-    fn from(reply: &StepResponse) -> Self {
-        Self {
-            total: reply.total_tokens,
-            input: reply.prompt_tokens,
-            output: reply.completion_tokens,
-            cached: reply.cached_tokens,
-        }
-    }
-}
-
 /// One completed request. No prompts, URLs, headers or response content are retained.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Attempt {
+pub struct Usage {
+    /// `provider/model-id`.
     pub model: String,
     pub kind: UsageKind,
+    /// The context window of the model, to measure the conversation against.
     pub window: u64,
+    /// The price that applied to this request.
     pub price: Option<Price>,
     pub tokens: Tokens,
-}
-
-impl Engine {
-    /// Observe each completed request, including delegated work and manual compactions.
-    /// A request that failed reported no usage and is not observed.
-    /// Called synchronously. The observer should return promptly.
-    pub fn with_usage_observer(mut self, observe: impl Fn(Attempt) + Send + Sync + 'static) -> Self {
-        self.observe = Some(Arc::new(observe));
-        self
-    }
-
-    pub(crate) fn record_attempt(&self, model: &ResolvedModel, kind: UsageKind, reply: &StepResponse) {
-        let Some(observe) = &self.observe else { return };
-        observe(Attempt {
-            model: model.key.clone(),
-            kind,
-            window: model.context_window,
-            price: model.price,
-            tokens: reply.into(),
-        });
-    }
 }
 
 #[cfg(test)]

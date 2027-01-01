@@ -208,11 +208,8 @@ pub enum StreamDelta {
 pub struct StepResponse {
     pub text: String,
     pub tool_calls: Vec<AssembledToolCall>,
-    /// Total tokens in the conversation (`prompt + completion`) when reported.
-    pub total_tokens: Option<u64>,
-    pub prompt_tokens: Option<u64>,
-    pub completion_tokens: Option<u64>,
-    pub cached_tokens: Option<u64>,
+    /// What the server counted. Its total is the conversation so far with this answer.
+    pub tokens: Tokens,
     /// The answer ends where the tokens it may take ran out
     /// (`finish_reason: "length"`), not where the model was done.
     pub cut_off: bool,
@@ -674,15 +671,7 @@ impl StreamParser {
                 arguments: if call.arguments.trim().is_empty() { "{}".to_string() } else { call.arguments },
             })
             .collect();
-        StepResponse {
-            text: self.text,
-            tool_calls,
-            total_tokens: self.tokens.total,
-            prompt_tokens: self.tokens.input,
-            completion_tokens: self.tokens.output,
-            cached_tokens: self.tokens.cached,
-            cut_off: self.cut_off,
-        }
+        StepResponse { text: self.text, tool_calls, tokens: self.tokens, cut_off: self.cut_off }
     }
 }
 
@@ -738,7 +727,7 @@ mod tests {
         );
         let answer = stream(body).unwrap();
         assert_eq!(answer.text, "Hi");
-        assert_eq!(answer.total_tokens, Some(42));
+        assert_eq!(answer.tokens.total, Some(42));
     }
 
     #[test]
@@ -829,10 +818,8 @@ mod tests {
                 arguments: "{\"path\":\"a.rs\"}".into()
             }]
         );
-        assert_eq!(finished.total_tokens, Some(1280));
-        assert_eq!(finished.prompt_tokens, Some(1200));
-        assert_eq!(finished.completion_tokens, Some(80));
-        assert_eq!(finished.cached_tokens, Some(1024));
+        let counted = Tokens { total: Some(1280), input: Some(1200), output: Some(80), cached: Some(1024) };
+        assert_eq!(finished.tokens, counted);
         assert!(!finished.cut_off);
 
         // An answer that ran out of tokens says so.
