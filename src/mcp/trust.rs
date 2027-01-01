@@ -74,6 +74,17 @@ impl Secrets {
             }
             resolved.insert(key.clone(), text);
         }
+        // A schema or structured tool result can reflect a credential as a JSON string.
+        let escaped: Vec<_> = self
+            .0
+            .iter()
+            .filter_map(|s| {
+                let quoted = serde_json::to_string(s).ok()?;
+                let text = &quoted[1..quoted.len() - 1];
+                (text != s).then(|| text.to_owned())
+            })
+            .collect();
+        self.0.extend(escaped);
         self.0.sort_by_key(|s| std::cmp::Reverse(s.len()));
         self.0.dedup();
         Ok(resolved)
@@ -151,6 +162,9 @@ mod tests {
         let output = secrets.expand(&vars, |_| Some("secret-value".into())).unwrap();
         assert_eq!(output["Authorization"], "Bearer secret-value");
         assert_eq!(secrets.clean("Bearer secret-value and secret-value"), "[redacted] and [redacted]");
+        let token = r#"quoted"token\example"#;
+        secrets.expand(&vars, |_| Some(token.to_owned())).unwrap();
+        assert_eq!(secrets.clean(&serde_json::json!({"k":token}).to_string()), r#"{"k":"[redacted]"}"#);
     }
 
     #[test]
