@@ -198,6 +198,9 @@ pub(super) fn run_turn(
     parent: Option<&str>,
 ) -> anyhow::Result<()> {
     let started = Instant::now();
+    if engine.planning && parent.is_none() {
+        anyhow::ensure!(request.is_local_project(), "Plan mode needs a local project workspace with project rules");
+    }
     let threads = engine.threads();
     let mut model = engine.resolve_model(request.model.as_deref())?;
     let kind = if parent.is_some() { crate::UsageKind::Subagent } else { crate::UsageKind::Conversation };
@@ -228,7 +231,7 @@ pub(super) fn run_turn(
         .then(|| threads::scratch_dir(&thread_id));
     let context =
         ToolContext { workspace: &workspace, temp_dir: temp_dir.as_deref(), cancel: &shared.cancel, writer: None };
-    let mut instructions = prompt::system(request, &context, tools, can_ask);
+    let mut instructions = prompt::system(request, &context, tools, can_ask, engine.planning);
     if let Some(project) = &guides {
         instructions.push_str(&project.text);
     }

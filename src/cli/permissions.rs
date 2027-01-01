@@ -8,6 +8,7 @@ pub enum Mode {
     #[default]
     Default,
     ReadOnly,
+    Plan,
     AutoEdit,
 }
 
@@ -16,13 +17,23 @@ impl Mode {
         match name {
             "default" => Ok(Self::Default),
             "read-only" => Ok(Self::ReadOnly),
+            "plan" => Ok(Self::Plan),
             "auto-edit" => Ok(Self::AutoEdit),
-            _ => Err("expected default, read-only or auto-edit".into()),
+            _ => Err("expected default, read-only, plan or auto-edit".into()),
         }
     }
 
     pub(super) fn restricted(self) -> bool {
-        self == Self::ReadOnly
+        matches!(self, Self::ReadOnly | Self::Plan)
+    }
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AutoEdit => "auto-edit",
+            Self::ReadOnly => "read-only",
+            Self::Plan => "plan",
+        }
     }
 }
 

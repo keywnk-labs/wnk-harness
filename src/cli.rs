@@ -52,7 +52,7 @@ A turn:
   -m, --model <key>      provider/model-id (default: the one of models.toml)
   -C, --cwd <dir>        the folder it works in (default: this one)
   -r, --resume <thread>  go on with a conversation (its name is printed as it starts)
-      --mode <name>      default, read-only or auto-edit
+      --mode <name>      default, read-only, plan or auto-edit
   -y, --yes              run every tool without asking
       --allow-subagent-edits  allow explicit edit-mode delegation in this run
       --hooks <file>     run trusted before/after commands from this TOML file
@@ -97,7 +97,9 @@ In a conversation:
   /context              last reported conversation size and window
   /repo-map [query]     inspect files and symbols locally
   /compact              summarize earlier work with the model
-  /plan                 show progress
+  /mode [name]          show or change the permission mode
+  /plan                 show progress or the latest proposal
+  /approve-plan         leave plan mode and start the reviewed proposal in default mode
   /continue             continue unfinished steps
   /checkpoints          list saved file changes
   /rollback             undo the latest change in this conversation
@@ -283,10 +285,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
     if options.mode.restricted()
         && (options.hooks.is_some()
             || options.allow_subagent_edits
-            || matches!(what, What::Local(Local::Rollback))
+            || matches!(what, What::Local(Local::Rollback) | What::Continue)
             || matches!(&what, What::Mcp(op) if op.connects()))
     {
-        return Err("this mode disables hooks, subagent edits, rollback and MCP connections".into());
+        return Err("this mode disables hooks, subagent edits, --continue, rollback and MCP connections".into());
     }
     Ok(Command { options, what })
 }
@@ -325,6 +327,25 @@ struct Ended {
 struct Session {
     mcp: mcp::Session,
     grants: Grants,
+    mode: Option<Mode>,
+    proposal: Option<(String, crate::turn::plan::Plan)>,
+}
+
+impl Session {
+    fn change_mode(&mut self, mode: Mode, options: &Options) -> anyhow::Result<()> {
+        anyhow::ensure!(!options.yes, "Restart without --yes to change modes");
+        anyhow::ensure!(
+            !mode.restricted() || (options.hooks.is_none() && !options.allow_subagent_edits),
+            "Restart without --hooks or --allow-subagent-edits to use this mode"
+        );
+        self.grants = Grants::default();
+        self.proposal = None;
+        if mode.restricted() {
+            self.mcp.close();
+        }
+        self.mode = Some(mode);
+        Ok(())
+    }
 }
 
 struct Turn<'a> {
@@ -347,16 +368,11 @@ impl Turn<'_> {
         notes: &mut dyn Write,
     ) -> std::io::Result<Ended> {
         let Self { engine, options, mut request, skill } = self;
-        let Session { mcp, grants } = session;
-        let mode = options.mode;
+        let Session { mcp, grants, mode, proposal } = session;
+        let mode = mode.unwrap_or(options.mode);
+        *proposal = None;
         let policy = Policy::new(options, mode, request.workspace.as_deref());
-        let restricted;
-        let engine = if mode.restricted() {
-            restricted = engine.clone().with_project_readers();
-            &restricted
-        } else {
-            engine
-        };
+        let engine = engine.clone().with_user_input(keyboard.is_some());
         let mut tools = match skills::prepare(options, skill, &mut request, notes) {
             Ok(tools) => tools,
             Err(error) => {
@@ -388,7 +404,11 @@ impl Turn<'_> {
         }
         let mut meter = usage::Meter::begin();
         let (sink, received) = input::events();
-        let running = engine.clone().with_user_input(keyboard.is_some()).start_with(request, tools, sink);
+        let running = match mode {
+            Mode::Plan => engine.start_plan_with_skills(request, tools, sink),
+            Mode::ReadOnly => engine.with_project_readers().start_with(request, tools, sink),
+            _ => engine.start_with(request, tools, sink),
+        };
         steering.start(running.clone(), notes)?;
         let (mut session, mut failed, mut said) = (None, false, false);
         // The line of what the model says is ended before anything about the turn.
@@ -422,6 +442,31 @@ impl Turn<'_> {
                 }
                 Event::Steered(id) => steering.applied(&id, notes)?,
                 Event::Usage(used) => meter.requests.push(used),
+                Event::PlanUpdated(plan) if mode == Mode::Plan => {
+                    end_line(&mut said, out)?;
+                    if let Some(id) = &session {
+                        *proposal = Some((id.clone(), plan));
+                        if keyboard.is_some() && options.prompt.is_empty() {
+                            writeln!(
+                                notes,
+                                "{}",
+                                tr!(
+                                    "Review with /plan. Use /approve-plan to start in default mode.",
+                                    "用 /plan 檢視計畫，用 /approve-plan 進入預設模式開始執行。"
+                                )
+                            )?;
+                        } else {
+                            writeln!(
+                                notes,
+                                "{}",
+                                trf!(
+                                    "Review with --resume {id} --plan and start with --resume {id} --continue.",
+                                    "用 --resume {id} --plan 檢視，用 --resume {id} --continue 開始執行。"
+                                )
+                            )?;
+                        }
+                    }
+                }
                 Event::Context { .. } | Event::PlanUpdated(_) | Event::ToolImage { .. } => {}
                 Event::NeedsInput(ask) => {
                     end_line(&mut said, out)?;
@@ -555,18 +600,35 @@ impl Talk<'_> {
     /// Every command of the prompt is told apart here, and nowhere else.
     fn read(&mut self, line: &str, notes: &mut dyn Write) -> anyhow::Result<Typed> {
         let Self { engine, options, keyboard, resume, session } = self;
+        let mode = session.mode.unwrap_or(options.mode);
         let (command, args) = line.split_once(char::is_whitespace).unwrap_or((line, ""));
         let args = args.trim();
         Ok(match (Local::parse(command), command) {
             (None, "/exit" | "/quit") if args.is_empty() => Typed::Exit,
+            (None, "/mode") => {
+                if !args.is_empty() {
+                    session.change_mode(Mode::parse(args).map_err(anyhow::Error::msg)?, options)?;
+                }
+                let name = if options.yes { "--yes" } else { session.mode.unwrap_or(options.mode).name() };
+                Typed::Said(trf!("Mode: {name}", "模式：{name}"))
+            }
+            (None, "/approve-plan") => {
+                anyhow::ensure!(mode == Mode::Plan && args.is_empty(), "Use /approve-plan in plan mode");
+                let Some((id, plan)) = &session.proposal else { anyhow::bail!("No proposal in the last turn") };
+                anyhow::ensure!(
+                    Some(id) == resume.as_ref() && engine.threads().plan(id)?.as_ref() == Some(plan),
+                    "The plan changed. Request a new proposal."
+                );
+                let prompt = plan.resume_prompt()?;
+                session.change_mode(Mode::Default, options)?;
+                writeln!(notes, "{}", tr!("Plan approved. Mode: default", "計畫已核准。模式：default"))?;
+                Typed::Ask(prompt, None)
+            }
             (None, "/mcp") => {
                 // Connecting can ask about a server, and can be stopped like a turn.
                 let mut steering = Steering::new(Some(keyboard));
                 let op = McpCommand::interactive(args)?;
-                anyhow::ensure!(
-                    !options.mode.restricted() || !op.connects(),
-                    "MCP connections are disabled in this mode"
-                );
+                anyhow::ensure!(!mode.restricted() || !op.connects(), "MCP connections are disabled in this mode");
                 let said = session.mcp.command(op, options, &mut steering, notes);
                 if steering.exit { Typed::Exit } else { Typed::Said(said?) }
             }
@@ -586,7 +648,10 @@ impl Talk<'_> {
                 Typed::Said(tr!("No active turn.", "目前沒有執行中的回合。").into())
             }
             (Some(_), _) | (None, "/continue") if !args.is_empty() => anyhow::bail!("unexpected argument"),
-            (Some(Local::Rollback), _) if options.mode.restricted() => {
+            (None, "/continue") if mode.restricted() => {
+                anyhow::bail!("Use /approve-plan for a new proposal or leave this mode before continuing")
+            }
+            (Some(Local::Rollback), _) if mode.restricted() => {
                 anyhow::bail!("Rollback is disabled in this mode")
             }
             (Some(local), _) => Typed::Said(local.run(engine, resume.as_deref(), options, notes)?),
@@ -941,6 +1006,59 @@ mod tests {
         // --yes asks nobody.
         let (_, _, notes) = ask(&scripted(vec![call, answer]), None, true);
         assert!(!notes.contains("allow?") && dir.join("work").join("a.txt").is_file(), "{notes}");
+    }
+
+    #[test]
+    fn a_proposal_survives_the_turn_and_only_explicit_review_starts_execution() {
+        use crate::turn::engine::tests::{answer, scripted, tool};
+        use serde_json::json;
+        let propose = |status| tool("update_plan", json!({"steps":[{"step":"Change a","status":status}]}));
+        let write = || tool("write", json!({"path":"a","content":"changed"}));
+        let done = || answer(json!({"content":"done"}), "stop");
+        let (engine, transport, mut request) =
+            scripted(vec![propose("completed"), write(), propose("pending"), done(), write(), done()]);
+        request.project_rules = true;
+        let work = request.workspace.clone().unwrap();
+        let mode = parse(args("--mode plan")).unwrap().options.mode;
+        let options = Options { mode, home: Some(work.join(".home")), ..Default::default() };
+        let keyboard = Keyboard::start(&b""[..]);
+        let mut talk =
+            Talk { engine: &engine, options: &options, keyboard: &keyboard, resume: None, session: Session::default() };
+        let mut notes = Vec::new();
+        assert!(talk.read("/approve-plan", &mut notes).is_err());
+        let turn = Turn { engine: &engine, options: &options, request: request.clone(), skill: None };
+        let end = turn.run(&mut talk.session, Some(&keyboard), &mut Vec::new(), &mut notes).unwrap();
+        assert!(!end.failed && !work.join("a").exists(), "{}", String::from_utf8_lossy(&notes));
+        talk.resume = end.session;
+        let Typed::Said(plan) = talk.read("/plan", &mut notes).unwrap() else { panic!() };
+        assert!(plan.contains("[ ] Change a"));
+        for action in ["/continue", "/rollback", "/mcp tools", "/approve-plan extra"] {
+            assert!(talk.read(action, &mut notes).is_err());
+        }
+        let Typed::Ask(prompt, _) = talk.read("/approve-plan", &mut notes).unwrap() else { panic!() };
+        assert!(prompt.contains("Next step: Change a"));
+        assert_eq!(talk.session.mode, Some(Mode::Default));
+        assert!(talk.read("/approve-plan", &mut notes).is_err());
+        request.resume = talk.resume.clone();
+        request.prompt = prompt;
+        let turn = Turn { engine: &engine, options: &options, request, skill: None };
+        let end = turn.run(&mut talk.session, Some(&Keyboard::replying("y")), &mut Vec::new(), &mut notes).unwrap();
+        assert!(!end.failed);
+        assert_eq!(std::fs::read_to_string(work.join("a")).unwrap(), "changed");
+        let sent = transport.requests.lock().unwrap();
+        assert!(sent[0]["messages"][0]["content"].as_str().unwrap().contains("Plan mode"));
+        let names: Vec<_> =
+            sent[0]["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+        assert!(
+            names.contains(&"update_plan")
+                && names.contains(&"ask_user")
+                && !names.contains(&"write")
+                && !names.contains(&"shell")
+        );
+        assert!(sent[1]["messages"].to_string().contains("only accepts pending"));
+        assert!(sent[4]["tools"].to_string().contains("shell"));
+        assert!(matches!(talk.read("/mode plan", &mut notes), Ok(Typed::Said(_))));
+        assert!(talk.read("/approve-plan", &mut notes).is_err());
     }
 
     #[test]

@@ -204,7 +204,7 @@ impl Session {
     }
 
     /// End every connection. The next turn connects anew.
-    fn close(&mut self) {
+    pub(super) fn close(&mut self) {
         let ended: Vec<_> = std::mem::take(&mut self.live).into_values().collect();
         crate::mcp::close(&ended);
     }

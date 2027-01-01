@@ -13,7 +13,13 @@ use crate::{
     tools::{AgentTool, ToolContext},
 };
 
-pub(super) fn system(request: &Request, context: &ToolContext<'_>, tools: &[&dyn AgentTool], can_ask: bool) -> String {
+pub(super) fn system(
+    request: &Request,
+    context: &ToolContext<'_>,
+    tools: &[&dyn AgentTool],
+    can_ask: bool,
+    planning: bool,
+) -> String {
     let names: Vec<_> = tools.iter().map(|t| t.name()).chain(can_ask.then_some("ask_user")).collect();
     let mut text = if let Some(label) = &request.workspace_label {
         format!(
@@ -35,13 +41,18 @@ pub(super) fn system(request: &Request, context: &ToolContext<'_>, tools: &[&dyn
     if names.contains(&"subagent") {
         text.push_str("\nUse subagent for a focused independent check or task when useful. It has up to eight tool rounds. Default to read-only and only request edit mode when the user explicitly delegates changes.");
     }
-    if names.contains(&"update_plan") {
+    if planning {
+        text.push_str("\nPlan mode. Only investigate and propose work. Do not implement changes or claim completion. Wait for user review before execution.");
+        if names.contains(&"update_plan") {
+            text.push_str(" Record the proposal with update_plan, with every step pending. Include verification steps. Explain your findings and any open decisions.");
+        }
+    } else if names.contains(&"update_plan") {
         text.push_str("\nFor complex tasks use update_plan to break the work into steps, then execute without waiting for plan approval. Keep one step active, update progress as you go and mark steps complete only after verification. Resume unfinished work from the latest plan when asked. Skip planning for simple questions.");
     }
     if names.contains(&"repo_map") {
         text.push_str("\nUse repo_map when you need a project overview or a definition by name. Confirm details with read or search.");
     }
-    if names.contains(&"read") {
+    if names.contains(&"read") && !planning {
         text.push_str("\nFor long documents, collect the facts you need in one pass. Revisit only specific gaps. Once you have enough evidence, produce the requested deliverable with the appropriate tool before summarizing it.");
     }
     if let Some(dir) = context.temp_dir {

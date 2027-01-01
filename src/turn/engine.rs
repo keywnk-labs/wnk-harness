@@ -24,6 +24,7 @@ pub struct Engine {
     native: bool,
     pub(super) subagent_edits: bool,
     pub(super) user_input: bool,
+    pub(super) planning: bool,
     pub(crate) transport: Arc<dyn Transport>,
     pub(super) hook: Option<Arc<dyn super::hooks::ToolHook>>,
 }
@@ -48,6 +49,7 @@ impl Engine {
             native: true,
             subagent_edits: false,
             user_input: false,
+            planning: false,
         }
     }
 
@@ -205,6 +207,26 @@ impl Engine {
     /// turn was stopped: then nothing more is said.
     pub fn start(&self, request: Request, events: Sink) -> TurnHandle {
         self.start_with(request, Vec::new(), events)
+    }
+
+    /// Plan a local task using native project readers and a pending-only
+    /// `update_plan`. No hooks, shell, edits or external tools run. Approve
+    /// individual reads as usual. Only start a normal turn after user review.
+    pub fn start_plan(&self, request: Request, events: Sink) -> TurnHandle {
+        self.start_plan_with_skills(request, Vec::new(), events)
+    }
+
+    pub(crate) fn start_plan_with_skills(
+        &self,
+        request: Request,
+        mut readers: Vec<Box<dyn AgentTool>>,
+        events: Sink,
+    ) -> TurnHandle {
+        let mut engine = self.clone().with_project_readers();
+        engine.planning = true;
+        engine.hook = None;
+        readers.push(Box::new(super::plan::UpdatePlan::Proposal));
+        engine.start_with(request, readers, events)
     }
 
     /// [`start`](Self::start), with the tools `more` besides its own for

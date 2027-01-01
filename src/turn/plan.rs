@@ -81,7 +81,10 @@ impl fmt::Display for Plan {
     }
 }
 
-pub(crate) struct UpdatePlan;
+pub(crate) enum UpdatePlan {
+    Progress,
+    Proposal,
+}
 
 impl AgentTool for UpdatePlan {
     fn name(&self) -> &str {
@@ -89,14 +92,21 @@ impl AgentTool for UpdatePlan {
     }
 
     fn description(&self) -> &str {
+        if matches!(self, Self::Proposal) {
+            return "Record the proposed steps for user review. All steps must be pending.";
+        }
         "Set or update this conversation's complete task list. Mark at most one step in_progress. Keep completed steps. This only records progress."
     }
 
     fn parameters(&self) -> Value {
+        let statuses: &[&str] = match self {
+            Self::Proposal => &["pending"],
+            Self::Progress => &["pending", "in_progress", "completed"],
+        };
         json!({"type":"object","required":["steps"],"properties":{"steps":{
             "type":"array","minItems":1,"maxItems":24,"items":{"type":"object","required":["step","status"],
             "properties":{"step":{"type":"string","minLength":1,"maxLength":240},
-            "status":{"type":"string","enum":["pending","in_progress","completed"]}}}
+            "status":{"type":"string","enum":statuses}}}
         }}})
     }
 
@@ -110,6 +120,9 @@ impl AgentTool for UpdatePlan {
 
     fn execute(&self, args: &Value, _: &ToolContext<'_>) -> ToolOutcome {
         match Plan::parse(args) {
+            Ok(plan) if matches!(self, Self::Proposal) && plan.steps.iter().any(|s| s.status != Status::Pending) => {
+                ToolOutcome::failed("Plan mode only accepts pending steps. Leave execution to the user to authorize.")
+            }
             Ok(plan) => ToolOutcome { output: plan.to_string(), failed: false },
             Err(error) => ToolOutcome::failed(error.to_string()),
         }

@@ -30,6 +30,9 @@ This repository builds one Rust package with the `wnk_harness` library and the `
   Read `models.toml` at the start of each turn.
 - Report library activity through `Event`. Only the CLI writes to the terminal.
   Send model text to standard output and diagnostics and approval prompts to standard error.
+- CLI permission modes apply to the resolved actions. Keep plan turns limited to readers and
+  pending steps. Keep user questions separate from tool authorization. Either wait must yield
+  to steering and cancellation. Enable questions only for a host that handles `Event::NeedsInput`.
 - Describe each tool call with `AgentTool::describe` before execution. Wait for the host to
   answer `Event::NeedsApproval`. Identify external tools with `Action::Tool` and their source.
   Cancellation must also interrupt approval waits.

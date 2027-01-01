@@ -58,7 +58,7 @@ pub fn core_tools(shell: Arc<dyn ShellRunner>) -> Vec<Box<dyn AgentTool>> {
         Box::new(search::Browse::Search),
         Box::new(Change::Patch),
         Box::new(repo_map::RepoMap),
-        Box::new(crate::turn::plan::UpdatePlan),
+        Box::new(crate::turn::plan::UpdatePlan::Progress),
     ]
 }
 

@@ -50,6 +50,7 @@ Run `wnk-harness --help` for all options.
 |---|---|---|---|
 | `--mode default` | Allow | Ask | Ask |
 | `--mode read-only` | Allow | Disabled | Disabled |
+| `--mode plan` | Allow and propose pending steps | Disabled | Disabled |
 | `--mode auto-edit` | Allow | Allow | Ask |
 
 The default covers `read`, `list`, `search` and `repo_map` under the working directory.
@@ -349,6 +350,32 @@ Summaries can omit details. Check the current files before acting on a summary.
 Repeated `read`, `list` and `search` results can trigger a reminder after two rounds without new information.
 After four such rounds, the model gets one final request without tools. A new search or a changed listing counts as progress.
 Hosts can opt in with `AgentTool::stable_result()` for immutable attachments. Selecting a different page, sheet or region counts as progress.
+
+## Propose a plan before making changes
+
+Start with `wnk-harness --mode plan` or type `/mode plan` between turns. Ask the
+agent to inspect the project and propose steps. It gets project readers, optional
+read-only skill tools, a read-only subagent and a pending-only `update_plan`.
+It can ask questions in a terminal. As in read-only mode, shell, edits, hooks,
+MCP connections and rollback are unavailable. The conversation and plan still save.
+
+1. Use `/plan` to inspect the steps, or ask for revisions.
+2. Type `/approve-plan` to start the last turn's proposal in default mode.
+   The CLI checks that the proposal still matches the current thread. Writes
+   and commands still need their usual permissions.
+3. To leave without starting, type `/mode default`. Use `/mode` to see the
+   current setting. Changing mode clears temporary grants. Use a fresh CLI
+   without `--yes`, hooks or edit delegation for planning.
+
+For separate invocations, use `wnk-harness --mode plan "Plan the change"`,
+then `wnk-harness --resume ID --plan` to review it. Explicitly run
+`wnk-harness --resume ID --continue` to start work. Modes apply to the CLI
+session. Resuming a saved thread in a new process uses that process's mode.
+
+Rust hosts can use `Engine::start_plan` with a local `workspace` and `project_rules = true`.
+This selects native project readers and disables hooks and host tools. The host
+still decides each approval, including which files may be read. Review the
+`Event::PlanUpdated` value before starting a normal turn.
 
 ## Follow a plan
 
