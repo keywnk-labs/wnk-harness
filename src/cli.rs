@@ -89,6 +89,8 @@ In a conversation:
   /mcp [list|reload]    show configured servers and last results or refresh settings
   /mcp test <name>      verify one server
   /mcp tools [name]     inspect the available tools
+  /mcp login <name> [client-id]  sign in to an HTTP server for this session
+  /mcp logout <name>    forget the server's OAuth credentials
   /mcp enable <name>    enable a server for this CLI session
   /mcp disable <name>   disable a server for this CLI session
   /skills               list enabled skills and their sources
@@ -497,6 +499,10 @@ impl Turn<'_> {
                         }
                     }
                 },
+                Event::ToolTask { task_id, status, message, .. } => {
+                    let message = message.unwrap_or_default();
+                    writeln!(notes, "    MCP {task_id} · {status} {message}")?;
+                }
                 Event::ToolProgress { progress, total, message, .. } => {
                     let total = total.map_or_else(String::new, |n| format!("/{n}"));
                     let message = message.unwrap_or_default();

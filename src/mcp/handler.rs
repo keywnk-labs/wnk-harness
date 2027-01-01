@@ -30,7 +30,20 @@ impl Handler {
     pub fn progress(&self, progress: f64, total: Option<f64>, message: Option<&str>) {
         if let Some(sender) = lock(&self.current).as_ref() {
             let message = message.map(|s| cut(&self.plan.secrets.clean(s), 300).replace(char::is_control, " "));
-            let _ = sender.send(Notice::Progress(ToolEvent::Progress { progress, total, message }));
+            let _ = sender.send(Notice::Update(ToolEvent::Progress { progress, total, message }));
+        }
+    }
+
+    pub fn task(&self, task: &Task) {
+        if let Some(sender) = lock(&self.current).as_ref() {
+            let clean = |s: &str| cut(&self.plan.secrets.clean(s), 300).replace(char::is_control, " ");
+            let status = json!(task.status).as_str().unwrap_or("unknown").to_owned();
+            let event = ToolEvent::Task {
+                task_id: clean(&task.task_id),
+                status,
+                message: task.status_message.as_deref().map(clean),
+            };
+            let _ = sender.send(Notice::Update(event));
         }
     }
 
@@ -155,6 +168,7 @@ fn form(schema: &Value, answer: &str) -> Option<Value> {
 impl ClientHandler for Handler {
     fn get_info(&self) -> ClientConfig {
         let mut caps = ClientCapabilities::default();
+        caps.extensions = Some(ExtensionCapabilities::from([(TASKS_EXTENSION_ID.into(), JsonObject::new())]));
         caps.elicitation = Some(
             ElicitationCapability::new()
                 .with_form(FormElicitationCapability::new())

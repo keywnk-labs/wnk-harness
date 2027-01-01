@@ -48,12 +48,60 @@ fn skill() -> Value {
     json!({"uri":SKILL_URI,"frontmatter":{"name":"review","description":"Review a document"},"resources":[SkillResource::from_bytes(SKILL_URI,SKILL_TEXT.as_bytes()),SkillResource::from_bytes(SUPPORT_URI,b"notes")]})
 }
 
+fn task_state(status: &str) -> Value {
+    json!({"taskId":"task-1","status":status,"resultType":"complete","createdAt":"2026-09-01T00:00:00Z","lastUpdatedAt":"2026-09-01T00:00:00Z","ttlMs":60000,"pollIntervalMs":50})
+}
+
 fn reply(req: &Value, mode: &str) -> Option<Value> {
     let id = req.get("id")?;
     let method = req["method"].as_str()?;
     let result = match method {
         "server/discover" if mode == "incompatible" => {
             json!({"resultType":"complete","supportedVersions":["2099-12-31"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"})
+        }
+        "server/discover" if mode.starts_with("task") => {
+            json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{},"extensions":{"io.modelcontextprotocol/tasks":{}}},"ttlMs":0,"cacheScope":"private"})
+        }
+        "tools/call" if mode.starts_with("task") => {
+            assert!(req["params"]["_meta"]["io.modelcontextprotocol/clientCapabilities"]["extensions"]["io.modelcontextprotocol/tasks"].is_object());
+            let mut state = task_state("working");
+            state["resultType"] = json!("task");
+            state
+        }
+        "tasks/get" if mode == "task_failed" => {
+            let mut state = task_state("failed");
+            state["error"] = json!({"code":-32603,"message":"failed example-secret"});
+            state
+        }
+        "tasks/get" if mode == "task_wait" => task_state("working"),
+        "tasks/get" if mode == "task_drift" => {
+            let mut state = task_state("working");
+            state["taskId"] = json!("other");
+            state
+        }
+        "tasks/get" => {
+            assert_eq!(req["params"]["taskId"], "task-1");
+            if Path::new("updated").exists() && Path::new("lag").exists() {
+                let mut state = task_state("completed");
+                state["result"] = json!({"content":[{"type":"text","text":"finished example-secret"}],"structuredContent":{"done":true}});
+                state
+            } else {
+                if Path::new("updated").exists() {
+                    std::fs::write("lag", "1").unwrap();
+                }
+                let mut state = task_state("input_required");
+                state["inputRequests"] = json!({"confirm":{"method":"elicitation/create","params":{"mode":"form","message":"Choose","requestedSchema":{"type":"object","properties":{"go":{"type":"boolean"}},"required":["go"]}}}});
+                state
+            }
+        }
+        "tasks/update" => {
+            assert_eq!(req["params"]["inputResponses"]["confirm"]["content"]["go"], true);
+            std::fs::write("updated", "1").unwrap();
+            json!({"resultType":"complete"})
+        }
+        "tasks/cancel" => {
+            assert_eq!(req["params"]["taskId"], "task-1");
+            json!({"resultType":"complete"})
         }
         "server/discover" if mode == "changes" => {
             json!({"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true}},"ttlMs":60000,"cacheScope":"private"})
@@ -597,7 +645,7 @@ fn url_elicitation_requires_explicit_completion() {
     let conn = open(&settings("url"), dir.path()).unwrap();
     let out = conn
         .call_interactive("echo", &json!({}), &Cancel::new(), &mut |event| match event {
-            ToolEvent::Progress { .. } => None,
+            ToolEvent::Progress { .. } | ToolEvent::Task { .. } => None,
             ToolEvent::Input { question, options } => {
                 assert!(question.contains("https://example.com/approve"));
                 Some(options[0].clone())
@@ -698,4 +746,66 @@ fn remote_skills_are_read_on_demand_and_verified() {
     drop(conn);
     let conn = open(&(settings("skills") + "disabled_tools=['resources/read']\n"), dir.path()).unwrap();
     assert!(matches!(conn.call("skills/read", &uri, &cancel), Err(Error::Forbidden)));
+}
+
+#[test]
+fn server_tasks_keep_their_id_and_answer_a_lagging_input_once() {
+    use crate::tools::ToolEvent;
+    let dir = crate::test_temp::case();
+    let conn = open(&referring("task"), dir.path()).unwrap();
+    let cancel = Cancel::new();
+    let mut asked = 0;
+    let mut states = Vec::new();
+    let (reply, _) = conn
+        .call_interactive("echo", &json!({}), &cancel, &mut |e| match e {
+            ToolEvent::Input { .. } => {
+                asked += 1;
+                Some("true".into())
+            }
+            ToolEvent::Task { task_id, status, .. } => {
+                assert_eq!(task_id, "task-1");
+                states.push(status);
+                None
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert!(!reply.failed && reply.output.contains("finished [redacted]") && reply.output.contains("done"));
+    assert_eq!(asked, 1);
+    assert_eq!(states, ["working", "input_required", "completed"]);
+    drop(conn);
+    let resumed = open(&referring("task"), dir.path()).unwrap();
+    assert!(resumed.call("tasks/get", &json!({"taskId":"task-1"}), &cancel).unwrap().output.contains("finished"));
+    let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+    assert_eq!(trace.matches("tools/call").count(), 1);
+    assert_eq!(trace.matches("tasks/update").count(), 1);
+    assert_eq!(trace.matches("tasks/get").count(), 4);
+}
+
+#[test]
+fn stopping_an_active_task_requests_remote_cancellation_once() {
+    let dir = crate::test_temp::case();
+    let conn = open(&settings("task_wait"), dir.path()).unwrap();
+    let cancel = Cancel::new();
+    let result = conn.call_interactive("echo", &json!({}), &cancel, &mut |event| {
+        if matches!(event, crate::tools::ToolEvent::Task { .. }) {
+            cancel.cancel();
+        }
+        None
+    });
+    assert!(matches!(result, Err(Error::Stopped)));
+    let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+    assert_eq!(trace.matches("tasks/cancel").count(), 1);
+    assert_eq!(trace.matches("tools/call").count(), 1);
+}
+
+#[test]
+fn terminal_failure_is_redacted_and_task_id_substitution_is_refused() {
+    let dir = crate::test_temp::case();
+    let conn = open(&referring("task_failed"), dir.path()).unwrap();
+    let failed = conn.call("echo", &json!({}), &Cancel::new()).unwrap();
+    assert!(failed.failed && failed.output.contains("[redacted]") && !failed.output.contains("example-secret"));
+    drop(conn);
+    let conn = open(&referring("task_drift"), dir.path()).unwrap();
+    assert!(matches!(conn.call("echo", &json!({}), &Cancel::new()), Err(Error::Call(_))));
 }

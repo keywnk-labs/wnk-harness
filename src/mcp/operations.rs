@@ -51,6 +51,20 @@ pub(super) fn add(tools: &mut Vec<Tool>, caps: &ServerCapabilities, server: &Ser
             ));
         }
     }
+    if caps.supports_tasks() {
+        methods.push(operation(
+            "tasks/get",
+            "Resume waiting for an existing tool task by ID. Returns the final result. Stopping requests cancellation.",
+            json!({"taskId":{"type":"string"}}),
+            &["taskId"],
+        ));
+        methods.push(operation(
+            "tasks/cancel",
+            "Ask the server to cancel an existing task by ID.",
+            json!({"taskId":{"type":"string"}}),
+            &["taskId"],
+        ));
+    }
     if caps.prompts.is_some() {
         methods.push(operation("prompts/list", "List the prompt templates and their arguments.", page, &[]));
         methods.push(operation(
@@ -73,7 +87,7 @@ fn invalid(reason: &str) -> Error {
     Error::Format { what: "MCP arguments", reason: reason.into() }
 }
 
-fn required<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, Error> {
+pub(super) fn required<'a>(args: &'a Map<String, Value>, key: &str) -> Result<&'a str, Error> {
     args.get(key)
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())

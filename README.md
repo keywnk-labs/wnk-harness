@@ -303,6 +303,19 @@ While a call is running the CLI displays `notifications/progress` updates. Hosts
 `Event::ToolProgress` with the tool call ID, progress, optional total and message.
 Only increasing values for the active request token are forwarded. Progress stays out of model history.
 
+### Wait for a remote task
+
+If a server with the tasks extension returns a task ID for a tool call, the harness displays
+status changes and polls `tasks/get` at the server's suggested interval. It sends answers to
+outstanding questions via `tasks/update` once per input ID. A completed task produces the
+same text, structured content and optional image as a synchronous tool.
+
+Hosts receive `Event::ToolTask` and can retain the task ID for recovery. After a disconnect,
+use `tasks/get` with `{"taskId":"…"}` on the same server to resume waiting. The harness
+does not reissue the original tool call. Use `tasks/cancel` with that ID to request cancellation.
+`/stop` and the call timeout also request cancellation when the task ID is known.
+The server decides whether it can stop the work. Check remote state before starting it again.
+
 ### Use skills from an MCP server
 
 On a server with resources and the skills extension, `skills/list` discovers entries.
@@ -351,6 +364,7 @@ Results are ordinary OpenAI-compatible function calls and tool messages.
 | `--mcp-test NAME` or `/mcp test NAME` | Verify a server, show the negotiated revision and count allowed tools. |
 | `--mcp-tools [NAME]` or `/mcp tools [NAME]` | Discover tools on one server or all enabled servers. |
 | `/mcp enable NAME` or `/mcp disable NAME` | Override the setting for this CLI session only. |
+| `/mcp login NAME [CLIENT_ID]` or `/mcp logout NAME` | Sign in to an HTTP server or clear the session's credentials. |
 | `/mcp reload` | Reread settings, clear previous results and end every connection. Session overrides stay in effect. |
 
 Each turn reads the files again. The CLI asks about a project's servers in order, then connects to all of them together

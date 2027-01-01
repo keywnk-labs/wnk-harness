@@ -153,6 +153,13 @@ pub enum Event {
         name: String,
         summary: String,
     },
+    /// A remote task created by this tool call. The server owns the task ID.
+    ToolTask {
+        id: String,
+        task_id: String,
+        status: String,
+        message: Option<String>,
+    },
     /// Live progress for an approved tool. Never appended to conversation history.
     ToolProgress {
         id: String,

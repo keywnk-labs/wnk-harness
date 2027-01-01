@@ -32,7 +32,7 @@ pub struct Tool {
 type Output = (ToolOutcome, Option<Vec<u8>>);
 pub(super) enum Notice {
     Finished(Result<Output, Error>),
-    Progress(crate::tools::ToolEvent),
+    Update(crate::tools::ToolEvent),
     Input(crate::tools::ToolEvent, tokio::sync::oneshot::Sender<Option<String>>),
 }
 
@@ -120,7 +120,7 @@ impl Connection {
         loop {
             match rx.recv().map_err(|_| Error::Call("the connection ended before an answer".into()))? {
                 Notice::Finished(result) => return result,
-                Notice::Progress(event) => {
+                Notice::Update(event) => {
                     interact(event);
                 }
                 Notice::Input(event, reply) => {
@@ -321,13 +321,19 @@ async fn serve(
                 }
             };
             service.service().begin(call.reply.clone());
-            let response = invoke(&service, call.name, call.args, &plan.secrets);
+            let mut task = None;
+            let response = invoke(&service, call.name, call.args, &plan.secrets, &mut task);
             let result = tokio::select! {
                 biased;
                 _ = closing.changed() => Err(Error::Stopped),
                 _ = stopped(&call.cancel) => Err(Error::Stopped),
                 result = service.service().timed(plan.server.call_timeout,response) => result,
             };
+            if matches!(result, Err(Error::Stopped | Error::Timeout))
+                && let Some(id) = task
+            {
+                super::tasks::cancel_pending(&service, id).await;
+            }
             // A server that did not answer in time, or was stopped, is not asked again.
             open = !matches!(result, Err(Error::Stopped | Error::Timeout)) && !service.is_transport_closed();
             if !open {
@@ -460,13 +466,18 @@ async fn invoke(
     name: String,
     args: serde_json::Map<String, Value>,
     secrets: &Secrets,
+    active_task: &mut Option<String>,
 ) -> Result<Output, Error> {
     let mut image = super::operations::Image::default();
     if let Some(result) = super::operations::run(service, &name, &args, secrets, &mut image).await? {
         return Ok((result, image.0));
     }
-    let request = CallToolRequestParams::new(name).with_arguments(args);
-    let result = service.call_tool(request).await.map_err(|error| super::operations::failure(error, secrets))?;
+    let result = if service.peer_info().is_some_and(|i| i.capabilities.supports_tasks()) {
+        super::tasks::call(service, name, args, secrets, active_task).await?
+    } else {
+        let request = CallToolRequestParams::new(name).with_arguments(args);
+        service.call_tool(request).await.map_err(|error| super::operations::failure(error, secrets))?
+    };
     let mut parts = Vec::new();
     for block in result.content {
         match block {

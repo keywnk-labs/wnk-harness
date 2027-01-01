@@ -48,6 +48,7 @@ pub(crate) use search::Search;
 pub use search::ToolSearch;
 mod skills;
 mod stdio;
+mod tasks;
 #[cfg(test)]
 pub(crate) mod tests;
 mod tools;
