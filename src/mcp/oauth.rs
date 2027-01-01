@@ -1,5 +1,5 @@
 //! Interactive authorization for an approved HTTP endpoint. No tokens are written to disk.
-use super::{Authorized, Error, client};
+use super::{Authorized, Error, client, trust::Secrets};
 use crate::Cancel;
 use rmcp::transport::auth::{AuthorizationManager, AuthorizationRequest, AuthorizationSession};
 use std::time::Duration;
@@ -15,6 +15,7 @@ pub struct Login {
     session: AuthorizationSession,
     endpoint: String,
     project: bool,
+    secrets: Secrets,
 }
 
 /// Credentials are scoped to the configured resource and origin of the settings.
@@ -30,6 +31,12 @@ fn endpoint(plan: &Authorized) -> Result<&str, Error> {
         return Err(Error::Invalid("Remove the Authorization header before using OAuth".into()));
     }
     Ok(url)
+}
+
+/// Why a step failed, without the credentials of the settings: the address that did not answer,
+/// or what the issuer said of the request.
+fn failed(step: &'static str, why: impl std::fmt::Display, secrets: &Secrets) -> Error {
+    Error::OAuth { step, reason: super::reason(why, secrets) }
 }
 
 pub(crate) fn wait<T>(
@@ -51,21 +58,24 @@ impl Login {
     pub async fn start(plan: &Authorized, client_id: Option<&str>) -> Result<Self, Error> {
         let endpoint = endpoint(plan)?.to_owned();
         super::http::install_tls();
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|_| Error::OAuth("loopback bind"))?;
-        let addr = listener.local_addr().map_err(|_| Error::OAuth("loopback address"))?;
+        let secrets = plan.secrets.clone();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| failed("loopback bind", e, &secrets))?;
+        let addr = listener.local_addr().map_err(|e| failed("loopback bind", e, &secrets))?;
         let mut request = AuthorizationRequest::new(format!("http://{addr}/callback"))
             .with_client_name("wnk-harness")
             .with_initial_scope_selection();
         if let Some(id) = client_id {
             request = request.with_preregistered_client(id);
         }
-        let mut manager = AuthorizationManager::new(&endpoint).await.map_err(|_| Error::OAuth("initialization"))?;
-        let metadata = manager.resolve_metadata().await.map_err(|_| Error::OAuth("metadata discovery"))?.metadata;
+        let mut manager =
+            AuthorizationManager::new(&endpoint).await.map_err(|e| failed("initialization", e, &secrets))?;
+        let metadata =
+            manager.resolve_metadata().await.map_err(|e| failed("metadata discovery", e, &secrets))?.metadata;
         manager.set_metadata(metadata);
         let session = AuthorizationSession::new(manager, request)
             .await
-            .map_err(|_| Error::OAuth("client registration or PKCE setup"))?;
-        Ok(Self { listener, session, endpoint, project: plan.server.from_project() })
+            .map_err(|(_, e)| failed("client registration or PKCE setup", e, &secrets))?;
+        Ok(Self { listener, session, endpoint, project: plan.server.from_project(), secrets })
     }
 
     /// Show this link only to the user who initiated the login.
@@ -74,10 +84,12 @@ impl Login {
     }
 
     /// Check the callback, state and issuer before exchanging the code once.
-    pub async fn finish(self) -> Result<Credentials, Error> {
-        let state = Url::parse(self.url()).ok().and_then(|u| param(&u, "state")).ok_or(Error::OAuth("state setup"))?;
+    pub async fn finish(mut self) -> Result<Credentials, Error> {
+        let state = Url::parse(self.url()).ok().and_then(|u| param(&u, "state"));
+        let state = state.ok_or_else(|| failed("state setup", "the link holds no state", &self.secrets))?;
         loop {
-            let (mut stream, _) = self.listener.accept().await.map_err(|_| Error::OAuth("loopback callback"))?;
+            let accepted = self.listener.accept().await;
+            let (mut stream, _) = accepted.map_err(|e| failed("loopback callback", e, &self.secrets))?;
             let mut line = String::new();
             let mut reader = BufReader::new((&mut stream).take(8192));
             let read = tokio::time::timeout(Duration::from_secs(3), reader.read_line(&mut line)).await;
@@ -88,6 +100,10 @@ impl Login {
                     stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\nInvalid callback").await;
                 continue;
             };
+            // The code is spent by now, but it is still no text to show.
+            if let Some(code) = param(&url, "code") {
+                self.secrets.credential(code);
+            }
             let result = self.session.handle_callback_url(url.as_str()).await;
             let message = if result.is_ok() {
                 "200 OK\r\nConnection: close\r\n\r\nSigned in. You may close this tab."
@@ -95,7 +111,7 @@ impl Login {
                 "400 Bad Request\r\nConnection: close\r\n\r\nSign-in failed. Return to the terminal."
             };
             let _ = stream.write_all(format!("HTTP/1.1 {message}").as_bytes()).await;
-            result.map_err(|_| Error::OAuth("authorization response or token exchange"))?;
+            result.map_err(|e| failed("authorization response or token exchange", e, &self.secrets))?;
             return Ok(Credentials {
                 manager: self.session.auth_manager,
                 endpoint: self.endpoint,
@@ -126,9 +142,6 @@ impl Credentials {
             return Err(Error::Auth);
         }
         let token = self.manager.get_access_token().await.map_err(|_| Error::Auth)?;
-        if token.is_empty() {
-            return Err(Error::Auth);
-        }
         plan.variables.insert("Authorization".into(), format!("Bearer {token}"));
         plan.secrets.credential(token);
         Ok(())

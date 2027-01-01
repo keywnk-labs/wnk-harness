@@ -66,7 +66,7 @@ pub(super) type Variables = BTreeMap<String, String>;
 /// The values of the environment variables that the settings refer to, longest first. Only
 /// these are credentials: a value written in the settings is one the user chose to show there.
 /// Never derive Debug.
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct Secrets(Vec<String>);
 
 /// A shorter value is no credential, and text that happens to hold it would lose its meaning.

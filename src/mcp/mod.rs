@@ -94,8 +94,8 @@ pub enum Error {
     Handshake(String),
     #[error("MCP server requires authorization. Check credentials and permissions.")]
     Auth,
-    #[error("MCP OAuth failed during {0}")]
-    OAuth(&'static str),
+    #[error("MCP OAuth failed during {step}: {reason}")]
+    OAuth { step: &'static str, reason: String },
     #[error("no compatible MCP protocol version")]
     Version,
     #[error("MCP server did not return a valid tool list: {0}")]
