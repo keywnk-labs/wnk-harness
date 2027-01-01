@@ -293,7 +293,7 @@ inside a tool result. They cannot set the harness system prompt.
 
 An approved call can pause for input. The CLI names the server and shows its question.
 For a single field, reply with a value. For multiple fields use a JSON object, such as
-`{"city":"Taipei","days":2}`. Enter skips. Keep passwords and tokens out of forms.
+`{"city":"Taipei","days":2}`. The server checks the values. Enter skips. Keep passwords and tokens out of forms.
 For an HTTPS request, inspect the address, open it yourself and confirm only after completion.
 Replies go to the server. It may echo them in the result. Waiting for you pauses the call timer.
 Hosts opt in with `Engine::with_user_input(true)` and answer `NeedsInput` using `respond`.

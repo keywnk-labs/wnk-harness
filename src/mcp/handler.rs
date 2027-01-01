@@ -130,57 +130,21 @@ impl Handler {
     }
 }
 
+/// What the user typed, as the content of a form: a JSON object, or one value for a form of one
+/// field. The server checks the values, as it knows all the rules of its schema and can say
+/// which one was not kept. Only what is no content at all is not sent.
 fn form(schema: &Value, answer: &str) -> Option<Value> {
+    let typed = serde_json::from_str::<Value>(answer).ok();
+    if typed.as_ref().is_some_and(Value::is_object) {
+        return typed;
+    }
     let fields = schema["properties"].as_object()?;
-    let mut value = serde_json::from_str::<Value>(answer).ok();
-    if fields.len() == 1 && !value.as_ref().is_some_and(Value::is_object) {
-        let (key, spec) = fields.iter().next()?;
-        let item = if spec["type"] == "string" { Value::String(answer.into()) } else { value? };
-        value = Some(json!({(key):item}));
-    }
-    let data = value?;
-    let values = data.as_object()?;
-    for key in schema["required"].as_array().into_iter().flatten() {
-        values.get(key.as_str()?)?;
-    }
-    for (key, v) in values {
-        let rule = fields.get(key)?;
-        let valid = match rule["type"].as_str()? {
-            "boolean" => v.is_boolean(),
-            "number" | "integer" => {
-                let n = v.as_f64()?;
-                (rule["type"] == "number" || v.is_i64() || v.is_u64())
-                    && rule["minimum"].as_f64().is_none_or(|min| n >= min)
-                    && rule["maximum"].as_f64().is_none_or(|max| n <= max)
-            }
-            "array" => {
-                let values = v.as_array()?;
-                let n = values.len() as u64;
-                let items = &rule["items"];
-                rule["minItems"].as_u64().is_none_or(|min| n >= min)
-                    && rule["maxItems"].as_u64().is_none_or(|max| n <= max)
-                    && values.iter().all(|v| {
-                        v.is_string()
-                            && (items["enum"].as_array().is_some_and(|choices| choices.contains(v))
-                                || items["anyOf"]
-                                    .as_array()
-                                    .is_some_and(|choices| choices.iter().any(|c| c["const"] == *v)))
-                    })
-            }
-            "string" => {
-                let n = v.as_str()?.chars().count() as u64;
-                rule["minLength"].as_u64().is_none_or(|min| n >= min)
-                    && rule["maxLength"].as_u64().is_none_or(|max| n <= max)
-                    && rule["enum"].as_array().is_none_or(|choices| choices.contains(v))
-                    && rule["oneOf"].as_array().is_none_or(|choices| choices.iter().any(|c| c["const"] == *v))
-            }
-            _ => false,
-        };
-        if !valid {
-            return None;
-        }
-    }
-    Some(data)
+    let (key, field) = fields.iter().next().filter(|_| fields.len() == 1)?;
+    let value = match typed {
+        Some(value) if field["type"] != "string" => value,
+        _ => Value::String(answer.into()),
+    };
+    Some(json!({ (key): value }))
 }
 
 impl ClientHandler for Handler {
@@ -253,21 +217,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn forms_validate_multi_select_and_required_fields() {
-        let schema = json!({"type":"object","properties":{
-            "tags":{"type":"array","items":{"anyOf":[{"const":"one"},{"const":"two"}]},"minItems":1,"maxItems":2},
-            "count":{"type":"integer","minimum":1}
-        },"required":["tags"]});
-        let valid = json!({"tags":["two","one"],"count":1});
-        assert_eq!(form(&schema, &valid.to_string()), Some(valid));
-        for value in [
-            json!({"tags":[]}),
-            json!({"count":1}),
-            json!({"tags":["unknown"]}),
-            json!({"tags":["one"],"count":0}),
-            json!({"tags":["one"],"unused":true}),
-        ] {
-            assert_eq!(form(&schema, &value.to_string()), None);
-        }
+    fn an_answer_is_an_object_or_the_one_field_of_a_form() {
+        let one = |kind: &str| json!({"type":"object","properties":{"value":{"type":kind}}});
+        assert_eq!(form(&one("string"), "42"), Some(json!({"value":"42"})));
+        assert_eq!(form(&one("integer"), "42"), Some(json!({"value":42})));
+        assert_eq!(form(&one("array"), r#"["one"]"#), Some(json!({"value":["one"]})));
+        // The server says what is wrong with a value, and the user is not declined for.
+        assert_eq!(form(&one("integer"), "many"), Some(json!({"value":"many"})));
+        let two = json!({"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}});
+        let typed = json!({"city":"Taipei","days":0,"more":true});
+        assert_eq!(form(&two, &typed.to_string()), Some(typed));
+        assert_eq!(form(&two, "Taipei"), None);
     }
 }
