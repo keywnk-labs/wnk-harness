@@ -77,7 +77,7 @@ impl Meter {
 fn context(requests: &[Usage]) -> Option<String> {
     let last = requests.iter().rev().find(|r| r.kind == UsageKind::Conversation)?;
     let tokens = last.tokens.total?;
-    let window = last.window.max(1);
+    let window = last.window;
     let percent = 100.0 * tokens as f64 / window as f64;
     Some(trf!("context {tokens}/{window} ({percent:.1}%)", "上下文 {tokens}/{window} ({percent:.1}%)"))
 }
@@ -85,10 +85,10 @@ fn context(requests: &[Usage]) -> Option<String> {
 #[derive(Default)]
 struct Totals {
     calls: usize,
-    total: Option<u128>,
-    input: Option<u128>,
-    cached: Option<u128>,
-    output: Option<u128>,
+    total: Option<u64>,
+    input: Option<u64>,
+    cached: Option<u64>,
+    output: Option<u64>,
     cost: Option<u128>,
     unpriced: usize,
     missing: usize,
@@ -97,30 +97,27 @@ struct Totals {
 impl Totals {
     fn add(&mut self, used: &Usage) {
         let t = used.tokens;
-        let count = |sum: &mut Option<u128>, n: Option<u64>| {
+        let count = |sum: &mut Option<u64>, n: Option<u64>| {
             if let Some(n) = n {
-                *sum.get_or_insert(0) += u128::from(n);
+                *sum.get_or_insert(0) += n;
             }
         };
         self.calls += 1;
         count(&mut self.total, t.total);
         count(&mut self.input, t.input);
-        count(&mut self.cached, t.input.zip(t.cached).map(|(i, c)| c.min(i)));
+        count(&mut self.cached, t.cached);
         count(&mut self.output, t.output);
         if t.total.is_none() || t.input.is_none() || t.output.is_none() {
             self.missing += 1;
         }
-        if let Some(value) =
-            used.price.and_then(|price| t.cost(price)).and_then(|v| v.checked_add(self.cost.unwrap_or_default()))
-        {
-            self.cost = Some(value);
-        } else {
-            self.unpriced += 1;
+        match used.price.and_then(|price| t.cost(price)) {
+            Some(cost) => *self.cost.get_or_insert(0) += cost,
+            None => self.unpriced += 1,
         }
     }
 
     fn summary(&self) -> String {
-        let number = |n: Option<u128>| n.map_or_else(|| "N/A".to_owned(), |v| v.to_string());
+        let number = |n: Option<u64>| n.map_or_else(|| "N/A".to_owned(), |v| v.to_string());
         let (total, input, cached, output) =
             (number(self.total), number(self.input), number(self.cached), number(self.output));
         let mut fee = self.cost.map_or_else(
@@ -188,7 +185,7 @@ fn report_on(home: &Path, session: Option<&str>, scope: Scope, today: NaiveDate)
     let mut total = Totals::default();
     let mut models = BTreeMap::<String, Totals>::new();
     let mut days = BTreeMap::<NaiveDate, Totals>::new();
-    let (mut tools, mut damaged) = (0u128, 0);
+    let (mut tools, mut damaged) = (0u64, 0);
     for (month, path) in months(home)? {
         if first_month.as_ref().is_some_and(|first| month < *first) {
             continue;
@@ -198,7 +195,7 @@ fn report_on(home: &Path, session: Option<&str>, scope: Scope, today: NaiveDate)
             if session.is_some_and(|id| row.session != id) || since.is_some_and(|start| day < start) {
                 return;
             }
-            tools += u128::from(row.tools);
+            tools += row.tools;
             for request in &row.requests {
                 total.add(request);
                 match scope {

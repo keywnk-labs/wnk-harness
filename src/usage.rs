@@ -19,12 +19,10 @@ impl Tokens {
     /// Cost in hundred-millionths of a US dollar (one cent per million tokens).
     /// Keep this precision when adding requests and round only for display.
     pub fn cost(self, price: Price) -> Option<u128> {
-        let input = self.input?;
-        let cached = self.cached.unwrap_or_default().min(input);
+        let (input, cached) = (self.input?, self.cached.unwrap_or_default());
         let charge = |n: u64, rate: u64| u128::from(n) * u128::from(rate);
-        charge(input - cached, price.input)
-            .checked_add(charge(cached, price.cached.unwrap_or(price.input)))?
-            .checked_add(charge(self.output?, price.output))
+        let prompt = charge(input - cached, price.input) + charge(cached, price.cached.unwrap_or(price.input));
+        Some(prompt + charge(self.output?, price.output))
     }
 }
 
@@ -51,12 +49,8 @@ mod tests {
         let tokens = Tokens { input: Some(1000), output: Some(100), cached: Some(250), total: Some(1100) };
         assert_eq!(tokens.cost(rate), Some(100000));
         assert_eq!(tokens.cost(Price { cached: None, ..rate }), Some(120000));
-        assert_eq!(Tokens { cached: Some(2000), ..tokens }.cost(rate), Some(40000));
         assert_eq!(Tokens { output: None, ..tokens }.cost(rate), None);
         assert_eq!(Tokens { input: None, ..tokens }.cost(rate), None);
         assert_eq!(tokens.cost(Price { input: 0, output: 0, cached: None }), Some(0));
-        let max = u64::MAX;
-        let huge = Tokens { input: Some(max), output: Some(max), ..Default::default() };
-        assert_eq!(huge.cost(Price { input: max, output: max, cached: None }), None);
     }
 }

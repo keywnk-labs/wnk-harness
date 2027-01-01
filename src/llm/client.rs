@@ -374,11 +374,13 @@ fn read_stream(
 fn usage(value: &Value) -> Tokens {
     let input = value["prompt_tokens"].as_u64();
     let output = value["completion_tokens"].as_u64();
+    let cached = value["prompt_tokens_details"]["cached_tokens"].as_u64();
     Tokens {
         total: value["total_tokens"].as_u64().or_else(|| input.map(|p| p.saturating_add(output.unwrap_or_default()))),
         input,
         output,
-        cached: value["prompt_tokens_details"]["cached_tokens"].as_u64(),
+        // Part of the input, whatever a server counts: what reads the counts relies on it.
+        cached: cached.map(|hit| input.map_or(hit, |all| hit.min(all))),
     }
 }
 
@@ -820,6 +822,8 @@ mod tests {
         );
         let counted = Tokens { total: Some(1280), input: Some(1200), output: Some(80), cached: Some(1024) };
         assert_eq!(finished.tokens, counted);
+        let more_than_all = json!({"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 25}});
+        assert_eq!(usage(&more_than_all).cached, Some(10));
         assert!(!finished.cut_off);
 
         // An answer that ran out of tokens says so.
