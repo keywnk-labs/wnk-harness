@@ -21,7 +21,7 @@ use wnk_harness::{
     mcp::{Config, ToolSearch},
     tools::{core_tools, shell::StdShell},
     turn::threads::ThreadStore,
-    usage::Usage,
+    usage::{COST_PER_DOLLAR, Usage},
 };
 
 #[derive(Deserialize)]
@@ -171,7 +171,7 @@ impl Case {
             model: usage.first().map(|u| u.model.clone()),
             input_tokens: sum(|u| u.tokens.input),
             output_tokens: sum(|u| u.tokens.output),
-            cost_usd: cost.filter(|_| !usage.is_empty()).map(|v| v as f64 / 100_000_000.0),
+            cost_usd: cost.filter(|_| !usage.is_empty()).map(|v| v as f64 / COST_PER_DOLLAR as f64),
         })
     }
 

@@ -123,7 +123,7 @@ impl Totals {
         let mut fee = self.cost.map_or_else(
             || "N/A".to_owned(),
             |cost| {
-                let scale = 100_000_000;
+                let scale = crate::usage::COST_PER_DOLLAR;
                 format!("${}.{:08}", cost / scale, cost % scale)
             },
         );

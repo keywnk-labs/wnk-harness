@@ -6,6 +6,9 @@ use crate::UsageKind;
 use crate::llm::models::Price;
 use serde::{Deserialize, Serialize};
 
+/// How many of the units of [`Tokens::cost`] make one US dollar.
+pub const COST_PER_DOLLAR: u128 = 100_000_000;
+
 /// Token counts reported by the provider. Cached tokens are part of the input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tokens {
@@ -16,7 +19,7 @@ pub struct Tokens {
 }
 
 impl Tokens {
-    /// Cost in hundred-millionths of a US dollar (one cent per million tokens).
+    /// Cost in hundred-millionths of a US dollar ([`COST_PER_DOLLAR`]: one cent per million tokens).
     /// Keep this precision when adding requests and round only for display.
     pub fn cost(self, price: Price) -> Option<u128> {
         let (input, cached) = (self.input?, self.cached.unwrap_or_default());
