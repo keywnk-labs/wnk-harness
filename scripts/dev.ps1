@@ -32,8 +32,7 @@ if (!$env:WNK_HARNESS_HOME -and $args -notcontains '--home') {
         }
     }
     # Only the default development models.toml can opt in to this Windows account's saved key.
-    $diagnostic = $args -match '^--mcp-(init|list|tools|test)$'
-    $loadKey = !$diagnostic -and $env:OS -eq 'Windows_NT' -and !$env:WNK_HARNESS_DEV_API_KEY -and
+    $loadKey = $env:OS -eq 'Windows_NT' -and !$env:WNK_HARNESS_DEV_API_KEY -and
         $args -notcontains '--models' -and $defaults -notcontains '--models' -and
         (Test-Path -LiteralPath $devKey -PathType Leaf) -and (Test-Path -LiteralPath $devModels -PathType Leaf) -and
         (Select-String -LiteralPath $devModels -SimpleMatch '${WNK_HARNESS_DEV_API_KEY}' -Quiet)
