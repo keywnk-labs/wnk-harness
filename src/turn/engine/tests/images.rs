@@ -23,14 +23,14 @@ fn invalid_images_do_not_begin_a_conversation() {
 }
 
 #[test]
-fn resuming_with_a_text_only_model_keeps_the_prompt_but_no_image_payload() {
+fn a_thread_that_a_host_puts_in_place_keeps_the_prompt_but_no_image_payload() {
     let (engine, server, mut req) = scripted(vec![answer(json!({"content":"ok"}), "stop")]);
     let store = engine.threads();
     store
         .replace(
-            "old",
+            "placed",
             &[
-                json!({"role":"system","content":"old rules"}),
+                json!({"role":"system","content":"rules"}),
                 json!({"role":"user","content":[
                     {"type":"text","text":"Before"},
                     {"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo="}},
@@ -40,7 +40,8 @@ fn resuming_with_a_text_only_model_keeps_the_prompt_but_no_image_payload() {
             ],
         )
         .unwrap();
-    req.resume = Some("old".into());
+    assert!(!store.load("placed").unwrap().iter().any(|m| m.to_string().contains("base64")));
+    req.resume = Some("placed".into());
     assert!(matches!(run(&engine, req, false).last(), Some(Event::Done { .. })));
     let bodies = server.requests.lock().unwrap();
     let text = bodies[0]["messages"][1]["content"].as_str().unwrap();

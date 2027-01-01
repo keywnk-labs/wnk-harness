@@ -166,16 +166,6 @@ pub(crate) fn for_history(message: &Value) -> Cow<'_, Value> {
     Cow::Owned(plain)
 }
 
-/// Older transcripts may still carry inline images. Keep them on the original
-/// thread, but never forward them on resume or duplicate them in a fork.
-pub(crate) fn text_only(messages: &mut [Value]) {
-    for message in messages {
-        if let Cow::Owned(plain) = for_history(message) {
-            *message = plain;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

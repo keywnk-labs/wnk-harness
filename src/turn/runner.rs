@@ -267,7 +267,6 @@ pub(super) fn run_turn(
     events(Event::Started { session: thread_id.clone(), model: model.key.clone() });
 
     writer.append(&user_msg)?;
-    images::text_only(&mut messages);
     messages.push(user_msg);
 
     threads.apply_context(&thread_id, &mut messages)?;
@@ -987,7 +986,6 @@ impl Window<'_> {
                 // The fresh summary has the stored system message. Preserve this
                 // turn's in-memory prefix across automatic compaction.
                 summarized[0] = messages[0].take();
-                images::text_only(&mut summarized);
                 summarized.extend(messages.drain(self.turn_start..));
                 self.turn_start = prefix;
                 *messages = summarized;

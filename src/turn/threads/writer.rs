@@ -110,10 +110,11 @@ impl Writer<'_> {
     }
 
     /// Refresh the system message or repair the tail without changing earlier turns.
+    /// No way into the file keeps a picture, so what is read from it has none.
     pub(crate) fn rewrite(&self, messages: &[Value]) -> anyhow::Result<()> {
         let mut text = Vec::new();
         for message in messages {
-            serde_json::to_writer(&mut text, message)?;
+            serde_json::to_writer(&mut text, crate::llm::images::for_history(message).as_ref())?;
             text.push(b'\n');
         }
         let beside = self.path.with_extension("jsonl.tmp");

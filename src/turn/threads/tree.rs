@@ -94,12 +94,11 @@ impl ThreadStore {
     /// Copy the prefix through a completed turn. The next request refreshes
     /// the child's system instructions, including its own scratch directory.
     pub fn fork(&self, parent: &str, turn: usize) -> anyhow::Result<String> {
-        let (mut messages, _) = self.snapshot(parent)?;
+        let (messages, _) = self.snapshot(parent)?;
         ensure!(role(&messages[0]) == "system", "conversation has no system message");
         let turns = completed(&messages);
         ensure!((1..=turns.len()).contains(&turn), "turn {turn} is unavailable ({} completed turns)", turns.len());
         let (_, last) = turns[turn - 1];
-        crate::llm::images::text_only(&mut messages[..=last]);
         let id = new_thread_id();
         let writer = self.writer(&id)?;
         let link = self.file_of(&id)?.with_extension("branch.json");
@@ -172,7 +171,7 @@ mod tests {
         let store = ThreadStore::at(&root);
         let first = [
             json!({"role":"system","content":"test"}),
-            json!({"role":"user","content":[{"type":"text","text":"inspect this"},{"type":"image_url","image_url":{"url":"image"}}]}),
+            json!({"role":"user","content":"inspect this"}),
             json!({"role":"assistant","tool_calls":[{"id":"t1"}]}),
             json!({"role":"tool","tool_call_id":"t1","content":"result"}),
             json!({"role":"user","content":format!("{NOTICE}finish now")}),
@@ -205,10 +204,7 @@ mod tests {
         assert!(store.fork("../escape", 1).is_err());
         let child = store.fork("parent", 1).unwrap();
         let forked = store.load(&child).unwrap();
-        assert_eq!(forked[0], first[0]);
-        assert!(forked[1]["content"].as_str().unwrap().starts_with("inspect this"));
-        assert!(!forked[1].to_string().contains("image_url"));
-        assert_eq!(forked[2..], first[2..]);
+        assert_eq!(forked[..], first[..]);
         store.append(&child, &json!({"role":"user","content":"my branch"})).unwrap();
         assert_eq!(fs::read(file).unwrap(), before);
         assert_eq!(store.tree().unwrap().len(), 2);
