@@ -56,6 +56,16 @@ fn reply(req: &Value, mode: &str) -> Option<Value> {
         "initialize" => {
             json!({"serverInfo":{"name":"fixture","version":"1"},"protocolVersion":"2025-11-25","capabilities":{"tools":{}}})
         }
+        "tools/list" if req["params"]["cursor"].is_null() && mode == "odd" => {
+            let plain = json!({"type":"object"});
+            json!({"tools":[
+                {"name":"","inputSchema":plain},
+                {"name":"echo","inputSchema":plain},
+                {"name":"echo","description":"again","inputSchema":plain},
+                {"name":"bell\u{7}","inputSchema":plain},
+                {"name":"example-secret","inputSchema":plain},
+            ],"nextCursor":"two"})
+        }
         "tools/list" if req["params"]["cursor"].is_null() || mode == "loop" => {
             json!({"tools":[{"name":"echo","description":"return example-secret","inputSchema":{"type":"object"}}],"nextCursor":"two"})
         }
@@ -114,6 +124,15 @@ fn both_lifecycles_page_and_close_without_calling_a_tool() {
         assert!(!trace.contains("tools/call"));
         assert!(dir.path().join("closed").exists());
     }
+}
+
+#[test]
+fn a_tool_with_a_name_that_cannot_be_used_is_left_out_and_the_others_stay() {
+    let dir = crate::test_temp::case();
+    let connection = open(&referring("odd"), dir.path()).unwrap();
+    let tools = connection.tools();
+    assert_eq!(tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["echo", "echo.2"]);
+    assert_eq!(tools[0].description, "");
 }
 
 #[test]

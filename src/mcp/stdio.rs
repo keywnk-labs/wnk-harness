@@ -27,6 +27,15 @@ pub(super) fn spawn(program: &Path, folder: &Path, args: &[String], env: &Variab
         "TMPDIR",
         "LANG",
         "LC_ALL",
+        // How this computer reaches the network: a server that is fetched or calls out needs it.
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "no_proxy",
     ] {
         if let Some(value) = std::env::var_os(key) {
             command.env(key, value);

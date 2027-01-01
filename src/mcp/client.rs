@@ -272,13 +272,18 @@ async fn serve(
     tokio::task::yield_now().await;
 }
 
+/// The most that the tools of one server may take together. More fits no conversation:
+/// `allowed_tools` names the ones that are wanted.
+const CATALOG_BYTES: usize = 1024 * 1024;
+
+/// Every page of the list. The time to connect ends a list that goes on.
 async fn catalog(service: &Service, server: &Server, secrets: &Secrets) -> Result<Vec<Tool>, Error> {
     let mut cursor = None;
     let mut seen = HashSet::new();
     let mut names = HashSet::new();
     let mut tools = Vec::new();
     let mut size = 0;
-    for _ in 0..100 {
+    loop {
         let params = cursor.map(|next| PaginatedRequestParams::default().with_cursor(Some(next)));
         let page = service.list_tools(params).await.map_err(|error| match error.is_authorization_required() {
             true => Error::Auth,
@@ -286,33 +291,31 @@ async fn catalog(service: &Service, server: &Server, secrets: &Secrets) -> Resul
         })?;
         for item in page.tools {
             let name = item.name.into_owned();
-            if !server.permits(&name) {
-                continue;
-            }
-            if name.is_empty()
-                || name.len() > 256
+            // A tool is called by its name as the server gave it. One whose name cannot be shown,
+            // or names no single tool, is left out, and the others stay.
+            if !server.permits(&name)
+                || name.is_empty()
                 || name.contains(char::is_control)
                 || secrets.clean(&name) != name
                 || !names.insert(name.clone())
             {
-                return Err(Error::List("a tool name is empty, repeated or not usable".into()));
+                continue;
             }
             let description = cut(&secrets.clean(item.description.as_deref().unwrap_or("")), 2000);
             let mut schema = Value::Object(std::sync::Arc::unwrap_or_clone(item.input_schema));
             secrets.scrub(&mut schema);
             size += name.len() + description.len() + schema.to_string().len();
-            if size > 1024 * 1024 || tools.len() >= 512 {
+            if size > CATALOG_BYTES {
                 return Err(Error::Limit);
             }
             tools.push(Tool { name, description, schema });
         }
         let Some(next) = page.next_cursor else { return Ok(tools) };
-        if next.len() > 8192 || !seen.insert(next.clone()) {
-            return Err(Error::List("the list does not end".into()));
+        if !seen.insert(next.clone()) {
+            return Err(Error::List("the list comes back to a page it gave before".into()));
         }
         cursor = Some(next);
     }
-    Err(Error::Limit)
 }
 
 async fn invoke(

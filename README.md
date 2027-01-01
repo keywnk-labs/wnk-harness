@@ -210,7 +210,7 @@ env = { API_KEY = "${SERVICE_KEY}" }
   The home file accepts only known settings, so a misspelled filter is an error there.
 - Filters use original tool names. An empty allowlist exposes nothing. A denial wins when both lists match.
 - The CLI resolves `${NAME}` in headers and child environment variables before connecting. A missing value skips that server.
-  Child processes inherit basic system paths and locale settings, plus the configured variables. Keep secrets out of URLs and arguments.
+  Child processes inherit basic system paths, locale and proxy settings, plus the configured variables. Keep secrets out of URLs and arguments.
 - The client replaces the value of each referenced variable with `[redacted]` in tool descriptions, schemas and results.
   It leaves a value of fewer than eight characters, and any value written in the file itself, as it is.
 - Add `--trust-project-mcp` to include `.mcp.json` under `-C` or the working directory.
