@@ -1,4 +1,32 @@
-//! Optional tools from explicitly configured MCP servers. Hosts choose the configuration and approve launches.
+//! Connect approved MCP servers and register their tools for a single turn.
+//!
+//! The CLI reads settings from its home. Library hosts explicitly select every server and supply a
+//! launch policy. [Connection::into_tools] preserves the engine's normal approval flow.
+//! Discovery and calls block the caller. The transport runs on a worker with its own Tokio runtime.
+//!
+//! ```no_run
+//! use std::path::Path;
+//! use wnk_harness::{Cancel, Engine, Request, Sink, TurnHandle};
+//! use wnk_harness::mcp::{Config, Error, Launch};
+//!
+//! fn run(engine: &Engine, request: Request, events: Sink, settings: &Path,
+//!        folder: &Path, cancel: &Cancel, mut allow: impl FnMut(&Launch<'_>) -> bool)
+//!        -> Result<TurnHandle, Error> {
+//!     let config = Config::load(settings)?;
+//!     let mut taken = engine.tool_names().map(str::to_owned).collect();
+//!     let mut tools = Vec::new();
+//!     for (name, server) in config.servers() {
+//!         if server.enabled() {
+//!             let plan = config.authorize(name, folder, &mut allow)?;
+//!             tools.extend(plan.connect(cancel)?.into_tools(&mut taken));
+//!         }
+//!     }
+//!     Ok(engine.start_with(request, tools, events))
+//! }
+//! ```
+//!
+//! Answer [crate::Event::NeedsApproval] through [crate::TurnHandle::answer]. A launch grant
+//! allows a local server to start. It grants no permission to invoke a tool.
 
 mod client;
 mod config;

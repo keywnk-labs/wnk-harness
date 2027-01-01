@@ -19,6 +19,8 @@ This repository builds one Rust package with the `wnk_harness` library and the `
   [Input](src/cli/input.rs) owns terminal lines and matches approval replies to visible requests.
   [Usage](src/usage.rs) measures completed model requests. The [CLI ledger](src/cli/usage.rs) stores counts and prices only.
 - [Skills](src/skills.rs) reads trusted skill directories. The [CLI](src/cli/skills.rs) selects the roots.
+- [MCP](src/mcp/mod.rs) connects to approved servers and adapts each tool to `AgentTool`.
+  [CLI sessions](src/cli/mcp.rs) own launch consent, file selection and per-session overrides.
   [src/lang.rs](src/lang.rs) supplies English and Traditional Chinese messages.
 
 ## Host and tool boundaries
@@ -33,6 +35,9 @@ This repository builds one Rust package with the `wnk_harness` library and the `
   Cancellation must also interrupt approval waits.
 - Only load CLI hook commands from an explicit `--hooks` file. Keep subagents one level deep.
   Share the parent approval channel, cancellation and checkpoints.
+- Require launch approval separately from tool approval. Never invoke a tool in a connection test.
+  Keep credentials out of output and stop each server when the turn releases its tools.
+  Use local MCP fixtures for tests. Never replay an external tool call after a transport failure.
 - Keep the full transcript for history and forks. Repair interrupted exchanges with `threads::mend`.
   Store summaries separately. Fold tool results only in messages prepared for the model.
 - Preserve the cached prefix during each turn. Add newly discovered folder guidance as an engine

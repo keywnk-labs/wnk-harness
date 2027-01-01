@@ -146,6 +146,97 @@ Rust hosts can load trusted roots into `skills::Skills`, call `prepare(&mut requ
 the returned tools to `Engine::start_with`. `names` are the skills of every turn, and `once` is a skill for
 this prompt alone. The engine itself never discovers skills for a host.
 
+## Connect MCP tools
+
+Run `wnk-harness --mcp-init` to create a commented `mcp.toml` under the harness home.
+Running it again prints the path and preserves the file. No servers are configured by default.
+
+### Try a local server
+
+Build the [echo example](examples/mcp_echo.rs) from this checkout. It accepts a string and returns it unchanged.
+These PowerShell commands work without a model, API key or external service.
+
+```powershell
+cargo build --locked --example mcp_echo
+.\scripts\dev.ps1 --mcp-init
+(Resolve-Path .\target\debug\examples\mcp_echo.exe).Path
+```
+
+Add this entry to `.wnk-harness-dev/mcp.toml`. Replace the example path with the absolute path printed above.
+On Unix the executable is `target/debug/examples/mcp_echo`.
+
+```toml
+[servers.demo]
+enabled = false
+command = 'C:\work\wnk-harness\target\debug\examples\mcp_echo.exe'
+```
+
+```powershell
+.\scripts\dev.ps1 --mcp-list
+.\scripts\dev.ps1 --mcp-test demo
+.\scripts\dev.ps1 --mcp-tools demo
+```
+
+Review the executable and working directory before typing `y`. The result should list one tool named `echo`.
+An explicit diagnostic can check a disabled server. Diagnostics only discover tools.
+To try a call with your configured model, start `.\scripts\dev.ps1`, type `/mcp enable demo`,
+and ask it to use `demo__echo` with the text `hello`. Review the proposed arguments.
+
+### Configure servers
+
+Use `command` and optional `args` and `env` for stdio, or `url` and optional `headers` for Streamable HTTP.
+Use HTTPS for remote endpoints. Plain HTTP is available on loopback for development.
+Put credentials in environment variables. Command arguments appear in launch prompts.
+
+```toml
+[servers.docs]
+url = "https://example.com/mcp"
+headers = { Authorization = "Bearer ${DOCS_TOKEN}" }
+allowed_tools = ["search", "read"]
+disabled_tools = ["read"]
+connect_timeout = 20
+call_timeout = 300
+
+[servers.local]
+enabled = false
+command = "my-mcp-server"
+args = ["stdio"]
+env = { API_KEY = "${SERVICE_KEY}" }
+```
+
+- Servers default to enabled. The example timeouts are the defaults in seconds. Discovery includes all tool pages.
+- Filters use original tool names. An empty allowlist exposes nothing. A denial wins when both lists match.
+- The CLI resolves `${NAME}` in headers and child environment variables before connecting. A missing value skips that server.
+  Child processes inherit basic system paths and locale settings, plus the configured variables. Keep secrets out of URLs and arguments.
+- Add `--trust-project-mcp` to include `.mcp.json` under `-C` or the working directory.
+  Its `mcpServers` object uses the same fields. Home entries take precedence, including disabled entries.
+  Review the whole file first. Project settings can start programs and send referenced environment values to remote endpoints.
+- The first local launch needs approval at a terminal, even with `--yes`. The CLI remembers the decision
+  in `mcp-trust.json` using a digest of the server, source, resolved command, arguments, directory and configured environment.
+  Delete this file to revoke remembered approvals. Keep the harness home under your control.
+- A launch approval permits the program to run under your account. Tool calls use the regular approval flow.
+  `--yes` approves tool calls on connected servers. Subagents receive no MCP tools.
+- Tool descriptions, schemas and results go to the model. Treat them as untrusted input. The transcript includes tool results.
+  The client supports text and structured results. It omits non-text blocks. External changes have no harness rollback.
+
+### Inspect and control servers
+
+| Command | Effect |
+|---|---|
+| `--mcp-list`, `/mcp` or `/mcp list` | Read configuration offline. The interactive list includes the last discovery result. |
+| `--mcp-test NAME` or `/mcp test NAME` | Verify a server, show the negotiated revision and count allowed tools. |
+| `--mcp-tools [NAME]` or `/mcp tools [NAME]` | Discover tools on one server or all enabled servers. |
+| `/mcp enable NAME` or `/mcp disable NAME` | Override the setting for this CLI session only. |
+| `/mcp reload` | Reread settings and clear previous results. Session overrides stay in effect. |
+
+Each turn reads the files again. The CLI asks about local launches in order, then connects in batches of up to eight.
+One unavailable server leaves the others usable. Connections close at the end of the turn.
+Use `/stop` during discovery, approval or a call. Check remote state before retrying a timed-out operation.
+The client never resends a tool call automatically.
+
+Rust hosts can [prepare MCP tools](src/mcp/mod.rs) explicitly for `Engine::start_with`.
+The engine does not discover servers on behalf of a host.
+
 ## Send images from a host
 
 Set `vision = true` for a model that accepts images. `Engine::choices()` exposes the setting and the resolved default.
