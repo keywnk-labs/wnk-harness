@@ -109,7 +109,7 @@ impl StdShell {
         #[cfg(windows)]
         let command = &format!("[Console]::InputEncoding=[Text.UTF8Encoding]::new($false); {command}");
         input.push(b'\n');
-        run_process(shell_command(command), ctx, Duration::from_secs(30), None, Some(input), false)
+        run_process(shell_command(command), ctx, Duration::from_secs(30), None, Some(input), |_| Ok(()))
     }
 }
 
@@ -119,20 +119,20 @@ pub(crate) fn run_command(
     timeout: Duration,
     output: Option<&mut Output<'_>>,
 ) -> anyhow::Result<ShellOutput> {
-    run_process(cmd, ctx, timeout, output, None, false)
+    run_process(cmd, ctx, timeout, output, None, |_| Ok(()))
 }
 
-fn run_process(
+/// `contain` is given the process once it is started and before it is given its `input`. What it
+/// returns is held until the process ended: a sandbox keeps the process within bounds by it.
+fn run_process<Guard>(
     mut cmd: Command,
     ctx: &ToolContext<'_>,
     timeout: Duration,
     mut output: Option<&mut Output<'_>>,
     input: Option<Vec<u8>>,
-    job: bool,
+    contain: impl FnOnce(&Child) -> std::io::Result<Guard>,
 ) -> anyhow::Result<ShellOutput> {
     let started = Instant::now();
-    #[cfg(not(windows))]
-    anyhow::ensure!(!job, "Windows Job Objects require Windows");
     let live = output.is_some();
     let (stdout, stderr) = (Pipe::new(live)?, Pipe::new(live)?);
     cmd.current_dir(ctx.workspace)
@@ -144,20 +144,15 @@ fn run_process(
     // It holds the ends of the pipes that it gave the command.
     drop(cmd);
 
-    // The Windows wrapper waits for stdin. It cannot see the user's command
-    // until the kernel has accepted the process into the job.
-    #[cfg(windows)]
-    let guard = if job {
-        match sandbox::attach(&child) {
-            Ok(handle) => Some(handle),
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e).context("Cannot assign the shell to a job");
-            }
+    // A process that is contained waits for its input. It cannot see the user's command
+    // until it is within its bounds.
+    let guard = match contain(&child) {
+        Ok(guard) => guard,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error).context("Cannot contain the shell");
         }
-    } else {
-        None
     };
     if let Some(bytes) = input {
         let mut stdin = child.stdin.take().context("Expected piped stdin")?;
@@ -187,7 +182,6 @@ fn run_process(
         }
         std::thread::sleep(POLL);
     };
-    #[cfg(windows)]
     drop(guard);
     let mut text = |pipe: Pipe, error: bool| {
         let kept = pipe.kept.clone();

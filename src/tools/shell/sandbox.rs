@@ -31,11 +31,12 @@ fn sandbox(
     );
     shell.creation_flags(super::CREATE_NO_WINDOW).args(["-NoProfile","-NonInteractive","-Command",
         "[Console]::InputEncoding=[Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); $script=[Console]::In.ReadToEnd(); & ([scriptblock]::Create($script)); if (!$?) {exit 1}"]);
-    super::run_process(shell, ctx, timeout, output, Some(command.as_bytes().to_vec()), true)
+    super::run_process(shell, ctx, timeout, output, Some(command.as_bytes().to_vec()), attach)
 }
 
+/// Put the shell in a job of its own. The job ends, with all that runs in it, when the handle is dropped.
 #[cfg(windows)]
-pub(super) fn attach(child: &std::process::Child) -> std::io::Result<std::os::windows::io::OwnedHandle> {
+fn attach(child: &std::process::Child) -> std::io::Result<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::System::JobObjects::*;
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
