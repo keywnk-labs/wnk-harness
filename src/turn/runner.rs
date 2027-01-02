@@ -1023,9 +1023,6 @@ impl<'a> Calls<'a> {
             let refused = Ran { outcome: tools::ToolOutcome::failed(why), warning: None, skipped: superseded };
             return Some(Prepared::Done(refused));
         }
-        if tool.parallel_read() && !matches!(plan.action, crate::Action::Read(_)) {
-            return Some(Prepared::Done(Ran::failed("Expected a read-only action".into())));
-        }
         Some(Prepared::Approved(Approved { tool, args, action: plan.action }))
     }
 
