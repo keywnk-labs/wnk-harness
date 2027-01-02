@@ -42,7 +42,6 @@ const UI_OUTPUT_MAX: usize = 4_000;
 /// Shared handle between the running turn thread and [`TurnHandle`].
 pub(crate) struct Shared {
     pub(super) cancel: Cancel,
-    versions: super::versions::Versions,
     // None closes the handle atomically with the final check for more input.
     steering: Mutex<Option<Vec<Input>>>,
     replies: Mutex<Replies>,
@@ -88,7 +87,6 @@ impl Shared {
     pub(super) fn new() -> Self {
         Self {
             cancel: Cancel::new(),
-            versions: Default::default(),
             steering: Mutex::new(Some(Vec::new())),
             replies: Mutex::default(),
             changed: Condvar::new(),
@@ -289,7 +287,7 @@ pub(super) fn run_turn(
     let writer = threads.writer(thread_id)?;
     let mut messages = if request.resume.is_some() {
         let mut messages = writer.load()?;
-        shared.versions.restore(&messages);
+        engine.turn.versions.restore(&messages);
         let repaired = threads::mend(&mut messages);
         if messages.first().is_none_or(|msg| msg["role"] != "system") {
             bail!("{}: missing system message", crate::CONVERSATION_LOST);
@@ -595,7 +593,7 @@ pub(super) fn run_turn(
                     "content": outcome.output,
                 });
                 if parent.is_none() {
-                    shared.versions.annotate(&mut tool_msg);
+                    engine.turn.versions.annotate(&mut tool_msg);
                 }
                 writer.append(&tool_msg)?;
                 threads::for_model(std::slice::from_mut(&mut tool_msg));
@@ -860,7 +858,7 @@ impl<'a> Calls<'a> {
 
     fn parallel(&mut self, items: &[(CallKey, Prepared<'a>)], start: usize) -> Vec<Option<tools::ToolOutcome>> {
         let ToolContext { workspace, temp_dir, cancel, .. } = self.context;
-        let shared = self.shared;
+        let (shared, versions) = (self.shared, &self.engine.turn.versions);
         std::thread::scope(|scope| {
             let jobs = items
                 .iter()
@@ -877,7 +875,7 @@ impl<'a> Calls<'a> {
                                 .tool
                                 .execute_with(&approved.args, &ctx, &mut |event| {
                                     if let tools::ToolEvent::FileRead { path, digest } = event {
-                                        shared.versions.observe(path, digest);
+                                        versions.observe(path, digest);
                                     }
                                     None
                                 })
@@ -1031,7 +1029,7 @@ impl<'a> Calls<'a> {
                 _ => false,
             };
             anyhow::ensure!(approved, "The approved path changed");
-            self.shared.versions.write(path, text, || {
+            engine.turn.versions.write(path, text, || {
                 if path.starts_with(root) {
                     threads.write_file(parent.unwrap_or(thread_id), path, text)
                 } else {
@@ -1048,7 +1046,7 @@ impl<'a> Calls<'a> {
             let mut round = 0_u64;
             let mut host = |event| match event {
                 tools::ToolEvent::FileRead { path, digest } => {
-                    self.shared.versions.observe(path, digest);
+                    engine.turn.versions.observe(path, digest);
                     None
                 }
                 tools::ToolEvent::Output { stderr, text } => {

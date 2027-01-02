@@ -24,6 +24,8 @@ pub(crate) struct Scope {
     /// The routing of that file. `None` also for a turn whose model the user named: that turn
     /// and its helpers stay with that model.
     routing: Option<models::Routing>,
+    /// What the turn and its children read of each file: a write to one that changed since is refused.
+    pub(super) versions: Arc<super::versions::Versions>,
     /// The turn only looks, and proposes a plan.
     pub(super) planning: bool,
     /// What the turn may still cost.
@@ -328,6 +330,7 @@ impl Engine {
     pub(super) fn for_turn(&self, named: bool) -> Result<Self, String> {
         let book = self.models.load()?;
         let mut engine = self.clone();
+        engine.turn.versions = Arc::default();
         engine.turn.routing = book.routing.clone().filter(|_| !named);
         engine.turn.models = Some(Arc::new(book));
         Ok(engine)
