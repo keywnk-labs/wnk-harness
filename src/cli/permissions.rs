@@ -149,7 +149,7 @@ impl Grants {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Effect {
     Allow,
@@ -206,7 +206,7 @@ impl Rules {
         if fallback == Decision::Deny {
             return fallback;
         }
-        let effect = self
+        let found: Vec<Effect> = self
             .0
             .iter()
             .filter_map(|(rule, matcher)| {
@@ -241,12 +241,16 @@ impl Rules {
                 }
                 Some(rule.effect)
             })
-            .max();
-        match effect {
-            Some(Effect::Deny) => Decision::Deny,
-            Some(Effect::Ask) => Decision::Ask { remember: false },
-            Some(Effect::Allow) => Decision::Allow,
-            None => fallback,
+            .collect();
+        // Of the rules that apply the strictest decides: a deny before an ask, an ask before an allow.
+        if found.contains(&Effect::Deny) {
+            Decision::Deny
+        } else if found.contains(&Effect::Ask) {
+            Decision::Ask { remember: false }
+        } else if found.contains(&Effect::Allow) {
+            Decision::Allow
+        } else {
+            fallback
         }
     }
 }
