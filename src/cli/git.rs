@@ -52,7 +52,7 @@ fn status(workspace: &std::path::Path) -> Option<String> {
         ".",
     ]);
     let ctx = ToolContext { workspace, temp_dir: None, cancel: &Cancel::new(), writer: None };
-    let result = run_command(git, &ctx, Duration::from_secs(2), &mut |_, _| {}).ok()?;
+    let result = run_command(git, &ctx, Duration::from_secs(2), None).ok()?;
     result.success().then(|| crate::util::cut(result.stdout.trim_end(), 2000))
 }
 #[cfg(test)]

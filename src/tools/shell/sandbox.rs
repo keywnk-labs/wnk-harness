@@ -11,7 +11,7 @@ impl ShellRunner for SandboxShell {
         command: &str,
         ctx: &ToolContext<'_>,
         timeout: Duration,
-        output: &mut Output<'_>,
+        output: Option<&mut Output<'_>>,
     ) -> anyhow::Result<ShellOutput> {
         sandbox(command, ctx, timeout, output)
     }
@@ -22,7 +22,7 @@ fn sandbox(
     command: &str,
     ctx: &ToolContext<'_>,
     timeout: Duration,
-    output: &mut Output<'_>,
+    output: Option<&mut Output<'_>>,
 ) -> anyhow::Result<ShellOutput> {
     use std::os::windows::process::CommandExt;
     let root = std::env::var_os("SystemRoot").ok_or_else(|| anyhow::anyhow!("Missing SystemRoot"))?;
@@ -69,7 +69,7 @@ fn sandbox(
     command: &str,
     ctx: &ToolContext<'_>,
     timeout: Duration,
-    output: &mut Output<'_>,
+    output: Option<&mut Output<'_>>,
 ) -> anyhow::Result<ShellOutput> {
     use std::os::unix::process::CommandExt;
     use std::path::Path;
@@ -112,7 +112,7 @@ fn sandbox(
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn sandbox(_: &str, _: &ToolContext<'_>, _: Duration, _: &mut Output<'_>) -> anyhow::Result<ShellOutput> {
+fn sandbox(_: &str, _: &ToolContext<'_>, _: Duration, _: Option<&mut Output<'_>>) -> anyhow::Result<ShellOutput> {
     anyhow::bail!("No sandbox available on this platform")
 }
 
@@ -123,8 +123,7 @@ mod tests {
     fn job_shell_receives_utf8_only_after_assignment() {
         let dir = crate::test_temp::case();
         let ctx = ToolContext { workspace: dir.path(), temp_dir: None, cancel: &crate::Cancel::new(), writer: None };
-        let out =
-            SandboxShell.run("Write-Output 'job 好'; exit 7", &ctx, Duration::from_secs(15), &mut |_, _| {}).unwrap();
+        let out = SandboxShell.run("Write-Output 'job 好'; exit 7", &ctx, Duration::from_secs(15), None).unwrap();
         assert_eq!(out.stdout.trim(), "job 好", "{out:?}");
         assert_eq!(out.exit_code, Some(7));
     }

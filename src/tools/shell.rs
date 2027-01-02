@@ -74,14 +74,14 @@ pub type Output<'a> = dyn FnMut(bool, String) + 'a;
 
 pub trait ShellRunner: Send + Sync {
     /// Run in `ctx.workspace` with `ctx.shell_env()?` and stop the process tree
-    /// on timeout or when `ctx.cancel` is cancelled. Give `output` what the command
-    /// prints as it arrives. The whole of it is in the result too.
+    /// on timeout or when `ctx.cancel` is cancelled. Give `output`, if there is one, what the
+    /// command prints as it arrives. The whole of it is in the result too.
     fn run(
         &self,
         command: &str,
         ctx: &ToolContext<'_>,
         timeout: Duration,
-        output: &mut Output<'_>,
+        output: Option<&mut Output<'_>>,
     ) -> anyhow::Result<ShellOutput>;
 }
 
@@ -94,7 +94,7 @@ impl ShellRunner for StdShell {
         command: &str,
         ctx: &ToolContext<'_>,
         timeout: Duration,
-        output: &mut Output<'_>,
+        output: Option<&mut Output<'_>>,
     ) -> anyhow::Result<ShellOutput> {
         run_command(shell_command(command), ctx, timeout, output)
     }
@@ -109,7 +109,7 @@ impl StdShell {
         #[cfg(windows)]
         let command = &format!("[Console]::InputEncoding=[Text.UTF8Encoding]::new($false); {command}");
         input.push(b'\n');
-        run_process(shell_command(command), ctx, Duration::from_secs(30), &mut |_, _| {}, Some(input), false)
+        run_process(shell_command(command), ctx, Duration::from_secs(30), None, Some(input), false)
     }
 }
 
@@ -117,7 +117,7 @@ pub(crate) fn run_command(
     cmd: Command,
     ctx: &ToolContext<'_>,
     timeout: Duration,
-    output: &mut Output<'_>,
+    output: Option<&mut Output<'_>>,
 ) -> anyhow::Result<ShellOutput> {
     run_process(cmd, ctx, timeout, output, None, false)
 }
@@ -126,14 +126,15 @@ fn run_process(
     mut cmd: Command,
     ctx: &ToolContext<'_>,
     timeout: Duration,
-    output: &mut Output<'_>,
+    mut output: Option<&mut Output<'_>>,
     input: Option<Vec<u8>>,
     job: bool,
 ) -> anyhow::Result<ShellOutput> {
     let started = Instant::now();
     #[cfg(not(windows))]
     anyhow::ensure!(!job, "Windows Job Objects require Windows");
-    let (stdout, stderr) = (Pipe::new()?, Pipe::new()?);
+    let live = output.is_some();
+    let (stdout, stderr) = (Pipe::new(live)?, Pipe::new(live)?);
     cmd.current_dir(ctx.workspace)
         .envs(ctx.shell_env()?)
         .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
@@ -167,8 +168,10 @@ fn run_process(
 
     let (mut timed_out, mut stopped) = (false, false);
     let status = loop {
-        stdout.emit(false, output);
-        stderr.emit(true, output);
+        if let Some(output) = output.as_deref_mut() {
+            stdout.emit(false, output);
+            stderr.emit(true, output);
+        }
         if let Some(status) = child.try_wait()? {
             break Some(status);
         }
@@ -189,9 +192,11 @@ fn run_process(
     let mut text = |pipe: Pipe, error: bool| {
         let kept = pipe.kept.clone();
         let result = pipe.read_so_far(PIPE_GRACE);
-        let chunk = lock(&kept).live(true);
-        if !chunk.is_empty() {
-            output(error, chunk);
+        if let Some(output) = output.as_deref_mut() {
+            let chunk = lock(&kept).live(true);
+            if !chunk.is_empty() {
+                output(error, chunk);
+            }
         }
         String::from_utf8_lossy(&result).into_owned()
     };
@@ -248,7 +253,7 @@ impl AgentTool for ShellTool {
     }
 
     fn execute(&self, args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
-        self.invoke(args, ctx, &mut |_, _| {})
+        self.invoke(args, ctx, None)
     }
     fn execute_with(
         &self,
@@ -256,14 +261,15 @@ impl AgentTool for ShellTool {
         ctx: &ToolContext<'_>,
         host: &mut dyn FnMut(super::ToolEvent) -> Option<String>,
     ) -> (ToolOutcome, Option<Vec<u8>>) {
-        let result = self.invoke(args, ctx, &mut |stderr, text| {
+        let mut output = |stderr, text| {
             host(super::ToolEvent::Output { stderr, text });
-        });
+        };
+        let result = self.invoke(args, ctx, Some(&mut output));
         (result, None)
     }
 }
 impl ShellTool {
-    fn invoke(&self, args: &Value, ctx: &ToolContext<'_>, output: &mut Output<'_>) -> ToolOutcome {
+    fn invoke(&self, args: &Value, ctx: &ToolContext<'_>, output: Option<&mut Output<'_>>) -> ToolOutcome {
         let command = str_arg(args, "command").trim();
         if command.is_empty() {
             return ToolOutcome::failed("Error: `command` is required.");
@@ -309,13 +315,14 @@ struct Pipe {
 }
 
 impl Pipe {
-    fn new() -> std::io::Result<Self> {
+    /// `live`: what is read is also kept for who hears it as it arrives.
+    fn new(live: bool) -> std::io::Result<Self> {
         static MADE: AtomicU64 = AtomicU64::new(0);
         // No command prints it by chance, nor by printing this file.
         let made = (std::process::id(), MADE.fetch_add(1, Ordering::Relaxed), SystemTime::now());
         let mark = format!("\0{made:?}\0").into_bytes();
         let (reader, writer) = std::io::pipe()?;
-        let (kept, news) = read_pipe(reader, mark.clone());
+        let (kept, news) = read_pipe(reader, mark.clone(), live);
         Ok(Self { kept, news, writer, mark })
     }
 
@@ -345,8 +352,12 @@ impl Pipe {
 /// read): of more than [`OUTPUT_LIMIT`] bytes the start and the end
 /// ([`Kept`]). The `mark` is told of once all before it is kept, and is not
 /// kept itself.
-fn read_pipe(mut pipe: impl Read + Send + 'static, mark: Vec<u8>) -> (Arc<Mutex<Kept>>, mpsc::Receiver<()>) {
-    let kept = Arc::new(Mutex::new(Kept::new(OUTPUT_LIMIT)));
+fn read_pipe(
+    mut pipe: impl Read + Send + 'static,
+    mark: Vec<u8>,
+    live: bool,
+) -> (Arc<Mutex<Kept>>, mpsc::Receiver<()>) {
+    let kept = Arc::new(Mutex::new(Kept::new(OUTPUT_LIMIT, live)));
     let (sender, news) = mpsc::channel();
     let shared = kept.clone();
     std::thread::spawn(move || {
@@ -389,13 +400,23 @@ struct Kept {
     tail: std::collections::VecDeque<u8>,
     /// How many bytes between the two were left out.
     left_out: usize,
+    /// Somebody hears the output as it arrives: `pending` is what they were not given yet.
+    live: bool,
     pending: Vec<u8>,
     sent: usize,
 }
 
 impl Kept {
-    fn new(limit: usize) -> Self {
-        Self { half: limit / 2, head: Vec::new(), tail: Default::default(), left_out: 0, pending: Vec::new(), sent: 0 }
+    fn new(limit: usize, live: bool) -> Self {
+        Self {
+            half: limit / 2,
+            head: Vec::new(),
+            tail: Default::default(),
+            left_out: 0,
+            live,
+            pending: Vec::new(),
+            sent: 0,
+        }
     }
 
     fn live(&mut self, ended: bool) -> String {
@@ -420,8 +441,10 @@ impl Kept {
     }
 
     fn take(&mut self, bytes: &[u8]) {
-        let n = bytes.len().min(OUTPUT_LIMIT.saturating_sub(self.sent + self.pending.len()));
-        self.pending.extend_from_slice(&bytes[..n]);
+        if self.live {
+            let n = bytes.len().min(OUTPUT_LIMIT.saturating_sub(self.sent + self.pending.len()));
+            self.pending.extend_from_slice(&bytes[..n]);
+        }
         let first = bytes.len().min(self.half - self.head.len());
         self.head.extend_from_slice(&bytes[..first]);
         self.tail.extend(&bytes[first..]);
@@ -489,11 +512,11 @@ mod tests {
 
     #[test]
     fn of_a_long_output_the_start_and_the_end_are_kept() {
-        let mut short = Kept::new(10);
+        let mut short = Kept::new(10, false);
         short.take(b"abc");
         short.take(b"defg");
         assert_eq!(short.whole(), b"abcdefg");
-        let mut long = Kept::new(10);
+        let mut long = Kept::new(10, false);
         for part in [&b"0123"[..], b"456789", b"abcdef", b"XYZ"] {
             long.take(part);
         }
@@ -507,7 +530,7 @@ efXYZ"
 
     #[test]
     fn output_is_kept_while_a_background_process_holds_the_pipe() {
-        let mut pipe = Pipe::new().unwrap();
+        let mut pipe = Pipe::new(false).unwrap();
         let holder = pipe.writer.try_clone().unwrap();
         pipe.writer.write_all(b"started").unwrap();
         assert_eq!(pipe.read_so_far(Duration::from_millis(50)), b"started");
@@ -530,7 +553,7 @@ efXYZ"
         let said = "a line that is read in many parts\n".repeat(4);
         writer.write_all(said.as_bytes()).unwrap();
         let mark = b"\0the mark\0".to_vec();
-        let (kept, news) = read_pipe(Late(reader), mark.clone());
+        let (kept, news) = read_pipe(Late(reader), mark.clone(), false);
         let read = Pipe { kept, news, writer, mark }.read_so_far(Duration::ZERO);
         assert_eq!(String::from_utf8(read).unwrap(), said);
         drop(holder);
@@ -543,18 +566,17 @@ efXYZ"
         let ctx = ToolContext { workspace: case.path(), temp_dir: None, cancel: &cancel, writer: None };
         let command = if cfg!(windows) { "echo ready; Start-Sleep -Seconds 30" } else { "echo ready; sleep 30" };
         let mut live = String::new();
-        let out = StdShell
-            .run(command, &ctx, Duration::from_secs(10), &mut |err, text| {
-                assert!(!err);
-                live.push_str(&text);
-                if live.contains("ready") {
-                    cancel.cancel()
-                }
-            })
-            .unwrap();
+        let mut heard = |err: bool, text: String| {
+            assert!(!err);
+            live.push_str(&text);
+            if live.contains("ready") {
+                cancel.cancel()
+            }
+        };
+        let out = StdShell.run(command, &ctx, Duration::from_secs(10), Some(&mut heard)).unwrap();
         assert!(out.stopped && !out.timed_out);
         assert_eq!(live, out.stdout);
-        let mut kept = Kept::new(50);
+        let mut kept = Kept::new(50, true);
         kept.take(&"好".as_bytes()[..2]);
         assert_eq!(kept.live(false), "");
         kept.take(&"好".as_bytes()[2..]);
@@ -566,14 +588,14 @@ efXYZ"
         let case = crate::test_temp::case();
         let cancel = Cancel::new();
         let ctx = ToolContext { workspace: case.path(), temp_dir: None, cancel: &cancel, writer: None };
-        let out = StdShell.run("echo shell-ok", &ctx, Duration::from_secs(30), &mut |_, _| {}).unwrap();
+        let out = StdShell.run("echo shell-ok", &ctx, Duration::from_secs(30), None).unwrap();
         assert!(out.success() && out.stdout.contains("shell-ok"), "{out:?}");
 
-        let failed = StdShell.run("exit 3", &ctx, Duration::from_secs(30), &mut |_, _| {}).unwrap();
+        let failed = StdShell.run("exit 3", &ctx, Duration::from_secs(30), None).unwrap();
         assert_eq!((failed.exit_code, failed.success()), (Some(3), false));
 
         let sleep = if cfg!(windows) { "Start-Sleep -Seconds 30" } else { "sleep 30" };
-        let slow = StdShell.run(sleep, &ctx, Duration::from_millis(300), &mut |_, _| {}).unwrap();
+        let slow = StdShell.run(sleep, &ctx, Duration::from_millis(300), None).unwrap();
         assert!(slow.timed_out && !slow.success() && slow.duration < Duration::from_secs(20), "{slow:?}");
 
         let stopper = cancel.clone();
@@ -581,7 +603,7 @@ efXYZ"
             std::thread::sleep(Duration::from_millis(300));
             stopper.cancel();
         });
-        let stopped = StdShell.run(sleep, &ctx, Duration::from_secs(60), &mut |_, _| {}).unwrap();
+        let stopped = StdShell.run(sleep, &ctx, Duration::from_secs(60), None).unwrap();
         assert!(stopped.stopped && stopped.duration < Duration::from_secs(20), "{stopped:?}");
     }
 
@@ -598,7 +620,7 @@ efXYZ"
         } else {
             r#"printf '%s\n' "$TEMP" "$TMP" "$TMPDIR"; printf ok > "$TMPDIR/part.txt""#
         };
-        let out = StdShell.run(command, &ctx, Duration::from_secs(30), &mut |_, _| {}).unwrap();
+        let out = StdShell.run(command, &ctx, Duration::from_secs(30), None).unwrap();
         assert!(out.success(), "{out:?}");
         assert_eq!(out.stdout.lines().collect::<Vec<_>>(), [scratch.to_str().unwrap(); 3]);
         assert_eq!(std::fs::read_to_string(scratch.join("part.txt")).unwrap(), "ok");
