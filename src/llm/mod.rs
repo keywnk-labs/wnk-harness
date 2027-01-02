@@ -5,3 +5,4 @@ pub mod client;
 pub mod discovery;
 pub(crate) mod images;
 pub mod models;
+mod retry;

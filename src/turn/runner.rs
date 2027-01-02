@@ -452,6 +452,12 @@ pub(super) fn run_turn(
             assistant_msg[threads::TRUNCATED] = Value::Bool(true);
         }
         writer.append(&assistant_msg)?;
+        // Never persist reasoning in transcripts, forks, or the next turn.
+        if (!response.cut_off || !response.tool_calls.is_empty())
+            && let Some(reasoning) = response.reasoning_content.take()
+        {
+            assistant_msg["reasoning_content"] = Value::String(reasoning);
+        }
         if response.cut_off {
             threads::for_model(std::slice::from_mut(&mut assistant_msg));
         }

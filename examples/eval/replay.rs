@@ -24,8 +24,13 @@ impl Transport for Case {
         _: &Cancel,
         on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<StepResponse> {
-        let mut reply =
-            StepResponse { text: String::new(), tool_calls: Vec::new(), tokens: Default::default(), cut_off: false };
+        let mut reply = StepResponse {
+            reasoning_content: None,
+            text: String::new(),
+            tool_calls: Vec::new(),
+            tokens: Default::default(),
+            cut_off: false,
+        };
         if let Some(call) = self.calls.get(step - 1) {
             let offered = body.tools.and_then(|v| v.as_array());
             ensure!(

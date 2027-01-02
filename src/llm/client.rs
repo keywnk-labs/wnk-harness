@@ -14,6 +14,7 @@ use anyhow::{Context, bail, ensure};
 use serde_json::{Value, json};
 
 use super::discovery::{self, Metadata};
+use super::retry;
 pub use crate::llm::images::user_message;
 use crate::llm::models::ResolvedModel;
 
@@ -210,6 +211,8 @@ pub enum StreamDelta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepResponse {
     pub text: String,
+    /// Provider reasoning to echo only in subsequent steps of the same turn.
+    pub reasoning_content: Option<String>,
     pub tool_calls: Vec<AssembledToolCall>,
     /// What the server counted. Its total is the conversation so far with this answer.
     pub tokens: Tokens,
@@ -259,33 +262,39 @@ pub fn stream_chat(
     body: &ChatBody<'_>,
     step: usize,
     cancel: &Cancel,
-    on_delta: impl FnMut(StreamDelta),
+    mut on_delta: impl FnMut(StreamDelta),
 ) -> anyhow::Result<StepResponse> {
     let url = format!("{}/chat/completions", model.base_url);
     let agent = cancel.http_agent(http_agent);
     // Cancellation during pool initialization could not yet shut it down.
     check_running(cancel)?;
-    let mut req = agent.post(&url).header("Content-Type", "application/json").header("Accept", "text/event-stream");
-    if let Some(key) = &model.api_key {
-        req = req.header("Authorization", &format!("Bearer {key}"));
-    }
-    for (name, value) in &model.headers {
-        req = req.header(name, value);
-    }
     let payload = serde_json::to_string(body)?;
-    let mut response = req.send(payload.as_bytes()).map_err(|error| anyhow::anyhow!("{url}: {error}"))?;
-    let status = response.status().as_u16();
-    if !(200..300).contains(&status) {
-        let mut raw = String::new();
-        let _ = response.body_mut().as_reader().take(16 * 1024).read_to_string(&mut raw);
-        bail!("{}", format_http_error(&url, status, &raw));
-    }
+    retry::request(cancel, || {
+        let mut req = agent.post(&url).header("Content-Type", "application/json").header("Accept", "text/event-stream");
+        if let Some(key) = &model.api_key {
+            req = req.header("Authorization", &format!("Bearer {key}"));
+        }
+        for (name, value) in &model.headers {
+            req = req.header(name, value);
+        }
+        let mut response = req.send(payload.as_bytes()).map_err(|error| anyhow::anyhow!("{url}: {error}"))?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            let mut raw = String::new();
+            let _ = response.body_mut().as_reader().take(16 * 1024).read_to_string(&mut raw);
+            return Err(retry::http(
+                status,
+                format_http_error(&url, status, &raw),
+                response.headers().get("Retry-After").and_then(|v| v.to_str().ok()),
+            ));
+        }
 
-    let reader = BufReader::new(response.into_body().into_reader());
-    read_stream(reader, step, cancel, &url, on_delta)
+        let reader = BufReader::new(response.into_body().into_reader());
+        read_stream(reader, step, cancel, &url, &mut on_delta)
+    })
 }
 
-fn check_running(cancel: &Cancel) -> anyhow::Result<()> {
+pub(super) fn check_running(cancel: &Cancel) -> anyhow::Result<()> {
     ensure!(!cancel.is_cancelled(), tr!("Stopped", "已停止"));
     Ok(())
 }
@@ -351,8 +360,8 @@ fn read_stream(
     if !parser.saw_data {
         // No stream: a server that answers with one object, or says what is wrong with status 200.
         let said: Value = serde_json::from_slice(&plain).unwrap_or(Value::Null);
-        if let Some(error) = said.get("error") {
-            bail!("{url}: {}", error["message"].as_str().map_or_else(|| error.to_string(), str::to_string));
+        if said["error"].is_object() {
+            return Err(retry::event(&said, false).context(url.to_string()));
         }
         let Some(choice) = said["choices"].get(0).filter(|choice| choice["message"].is_object()) else {
             bail!("{url}: the server answered with nothing that can be read");
@@ -530,11 +539,13 @@ pub struct StreamParser {
     partial: String,
     text: String,
     splitter: ThinkSplitter,
+    reasoning_content: Option<String>,
     tools: BTreeMap<usize, PartialToolCall>,
     tokens: Tokens,
     cut_off: bool,
     /// An event was read: it is a stream.
     saw_data: bool,
+    started: bool,
     /// The server said the answer was over (`finish_reason`).
     finished: bool,
 }
@@ -546,10 +557,12 @@ impl StreamParser {
             partial: String::new(),
             text: String::new(),
             splitter: ThinkSplitter::default(),
+            reasoning_content: None,
             tools: BTreeMap::new(),
             tokens: Tokens::default(),
             cut_off: false,
             saw_data: false,
+            started: false,
             finished: false,
         }
     }
@@ -589,14 +602,14 @@ impl StreamParser {
         };
         let chunk: Value = parsed.context(malformed)?;
         ensure!(chunk.is_object(), malformed);
-        if let Some(err) = chunk.get("error") {
-            let msg = err["message"].as_str().unwrap_or("stream error from server");
-            bail!("{msg}");
+        if chunk.get("error").is_some_and(|e| !e.is_null()) {
+            return Err(retry::event(&chunk, self.started));
         }
         if let Some(value) = chunk.get("usage").filter(|u| u.is_object()) {
             let tokens = usage(value);
             if tokens != Tokens::default() {
                 self.tokens = tokens;
+                self.started = true;
             }
         }
         let Some(choices) = chunk["choices"].as_array() else {
@@ -613,6 +626,11 @@ impl StreamParser {
         let delta = &first["delta"];
         ensure!(delta.is_null() || delta.is_object(), malformed);
 
+        self.started |=
+            ["content", "reasoning_content", "reasoning", "tool_calls"].iter().any(|key| !delta[key].is_null());
+        if let Some(piece) = delta["reasoning_content"].as_str() {
+            self.reasoning_content.get_or_insert_default().push_str(piece);
+        }
         if let Some(reasoning) =
             delta["reasoning_content"].as_str().or_else(|| delta["reasoning"].as_str()).filter(|s| !s.is_empty())
         {
@@ -676,13 +694,48 @@ impl StreamParser {
                 arguments: if call.arguments.trim().is_empty() { "{}".to_string() } else { call.arguments },
             })
             .collect();
-        StepResponse { text: self.text, tool_calls, tokens: self.tokens, cut_off: self.cut_off }
+        StepResponse {
+            text: self.text,
+            reasoning_content: self.reasoning_content,
+            tool_calls,
+            tokens: self.tokens,
+            cut_off: self.cut_off,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retries_rejections_only_before_the_first_delta() {
+        let mut n = 0;
+        let reply = retry::request(&Cancel::new(), || {
+            n += 1;
+            match n {
+                1 => Err(retry::http(503, "unavailable".into(), None)),
+                2 => stream("data: {\"error\":{\"code\":429,\"message\":\"busy\"}}\n"),
+                _ => stream("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\ndata: [DONE]\n"),
+            }
+        })
+        .unwrap();
+        assert_eq!((reply.text.as_str(), n), ("ok", 3));
+        for delta in
+            [json!({"content":"shown"}), json!({"tool_calls":[{"index":0}]}), json!({"reasoning_content":"plan"})]
+        {
+            let mut n = 0;
+            let result = retry::request(&Cancel::new(), || {
+                n += 1;
+                stream(&format!(
+                    "data: {}\ndata: {{\"error\":{{\"status\":503}}}}\n",
+                    json!({"choices":[{"delta":delta}]})
+                ))
+            });
+            assert!(result.is_err());
+            assert_eq!(n, 1);
+        }
+    }
 
     fn stream(body: &str) -> anyhow::Result<StepResponse> {
         read_stream(std::io::Cursor::new(body.as_bytes().to_vec()), 1, &Cancel::default(), "http://x", |_| {})

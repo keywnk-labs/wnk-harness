@@ -110,6 +110,12 @@ The engine uses a 32,768-token working budget if neither source gives a context 
 A library caller can set `Request.effort` to send `reasoning_effort` to a compatible server.
 The value applies to the current turn and its subagents. An empty value keeps the model or provider setting in `extra_body`.
 
+For a model request rejected with HTTP 429 or 5xx, including a corresponding error at the
+start of a stream, the client retries up to three times after 250, 500 and 1,000 ms.
+It respects longer `Retry-After` values up to a minute and returns the error for a longer wait.
+Once output, usage or a tool call has arrived, a stream error ends the request.
+Chat Completions `reasoning_content` stays in memory for later steps in that turn only.
+
 ## Track usage and cost
 
 Set prices under each `[[providers.local.models]]` entry in `models.toml`. Values are integer US cents per million tokens.

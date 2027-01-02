@@ -1474,6 +1474,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn reasoning_content_is_only_echoed_in_the_current_turn() {
+        let first = answer(
+            json!({"reasoning_content":"private","tool_calls":[{"id":"a","function":{"name":"list","arguments":"{}"}}]}),
+            "tool_calls",
+        );
+        let done = answer(json!({"content":"done"}), "stop");
+        let (engine, server, mut req) = scripted(vec![first, done.clone(), done]);
+        let events = run(&engine, req.clone(), true);
+        let session = events
+            .iter()
+            .find_map(|event| if let Event::Started { session, .. } = event { Some(session.clone()) } else { None })
+            .unwrap();
+        req.resume = Some(session);
+        run(&engine, req, true);
+        let requests = server.requests.lock().unwrap();
+        assert_eq!(requests[1]["messages"][2]["reasoning_content"], "private");
+        assert!(!requests[2].to_string().contains("private"));
+    }
+
+    #[test]
     fn it_checks_streams_runs_approved_tools_and_resumes_the_exact_prefix() {
         let dir = crate::test_temp::path("agent-e2e");
         std::fs::create_dir_all(&dir).unwrap();
