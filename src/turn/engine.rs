@@ -14,23 +14,36 @@ use crate::turn::runner::{self, Shared, TurnHandle};
 use crate::turn::threads::ThreadStore;
 use crate::{Event, Request, Sink};
 
+/// What holds for one turn, its summaries and the work it delegates, and for nothing else the
+/// engine does. A turn has a copy of the engine of its own and sets this there: everything
+/// outside of it is what the host configured.
+#[derive(Clone, Default)]
+pub(crate) struct Scope {
+    /// `models.toml` as it was when the turn started: one configuration for all its requests.
+    models: Option<Arc<models::ModelsBook>>,
+    /// The routing of that file. `None` also for a turn whose model the user named: that turn
+    /// and its helpers stay with that model.
+    routing: Option<models::Routing>,
+    /// The turn only looks, and proposes a plan.
+    pub(super) planning: bool,
+    /// What the turn may still cost.
+    pub(crate) budget: Option<Arc<crate::usage::Budget>>,
+}
+
 /// The agent: its models, its threads, its tools, and how it reaches a server.
 #[derive(Clone)]
 pub struct Engine {
     pub(crate) models: ModelsStore,
     catalog: Arc<Catalog>,
-    // Pin one configuration across a turn, its children and its summaries.
-    turn_models: Option<Arc<models::ModelsBook>>,
+    pub(crate) turn: Scope,
     threads: ThreadStore,
     pub(super) tools: Arc<Vec<Box<dyn AgentTool>>>,
     native: bool,
     pub(super) subagent_edits: bool,
     pub(super) user_input: bool,
-    pub(super) planning: bool,
     pub(super) tool_search: crate::mcp::ToolSearch,
     pub(crate) transport: Arc<dyn Transport>,
     pub(super) lsp: Option<Arc<crate::lsp::Servers>>,
-    pub(crate) budget: Option<Arc<crate::usage::Budget>>,
     pub(super) hook: Option<Arc<dyn super::hooks::ToolHook>>,
 }
 
@@ -47,17 +60,15 @@ impl Engine {
         Self {
             models,
             catalog: Default::default(),
-            turn_models: None,
+            turn: Scope::default(),
             threads,
             tools: Arc::new(core_tools(Arc::new(StdShell))),
             transport: Arc::new(HttpTransport),
             hook: None,
-            budget: None,
             lsp: None,
             native: true,
             subagent_edits: false,
             user_input: false,
-            planning: false,
             tool_search: crate::mcp::ToolSearch::default(),
         }
     }
@@ -246,7 +257,7 @@ impl Engine {
         events: Sink,
     ) -> TurnHandle {
         let mut engine = self.clone().with_project_readers();
-        engine.planning = true;
+        engine.turn.planning = true;
         engine.hook = None;
         readers.push(Box::new(super::plan::UpdatePlan::Proposal));
         engine.start_with(request, readers, events)
@@ -258,7 +269,7 @@ impl Engine {
     pub fn start_with(&self, request: Request, more: Vec<Box<dyn AgentTool>>, events: Sink) -> TurnHandle {
         let shared = Arc::new(Shared::new());
         let turn_shared = shared.clone();
-        let mut engine = self.clone();
+        let engine = self.clone();
         std::thread::spawn(move || {
             let id = request.resume.clone().unwrap_or_else(super::threads::new_thread_id);
             // A custom transport or a delegated turn can still produce a delta after stop.
@@ -271,21 +282,18 @@ impl Engine {
             }));
             let mut emit = |event| crate::util::lock(&sink)(event);
             let mut request = request;
-            let mut book = match engine.models.load() {
-                Ok(book) => book,
+            let named = request.model.as_deref().is_some_and(|name| !name.trim().is_empty());
+            let engine = match engine.for_turn(named) {
+                Ok(engine) => engine,
                 Err(error) => {
                     turn_shared.close();
                     emit(Event::Failed(error));
                     return;
                 }
             };
-            if request.model.as_deref().is_some_and(|name| !name.trim().is_empty()) {
-                // An explicit model keeps delegated work on the same provider.
-                book.routing = None;
-            } else if let Some(route) = &book.routing {
+            if let Some(route) = engine.routing() {
                 request.model = route.for_turn(&request).map(str::to_owned);
             }
-            engine.turn_models = Some(Arc::new(book));
             let subagent = super::subagent::Subagent {
                 engine: &engine,
                 parent: &id,
@@ -315,8 +323,18 @@ impl Engine {
         TurnHandle(shared)
     }
 
+    /// A copy of the engine for one turn, or for one command that asks a model, with `models.toml`
+    /// as it is now. `named`: the user named the model, which switches the routing off.
+    pub(super) fn for_turn(&self, named: bool) -> Result<Self, String> {
+        let book = self.models.load()?;
+        let mut engine = self.clone();
+        engine.turn.routing = book.routing.clone().filter(|_| !named);
+        engine.turn.models = Some(Arc::new(book));
+        Ok(engine)
+    }
+
     pub(super) fn routing(&self) -> Option<&models::Routing> {
-        self.turn_models.as_deref()?.routing.as_ref()
+        self.turn.routing.as_ref()
     }
 
     /// How many tokens a conversation with `model` (`None`: the default one) can hold.
@@ -338,7 +356,7 @@ impl Engine {
     /// `models.toml` with what the providers said of their deployments laid over it. `fetch`: the
     /// provider of `wanted` is asked first if its answer is old or it gave none. Blocking then.
     pub fn discovered(&self, wanted: Option<&str>, fetch: bool) -> Result<models::ModelsBook, String> {
-        let mut book = match &self.turn_models {
+        let mut book = match &self.turn.models {
             Some(book) => book.as_ref().clone(),
             None => self.models.load()?,
         };

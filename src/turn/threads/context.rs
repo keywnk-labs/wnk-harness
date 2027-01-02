@@ -111,9 +111,9 @@ impl Engine {
         events: Emit<'_>,
     ) -> anyhow::Result<Option<Compacted>> {
         let _writer = self.threads().writer(id)?;
-        let route = if model.is_none() { self.models.load().map_err(anyhow::Error::msg)?.routing } else { None };
-        let model = self.resolve_model(model.or_else(|| route.as_ref().map(|r| r.for_summary())))?;
-        Ok(self.summarize(id, &model, cancel, events)?.map(|(view, by_model)| Compacted {
+        let engine = self.for_turn(model.is_some()).map_err(anyhow::Error::msg)?;
+        let model = engine.resolve_model(model.or_else(|| engine.routing().map(|route| route.for_summary())))?;
+        Ok(engine.summarize(id, &model, cancel, events)?.map(|(view, by_model)| Compacted {
             notes: format!("{}\n{}", tree::text(&view[1]), tree::text(&view[2])),
             by_model,
         }))
@@ -160,7 +160,7 @@ impl Engine {
         let limit = body.max_tokens().unwrap_or(1024).min(1024).min(model.context_window / 4);
         body.fields.insert("max_tokens".into(), json!(limit));
         ensure!(!cancel.is_cancelled(), "Stopped");
-        if let Some(budget) = &self.budget {
+        if let Some(budget) = &self.turn.budget {
             budget.check(model, None)?;
         }
         let response = self.transport.stream_chat(model, &body, 0, cancel, &mut |_| {});
@@ -169,7 +169,7 @@ impl Engine {
         // measure the conversation's current context.
         if let Ok(reply) = &response {
             runner::report_usage(reply, model, crate::UsageKind::Compaction, events);
-            if let Some(budget) = &self.budget {
+            if let Some(budget) = &self.turn.budget {
                 budget.check(model, Some(reply.tokens))?;
             }
         }

@@ -241,7 +241,7 @@ pub(super) fn run_turn(
     parent: Option<&str>,
 ) -> anyhow::Result<()> {
     let started = Instant::now();
-    if engine.planning && parent.is_none() {
+    if engine.turn.planning && parent.is_none() {
         anyhow::ensure!(request.is_local_project(), "Plan mode needs a local project workspace with project rules");
     }
     let threads = engine.threads();
@@ -281,7 +281,7 @@ pub(super) fn run_turn(
         .then(|| threads::scratch_dir(thread_id));
     let context =
         ToolContext { workspace: &workspace, temp_dir: temp_dir.as_deref(), cancel: &shared.cancel, writer: None };
-    let mut instructions = prompt::system(request, &context, tools, can_ask, engine.planning);
+    let mut instructions = prompt::system(request, &context, tools, can_ask, engine.turn.planning);
     if let Some(project) = &guides {
         instructions.push_str(&project.text);
     }
@@ -398,7 +398,7 @@ pub(super) fn run_turn(
         let mut response = loop {
             let schemas = if finishing { &Value::Null } else { &tool_schemas };
             let body = client::build_chat_body(&model, &messages, schemas, held);
-            if let Some(budget) = &engine.budget {
+            if let Some(budget) = &engine.turn.budget {
                 budget.check(&model, None)?;
             }
             let answered =
@@ -444,7 +444,7 @@ pub(super) fn run_turn(
             events(Event::Context { tokens: total_toks });
         }
 
-        if let Some(budget) = &engine.budget {
+        if let Some(budget) = &engine.turn.budget {
             budget.check(&model, Some(response.tokens))?;
         }
 
@@ -581,7 +581,7 @@ pub(super) fn run_turn(
                 if shared.is_stopped() {
                     return Ok(());
                 }
-                if let Some(budget) = &engine.budget {
+                if let Some(budget) = &engine.turn.budget {
                     budget.check(&model, None)?;
                 }
                 // A call that new input or a question replaced did not fail.
