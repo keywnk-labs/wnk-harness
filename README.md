@@ -82,7 +82,7 @@ Use `y` once, or `a` when offered to allow the same native tool on the same proj
 (including different content) or the exact same shell command for this CLI session.
 Check a command's inputs each time if they can change. These grants stay in memory only.
 In a pipe, calls that need a question are refused. The separate `--yes` flag approves
-all tools, including writes and shell commands. It does not grant project MCP launch consent.
+tools by default, subject to explicit permission rules. Project MCP launch consent stays separate.
 
 Only one process can write to a conversation at a time. A second `--resume` request reports that the conversation is busy.
 Retry after the current turn ends. You can still inspect completed turns, fork one, or work in a different conversation.
@@ -167,6 +167,7 @@ For a model request rejected with HTTP 429 or 5xx, including a corresponding err
 start of a stream, the client retries up to three times after 250, 500 and 1,000 ms.
 It respects longer `Retry-After` values up to a minute and returns the error for a longer wait.
 Once output, usage or a tool call has arrived, a stream error ends the request.
+Model list queries share their five-second deadline across retries.
 Chat Completions `reasoning_content` stays in memory for later steps in that turn only.
 
 ### Select a provider protocol

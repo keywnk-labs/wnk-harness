@@ -1,5 +1,5 @@
 //! Retry a rejected request only while the client has no output to replay.
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::Cancel;
 use serde_json::Value;
@@ -44,7 +44,15 @@ pub(super) fn event(event: &Value, started: bool) -> anyhow::Error {
     http(status, message, None)
 }
 
-pub(super) fn request<T>(cancel: &Cancel, mut send: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<T> {
+pub(super) fn request<T>(cancel: &Cancel, send: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<T> {
+    until(cancel, None, send)
+}
+
+pub(super) fn until<T>(
+    cancel: &Cancel,
+    deadline: Option<Instant>,
+    mut send: impl FnMut() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
     let mut stopped = None;
     for attempt in 0.. {
         super::client::check_running(cancel)?;
@@ -56,7 +64,9 @@ pub(super) fn request<T>(cancel: &Cancel, mut send: impl FnMut() -> anyhow::Resu
         let backoff = Duration::from_millis(250 << attempt);
         let delay = rejection.after.unwrap_or_default().max(backoff);
         // A longer server-directed wait belongs to the caller. Never retry early.
-        if delay > Duration::from_secs(60) {
+        if delay > Duration::from_secs(60)
+            || deadline.is_some_and(|end| end.saturating_duration_since(Instant::now()) <= delay)
+        {
             return Err(error);
         }
         let rx = stopped.get_or_insert_with(|| {

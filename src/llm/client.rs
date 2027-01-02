@@ -111,23 +111,29 @@ pub fn probe_models(
 }
 
 fn get_catalog(url: &str, api_key: Option<&str>, headers: &[(String, String)]) -> Result<Value, String> {
-    let config = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(PROBE_TIMEOUT)).build();
+    // A probe shares one deadline across retries, including Retry-After.
+    let end = std::time::Instant::now() + PROBE_TIMEOUT;
+    let config = ureq::Agent::config_builder().http_status_as_error(false).build();
     let agent = ureq::Agent::new_with_config(config);
-    let mut req = agent.get(url);
-    if let Some(key) = api_key {
-        req = req.header("Authorization", &format!("Bearer {key}"));
-    }
-    for (name, value) in headers {
-        req = req.header(name, value);
-    }
-    let mut response = req.call().map_err(|error| format!("{url}: {error}"))?;
-    let status = response.status().as_u16();
-    let body = response.body_mut().read_to_string().unwrap_or_default();
-    if !(200..300).contains(&status) {
-        return Err(format_http_error(url, status, &body));
-    }
-    let parsed: Value = serde_json::from_str(&body).map_err(|_| format!("{url}: invalid JSON"))?;
-    Ok(parsed)
+    retry::until(&Cancel::new(), Some(end), || {
+        let left = end.checked_duration_since(std::time::Instant::now()).context("Model probe timed out")?;
+        let mut req = agent.get(url).config().timeout_global(Some(left)).build();
+        if let Some(key) = api_key {
+            req = req.header("Authorization", &format!("Bearer {key}"));
+        }
+        for (name, value) in headers {
+            req = req.header(name, value);
+        }
+        let mut response = req.call().map_err(|error| anyhow::anyhow!("{url}: {error}"))?;
+        let status = response.status().as_u16();
+        let body = response.body_mut().read_to_string().unwrap_or_default();
+        if !(200..300).contains(&status) {
+            let after = response.headers().get("Retry-After").and_then(|v| v.to_str().ok());
+            return Err(retry::http(status, format_http_error(url, status, &body), after));
+        }
+        serde_json::from_str(&body).map_err(|_| anyhow::anyhow!("{url}: invalid JSON"))
+    })
+    .map_err(|error| error.to_string())
 }
 
 /// Whether `error` is a server saying that what it was sent, with the

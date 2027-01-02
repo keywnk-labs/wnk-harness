@@ -74,6 +74,7 @@ impl Native {
             "message_start" => {
                 self.message = true;
                 self.reply.tokens = counts(&v["message"]["usage"], true);
+                self.started |= self.reply.tokens != Tokens::default();
             }
             "message" => {
                 let content = v["content"].as_array().context("Missing content")?;

@@ -57,9 +57,13 @@ fn exercise(protocol: Protocol) {
     let server = std::thread::spawn(move || {
         let [first, second] = if anthropic { messages() } else { responses() };
         let mut posts = Vec::new();
-        for (status, body) in
-            [(200, json!({"data":[{"id":"demo"}]}).to_string()), (429, "busy".into()), (200, first), (200, second)]
-        {
+        for (status, body) in [
+            (503, "unavailable".into()),
+            (200, json!({"data":[{"id":"demo"}]}).to_string()),
+            (429, "busy".into()),
+            (200, first),
+            (200, second),
+        ] {
             let (mut tcp, _) = listener.accept().unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(8))).unwrap();
             let mut reader = BufReader::new(&tcp);
