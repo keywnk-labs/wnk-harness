@@ -14,7 +14,7 @@ use anyhow::{Context, bail, ensure};
 use serde_json::{Value, json};
 
 use super::discovery::{self, Metadata};
-use super::native::Native;
+use super::native::{Messages, Responses};
 use super::retry;
 pub use crate::llm::images::user_message;
 use crate::llm::models::{Protocol, ResolvedModel};
@@ -339,8 +339,7 @@ fn read_stream(
     protocol: Protocol,
     mut on_delta: impl FnMut(StreamDelta),
 ) -> anyhow::Result<StepResponse> {
-    let mut parser = StreamParser::new(step);
-    parser.native = Native::new(protocol);
+    let mut parser = StreamParser::new(step, protocol);
     let (mut line, mut plain, mut read) = (Vec::new(), Vec::new(), 0usize);
     let mut emit = |deltas: Vec<StreamDelta>| -> anyhow::Result<()> {
         for delta in deltas {
@@ -381,26 +380,10 @@ fn read_stream(
     if !parser.saw_data {
         // No stream: a server that answers with one object, or says what is wrong with status 200.
         let said: Value = serde_json::from_slice(&plain).unwrap_or(Value::Null);
-        if let Some(mut native) = parser.native.take() {
-            let mut deltas = Vec::new();
-            ensure!(native.feed(said, &mut deltas)?, "Incomplete response");
-            emit(deltas)?;
-            return Ok(native.reply);
-        }
-        if said["error"].is_object() {
-            return Err(retry::event(&said, false).context(url.to_string()));
-        }
-        let Some(choice) = said["choices"].get(0).filter(|choice| choice["message"].is_object()) else {
-            bail!("{url}: the server answered with nothing that can be read");
-        };
-        let whole = json!({
-            "choices": [{"delta": choice["message"], "finish_reason": choice["finish_reason"]}],
-            "usage": said["usage"],
-        });
         let mut deltas = Vec::new();
-        parser.feed_line(&format!("data: {whole}"), &mut deltas)?;
+        parser.decoder.whole(&said, url, &mut deltas)?;
         emit(deltas)?;
-    } else if !over && !parser.finished {
+    } else if !over && !parser.decoder.finished() {
         bail!("{url}: the server ended the answer early");
     }
     let mut tail = Vec::new();
@@ -561,49 +544,113 @@ fn safe_prefix_len(text: &str, hold_bytes: usize) -> usize {
     cut
 }
 
-/// Pure SSE line parser for OpenAI `/v1/chat/completions`.
+fn malformed() -> &'static str {
+    tr!("Invalid event in the model response. The reply is incomplete.", "模型回傳的串流事件損毀，回覆不完整。")
+}
+
+/// The lines of an event stream, put together into the events of an answer. What an event says
+/// is for the decoder of the server's protocol.
 pub struct StreamParser {
-    native: Option<Native>,
-    step: usize,
+    /// An event that goes on in the next line.
     partial: String,
+    /// An event was read: it is a stream.
+    saw_data: bool,
+    decoder: Decoder,
+}
+
+/// What reads the events of each protocol.
+enum Decoder {
+    Chat(Chat),
+    Messages(Messages),
+    Responses(Responses),
+}
+
+impl Decoder {
+    /// One event. `true`: it ended the answer.
+    fn feed(&mut self, event: &Value, out: &mut Vec<StreamDelta>) -> anyhow::Result<bool> {
+        match self {
+            Self::Chat(chat) => chat.feed(event, out).map(|()| false),
+            Self::Messages(messages) => messages.feed(event, out),
+            Self::Responses(responses) => responses.feed(event, out),
+        }
+    }
+
+    /// An answer that came as one object and not as a stream, from `url`.
+    fn whole(&mut self, said: &Value, url: &str, out: &mut Vec<StreamDelta>) -> anyhow::Result<()> {
+        let complete = match self {
+            Self::Chat(chat) => {
+                if said["error"].is_object() {
+                    return Err(retry::event(said, false).context(url.to_string()));
+                }
+                let Some(choice) = said["choices"].get(0).filter(|choice| choice["message"].is_object()) else {
+                    bail!("{url}: the server answered with nothing that can be read");
+                };
+                let whole = json!({
+                    "choices": [{"delta": choice["message"], "finish_reason": choice["finish_reason"]}],
+                    "usage": said["usage"],
+                });
+                return chat.feed(&whole, out);
+            }
+            Self::Messages(messages) => messages.feed(said, out)?,
+            Self::Responses(responses) => responses.feed(said, out)?,
+        };
+        ensure!(complete, "Incomplete response");
+        Ok(())
+    }
+
+    /// The server said that the answer was over, in a stream that it then only closed.
+    fn finished(&self) -> bool {
+        matches!(self, Self::Chat(chat) if chat.finished)
+    }
+
+    fn finish(self, out: &mut Vec<StreamDelta>) -> StepResponse {
+        match self {
+            Self::Chat(chat) => chat.finish(out),
+            Self::Messages(messages) => messages.finish(),
+            Self::Responses(responses) => responses.finish(),
+        }
+    }
+}
+
+/// OpenAI `/v1/chat/completions`.
+struct Chat {
+    step: usize,
     text: String,
     splitter: ThinkSplitter,
     reasoning_content: Option<String>,
     tools: BTreeMap<usize, PartialToolCall>,
     tokens: Tokens,
     cut_off: bool,
-    /// An event was read: it is a stream.
-    saw_data: bool,
+    /// Something of the answer arrived: a request that is refused now is not sent again.
     started: bool,
     /// The server said the answer was over (`finish_reason`).
     finished: bool,
 }
 
 impl StreamParser {
-    pub fn new(step: usize) -> Self {
-        Self {
-            step,
-            native: None,
-            partial: String::new(),
-            text: String::new(),
-            splitter: ThinkSplitter::default(),
-            reasoning_content: None,
-            tools: BTreeMap::new(),
-            tokens: Tokens::default(),
-            cut_off: false,
-            saw_data: false,
-            started: false,
-            finished: false,
-        }
+    pub fn new(step: usize, protocol: Protocol) -> Self {
+        let decoder = match protocol {
+            Protocol::ChatCompletions => Decoder::Chat(Chat {
+                step,
+                text: String::new(),
+                splitter: ThinkSplitter::default(),
+                reasoning_content: None,
+                tools: BTreeMap::new(),
+                tokens: Tokens::default(),
+                cut_off: false,
+                started: false,
+                finished: false,
+            }),
+            Protocol::Anthropic => Decoder::Messages(Messages::default()),
+            Protocol::Responses => Decoder::Responses(Responses::default()),
+        };
+        Self { partial: String::new(), saw_data: false, decoder }
     }
 
-    /// Feed one raw line from the HTTP stream. Returns `Ok(true)` on `[DONE]`.
+    /// Feed one raw line from the HTTP stream. Returns `Ok(true)` when the answer is over.
     pub fn feed_line(&mut self, line: &str, out: &mut Vec<StreamDelta>) -> anyhow::Result<bool> {
         let trimmed = line.trim();
-        let malformed = tr!(
-            "Invalid event in the model response. The reply is incomplete.",
-            "模型回傳的串流事件損毀，回覆不完整。"
-        );
+        let malformed = malformed();
         // Some servers send adjacent complete JSON lines without blank separators.
         // Only buffer an incomplete object, then join its data fields until a blank line.
         let parsed = if trimmed.is_empty() && !self.partial.is_empty() {
@@ -614,7 +661,8 @@ impl StreamParser {
             };
             self.saw_data = true;
             if data == "[DONE]" {
-                ensure!(self.partial.is_empty() && self.native.is_none(), malformed);
+                // Only Chat Completions ends a stream with this line.
+                ensure!(self.partial.is_empty() && matches!(self.decoder, Decoder::Chat(_)), malformed);
                 return Ok(true);
             }
             if !self.partial.is_empty() {
@@ -630,13 +678,21 @@ impl StreamParser {
             }
             parsed
         };
-        let chunk: Value = parsed.context(malformed)?;
-        ensure!(chunk.is_object(), malformed);
-        if let Some(native) = &mut self.native {
-            return native.feed(chunk, out);
-        }
+        let event: Value = parsed.context(malformed)?;
+        ensure!(event.is_object(), malformed);
+        self.decoder.feed(&event, out)
+    }
+
+    pub fn finish(self, out: &mut Vec<StreamDelta>) -> StepResponse {
+        self.decoder.finish(out)
+    }
+}
+
+impl Chat {
+    fn feed(&mut self, chunk: &Value, out: &mut Vec<StreamDelta>) -> anyhow::Result<()> {
+        let malformed = malformed();
         if chunk.get("error").is_some_and(|e| !e.is_null()) {
-            return Err(retry::event(&chunk, self.started));
+            return Err(retry::event(chunk, self.started));
         }
         if let Some(value) = chunk.get("usage").filter(|u| u.is_object()) {
             let tokens = usage(value);
@@ -647,10 +703,10 @@ impl StreamParser {
         }
         let Some(choices) = chunk["choices"].as_array() else {
             ensure!(chunk["choices"].is_null(), malformed);
-            return Ok(false);
+            return Ok(());
         };
         let Some(first) = choices.first() else {
-            return Ok(false);
+            return Ok(());
         };
         ensure!(first.is_object(), malformed);
         if let Some(reason) = first["finish_reason"].as_str() {
@@ -705,13 +761,10 @@ impl StreamParser {
                 }
             }
         }
-        Ok(false)
+        Ok(())
     }
 
-    pub fn finish(mut self, out: &mut Vec<StreamDelta>) -> StepResponse {
-        if let Some(native) = self.native {
-            return native.reply;
-        }
+    fn finish(mut self, out: &mut Vec<StreamDelta>) -> StepResponse {
         let start_ix = out.len();
         self.splitter.finish(out);
         for emitted in &out[start_ix..] {
@@ -889,7 +942,7 @@ mod tests {
 
     #[test]
     fn parses_split_think_tags_reasoning_content_tool_calls_and_usage() {
-        let mut parser = StreamParser::new(1);
+        let mut parser = StreamParser::new(1, Protocol::ChatCompletions);
         let mut deltas = Vec::new();
         let lines = [
             r#"data: {"choices":[{"delta":{"content":"<thi"}}]}"#,
@@ -933,7 +986,7 @@ mod tests {
         assert!(!finished.cut_off);
 
         // An answer that ran out of tokens says so.
-        let mut parser = StreamParser::new(1);
+        let mut parser = StreamParser::new(1, Protocol::ChatCompletions);
         let line = r#"data: {"choices":[{"delta":{"content":"half an ans"},"finish_reason":"length"}]}"#;
         parser.feed_line(line, &mut deltas).unwrap();
         assert!(parser.finish(&mut deltas).cut_off);

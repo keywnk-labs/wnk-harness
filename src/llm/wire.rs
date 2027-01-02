@@ -6,68 +6,80 @@ use anyhow::{Context, bail, ensure};
 use serde_json::{Value, json};
 
 pub(super) fn encode(protocol: Protocol, body: &ChatBody<'_>) -> anyhow::Result<String> {
-    if protocol == Protocol::ChatCompletions {
-        return Ok(serde_json::to_string(body)?);
-    }
+    Ok(match protocol {
+        Protocol::ChatCompletions => serde_json::to_string(body)?,
+        Protocol::Anthropic => serde_json::to_string(&messages_request(body)?)?,
+        Protocol::Responses => serde_json::to_string(&responses_request(body)?)?,
+    })
+}
+
+/// The fields of a request that every protocol takes as they are, and the effort that each names its own way.
+fn common(body: &ChatBody<'_>) -> (serde_json::Map<String, Value>, Option<Value>) {
     let mut fields = body.fields.clone();
     for key in ["stream_options", "messages", "tools", "tool_choice", "input", "system"] {
         fields.remove(key);
     }
-    let mut payload = Value::Object(fields);
-    let calls = body.tools.and_then(Value::as_array);
-    let effort = payload.as_object_mut().unwrap().remove("reasoning_effort");
-    match protocol {
-        Protocol::Anthropic => {
-            if let Some(effort) = effort {
-                payload["output_config"]["effort"] = effort;
-            }
-            if let Some(tools) = calls {
-                payload["tools"] = Value::Array(
-                    tools
-                        .iter()
-                        .map(|tool| {
-                            let f = &tool["function"];
-                            json!({"name":f["name"],"description":f["description"],"input_schema":f["parameters"]})
-                        })
-                        .collect(),
-                );
-            }
-            let (system, messages) = anthropic(body.messages)?;
-            if !system.is_empty() {
-                payload["system"] = json!(system);
-            }
-            payload["messages"] = Value::Array(messages);
-        }
-        Protocol::Responses => {
-            if let Some(effort) = effort {
-                payload["reasoning"]["effort"] = effort;
-            }
-            if let Some(limit) = payload.as_object_mut().unwrap().remove("max_tokens") {
-                payload["max_output_tokens"] = limit;
-            }
-            payload["store"] = json!(false);
-            if let Some(tools) = calls {
-                payload["tools"]=Value::Array(tools.iter().map(|tool|{
-                    let f=&tool["function"];
-                    json!({"type":"function","name":f["name"],"description":f["description"],"parameters":f["parameters"],"strict":false})
-                }).collect());
-            }
-            if payload["include"].is_null() {
-                payload["include"] = json!([])
-            }
-            let include = payload["include"].as_array_mut().context("include must be an array")?;
-            if !include.iter().any(|s| s == "reasoning.encrypted_content") {
-                include.push(json!("reasoning.encrypted_content"));
-            }
-            payload["input"] = Value::Array(responses(body.messages)?);
-        }
-        Protocol::ChatCompletions => unreachable!(),
-    }
-    Ok(serde_json::to_string(&payload)?)
+    let effort = fields.remove("reasoning_effort");
+    (fields, effort)
 }
 
-fn parts(content: &Value, anthropic: bool) -> anyhow::Result<Vec<Value>> {
-    let text = |s: &str| json!({"type":if anthropic{"text"}else{"input_text"},"text":s});
+/// The functions a request offers, each as `shape` gives it for the protocol.
+fn functions(body: &ChatBody<'_>, shape: fn(&Value) -> Value) -> Option<Value> {
+    let tools = body.tools.and_then(Value::as_array)?;
+    Some(Value::Array(tools.iter().map(|tool| shape(&tool["function"])).collect()))
+}
+
+fn messages_request(body: &ChatBody<'_>) -> anyhow::Result<Value> {
+    let (fields, effort) = common(body);
+    let mut payload = Value::Object(fields);
+    if let Some(effort) = effort {
+        payload["output_config"]["effort"] = effort;
+    }
+    let tool = |f: &Value| json!({"name":f["name"],"description":f["description"],"input_schema":f["parameters"]});
+    if let Some(tools) = functions(body, tool) {
+        payload["tools"] = tools;
+    }
+    let (system, messages) = anthropic(body.messages)?;
+    if !system.is_empty() {
+        payload["system"] = json!(system);
+    }
+    payload["messages"] = Value::Array(messages);
+    Ok(payload)
+}
+
+fn responses_request(body: &ChatBody<'_>) -> anyhow::Result<Value> {
+    let (mut fields, effort) = common(body);
+    let limit = fields.remove("max_tokens");
+    let mut payload = Value::Object(fields);
+    if let Some(effort) = effort {
+        payload["reasoning"]["effort"] = effort;
+    }
+    if let Some(limit) = limit {
+        payload["max_output_tokens"] = limit;
+    }
+    payload["store"] = json!(false);
+    let tool = |f: &Value| {
+        json!({"type":"function","name":f["name"],"description":f["description"],
+            "parameters":f["parameters"],"strict":false})
+    };
+    if let Some(tools) = functions(body, tool) {
+        payload["tools"] = tools;
+    }
+    if payload["include"].is_null() {
+        payload["include"] = json!([])
+    }
+    let include = payload["include"].as_array_mut().context("include must be an array")?;
+    if !include.iter().any(|s| s == "reasoning.encrypted_content") {
+        include.push(json!("reasoning.encrypted_content"));
+    }
+    payload["input"] = Value::Array(responses(body.messages)?);
+    Ok(payload)
+}
+
+/// The parts of a message's content. `text` is what the protocol calls a part of text, and
+/// `image` makes its part for an image from the URL.
+fn parts(content: &Value, text: &str, image: fn(&str) -> anyhow::Result<Value>) -> anyhow::Result<Vec<Value>> {
+    let text = |s: &str| json!({"type":text,"text":s});
     let mut result = Vec::new();
     if let Some(s) = content.as_str().filter(|s| !s.is_empty()) {
         result.push(text(s));
@@ -79,22 +91,23 @@ fn parts(content: &Value, anthropic: bool) -> anyhow::Result<Vec<Value>> {
                     result.push(text(s));
                 }
             }
-            Some("image_url") => {
-                let url = part["image_url"]["url"].as_str().context("Missing image URL")?;
-                if anthropic {
-                    let (mime, data) = url
-                        .strip_prefix("data:")
-                        .and_then(|s| s.split_once(";base64,"))
-                        .context("Expected an inline image")?;
-                    result.push(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}));
-                } else {
-                    result.push(json!({"type":"input_image","image_url":url}));
-                }
-            }
+            Some("image_url") => result.push(image(part["image_url"]["url"].as_str().context("Missing image URL")?)?),
             _ => bail!("Unsupported message part"),
         }
     }
     Ok(result)
+}
+
+fn message_parts(content: &Value) -> anyhow::Result<Vec<Value>> {
+    parts(content, "text", |url| {
+        let (mime, data) =
+            url.strip_prefix("data:").and_then(|s| s.split_once(";base64,")).context("Expected an inline image")?;
+        Ok(json!({"type":"image","source":{"type":"base64","media_type":mime,"data":data}}))
+    })
+}
+
+fn response_parts(content: &Value) -> anyhow::Result<Vec<Value>> {
+    parts(content, "input_text", |url| Ok(json!({"type":"input_image","image_url":url})))
 }
 
 fn anthropic(messages: &[Value]) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
@@ -105,7 +118,7 @@ fn anthropic(messages: &[Value]) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
         let mut blocks = Vec::new();
         match role {
             "system" => {
-                system.extend(parts(&msg["content"], true)?);
+                system.extend(message_parts(&msg["content"])?);
                 continue;
             }
             "tool" => {
@@ -113,7 +126,7 @@ fn anthropic(messages: &[Value]) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
             }
             "assistant" => {
                 blocks.extend(msg["_wnk_reasoning"].as_array().into_iter().flatten().cloned());
-                blocks.extend(parts(&msg["content"], true)?);
+                blocks.extend(message_parts(&msg["content"])?);
                 for call in msg["tool_calls"].as_array().into_iter().flatten() {
                     let f = &call["function"];
                     // Invalid arguments were already reported as a failed call by the runner.
@@ -124,7 +137,7 @@ fn anthropic(messages: &[Value]) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
                     blocks.push(json!({"type":"tool_use","id":call["id"],"name":f["name"],"input":input}));
                 }
             }
-            "user" => blocks.extend(parts(&msg["content"], true)?),
+            "user" => blocks.extend(message_parts(&msg["content"])?),
             _ => bail!("Unknown role {role}"),
         }
         if blocks.is_empty() {
@@ -160,7 +173,7 @@ fn responses(messages: &[Value]) -> anyhow::Result<Vec<Value>> {
             }
             Some("user" | "system") => {
                 let content = if msg["content"].is_array() {
-                    Value::Array(parts(&msg["content"], false)?)
+                    Value::Array(response_parts(&msg["content"])?)
                 } else {
                     msg["content"].clone()
                 };

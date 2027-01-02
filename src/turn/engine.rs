@@ -416,7 +416,7 @@ pub(crate) mod tests {
             if let Some(refusal) = sse.strip_prefix("REFUSED ") {
                 anyhow::bail!("{refusal}");
             }
-            let mut parser = StreamParser::new(step);
+            let mut parser = StreamParser::new(step, crate::llm::models::Protocol::ChatCompletions);
             for line in sse.lines() {
                 let mut deltas = Vec::new();
                 let done = parser.feed_line(line, &mut deltas)?;

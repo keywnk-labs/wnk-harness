@@ -1,8 +1,8 @@
-//! Streaming and whole-message adapters for Anthropic Messages and OpenAI Responses.
-//! The canonical reply contains only text, calls, accounting and transient reasoning.
+//! The decoders of Anthropic Messages and OpenAI Responses, for an answer that streams and for
+//! one that comes whole. What they give is the reply of every protocol: text, calls, accounting
+//! and transient reasoning.
 use super::{
     client::{AssembledToolCall, StepResponse, StreamDelta, TOOL_CALLS_MAX},
-    models::Protocol,
     retry,
 };
 use crate::usage::Tokens;
@@ -18,40 +18,16 @@ struct Block {
     signature: String,
 }
 
-pub(super) struct Native {
-    protocol: Protocol,
-    pub reply: StepResponse,
+/// What both decoders gather: the reply so far, and the blocks of it that are still open.
+#[derive(Default)]
+struct Answer {
+    reply: StepResponse,
     blocks: BTreeMap<u64, Block>,
+    /// Something of the answer arrived: a request that is refused now is not sent again.
     started: bool,
-    message: bool,
 }
 
-impl Native {
-    pub fn new(protocol: Protocol) -> Option<Self> {
-        (protocol != Protocol::ChatCompletions).then(|| Self {
-            protocol,
-            reply: StepResponse::default(),
-            blocks: Default::default(),
-            started: false,
-            message: false,
-        })
-    }
-
-    pub fn feed(&mut self, v: Value, out: &mut Vec<StreamDelta>) -> anyhow::Result<bool> {
-        let kind = v["type"].as_str().unwrap_or("");
-        if kind == "error" || !v["error"].is_null() {
-            return Err(retry::event(&v, self.started));
-        }
-        if kind == "response.failed" {
-            return Err(retry::event(&v["response"], self.started));
-        }
-        match self.protocol {
-            Protocol::Anthropic => self.messages(&v, kind, out),
-            Protocol::Responses => self.responses(&v, kind, out),
-            Protocol::ChatCompletions => unreachable!(),
-        }
-    }
-
+impl Answer {
     fn text(&mut self, s: &str, out: &mut Vec<StreamDelta>) {
         if !s.is_empty() {
             self.started = true;
@@ -60,6 +36,7 @@ impl Native {
         }
     }
 
+    /// The call that `item` holds, with its id under the key `id`.
     fn call(&mut self, item: &Value, id: &str, args: String) -> anyhow::Result<()> {
         ensure!(self.reply.tool_calls.len() < TOOL_CALLS_MAX, "Too many tool calls");
         let name = item["name"].as_str().filter(|s| !s.is_empty()).context("Missing tool name")?;
@@ -67,44 +44,59 @@ impl Native {
         self.reply.tool_calls.push(AssembledToolCall { id: id.into(), name: name.into(), arguments: args });
         Ok(())
     }
+}
 
-    fn messages(&mut self, v: &Value, kind: &str, out: &mut Vec<StreamDelta>) -> anyhow::Result<bool> {
+/// Anthropic Messages.
+#[derive(Default)]
+pub(super) struct Messages {
+    answer: Answer,
+    /// `message_start` was read.
+    message: bool,
+}
+
+impl Messages {
+    /// One event of the stream, or the whole message. `true`: the answer is complete.
+    pub fn feed(&mut self, v: &Value, out: &mut Vec<StreamDelta>) -> anyhow::Result<bool> {
+        let kind = v["type"].as_str().unwrap_or("");
+        if kind == "error" || !v["error"].is_null() {
+            return Err(retry::event(v, self.answer.started));
+        }
         let index = || v["index"].as_u64().context("Missing block index");
         match kind {
             "message_start" => {
                 self.message = true;
-                self.reply.tokens = counts(&v["message"]["usage"], true);
-                self.started |= self.reply.tokens != Tokens::default();
+                self.answer.reply.tokens = message_counts(&v["message"]["usage"]);
+                self.answer.started |= self.answer.reply.tokens != Tokens::default();
             }
             "message" => {
                 let content = v["content"].as_array().context("Missing content")?;
                 for part in content {
                     if part["type"] == "text" {
-                        self.text(part["text"].as_str().context("Missing text")?, out);
+                        self.answer.text(part["text"].as_str().context("Missing text")?, out);
                     }
                     self.finish_block(Block { item: part.clone(), ..Default::default() })?;
                 }
-                self.reply.tokens = counts(&v["usage"], true);
-                self.reply.cut_off = v["stop_reason"] == "max_tokens";
+                self.answer.reply.tokens = message_counts(&v["usage"]);
+                self.answer.reply.cut_off = v["stop_reason"] == "max_tokens";
                 return Ok(true);
             }
             "content_block_start" => {
-                self.started = true;
+                self.answer.started = true;
                 let item = &v["content_block"];
                 if item["type"] == "text" {
-                    self.text(item["text"].as_str().unwrap_or(""), out);
+                    self.answer.text(item["text"].as_str().unwrap_or(""), out);
                 }
-                ensure!(self.blocks.len() < TOOL_CALLS_MAX, "Too many open blocks");
+                ensure!(self.answer.blocks.len() < TOOL_CALLS_MAX, "Too many open blocks");
                 ensure!(
-                    self.blocks.insert(index()?, Block { item: item.clone(), ..Default::default() }).is_none(),
+                    self.answer.blocks.insert(index()?, Block { item: item.clone(), ..Default::default() }).is_none(),
                     "Duplicate block"
                 );
             }
             "content_block_delta" => {
                 let delta = &v["delta"];
-                let block = self.blocks.get_mut(&index()?).context("Unknown block")?;
+                let block = self.answer.blocks.get_mut(&index()?).context("Unknown block")?;
                 match delta["type"].as_str() {
-                    Some("text_delta") => self.text(delta["text"].as_str().context("Missing text")?, out),
+                    Some("text_delta") => self.answer.text(delta["text"].as_str().context("Missing text")?, out),
                     Some("input_json_delta") => {
                         block.args.push_str(delta["partial_json"].as_str().context("Missing input")?)
                     }
@@ -120,22 +112,22 @@ impl Native {
                 }
             }
             "content_block_stop" => {
-                let block = self.blocks.remove(&index()?).context("Unknown block")?;
+                let block = self.answer.blocks.remove(&index()?).context("Unknown block")?;
                 self.finish_block(block)?;
             }
             "message_delta" => {
                 let usage = &v["usage"];
-                let tokens = &mut self.reply.tokens;
+                let tokens = &mut self.answer.reply.tokens;
                 if usage["input_tokens"].is_u64() {
-                    *tokens = counts(usage, true);
+                    *tokens = message_counts(usage);
                 }
                 tokens.output = usage["output_tokens"].as_u64().or(tokens.output);
                 tokens.total = tokens.input.zip(tokens.output).map(|(i, o)| i.saturating_add(o));
-                self.reply.cut_off =
+                self.answer.reply.cut_off =
                     matches!(v["delta"]["stop_reason"].as_str(), Some("max_tokens" | "model_context_window_exceeded"));
             }
             "message_stop" => {
-                ensure!(self.message && self.blocks.is_empty(), "Incomplete Messages stream");
+                ensure!(self.message && self.answer.blocks.is_empty(), "Incomplete Messages stream");
                 return Ok(true);
             }
             _ => {}
@@ -143,12 +135,16 @@ impl Native {
         Ok(false)
     }
 
+    pub fn finish(self) -> StepResponse {
+        self.answer.reply
+    }
+
     fn finish_block(&mut self, mut block: Block) -> anyhow::Result<()> {
         let item = &mut block.item;
         match item["type"].as_str() {
             Some("tool_use") => {
                 let args = if block.args.is_empty() { item["input"].to_string() } else { block.args };
-                self.call(item, "id", args)?;
+                self.answer.call(item, "id", args)?;
             }
             Some("thinking" | "redacted_thinking") => {
                 if !block.thinking.is_empty() {
@@ -157,35 +153,51 @@ impl Native {
                 if !block.signature.is_empty() {
                     item["signature"] = json!(block.signature)
                 }
-                self.reply.reasoning_items.push(block.item);
+                self.answer.reply.reasoning_items.push(block.item);
             }
             _ => {}
         }
         Ok(())
     }
+}
 
-    fn responses(&mut self, v: &Value, kind: &str, out: &mut Vec<StreamDelta>) -> anyhow::Result<bool> {
+/// OpenAI Responses.
+#[derive(Default)]
+pub(super) struct Responses {
+    answer: Answer,
+}
+
+impl Responses {
+    /// One event of the stream, or the whole response. `true`: the answer is complete.
+    pub fn feed(&mut self, v: &Value, out: &mut Vec<StreamDelta>) -> anyhow::Result<bool> {
+        let kind = v["type"].as_str().unwrap_or("");
+        if kind == "error" || !v["error"].is_null() {
+            return Err(retry::event(v, self.answer.started));
+        }
+        if kind == "response.failed" {
+            return Err(retry::event(&v["response"], self.answer.started));
+        }
         let index = || v["output_index"].as_u64().context("Missing output_index");
         match kind {
             "response.output_text.delta" | "response.refusal.delta" => {
-                self.text(v["delta"].as_str().context("Missing delta")?, out)
+                self.answer.text(v["delta"].as_str().context("Missing delta")?, out)
             }
             "response.reasoning_summary_text.delta" => {
-                self.started = true;
+                self.answer.started = true;
                 out.push(StreamDelta::Thinking(v["delta"].as_str().context("Missing delta")?.into()));
             }
             "response.output_item.added" | "response.output_item.done" => {
-                self.started = true;
+                self.answer.started = true;
                 let i = index()?;
                 ensure!(
-                    self.blocks.len() < TOOL_CALLS_MAX * 3 || self.blocks.contains_key(&i),
+                    self.answer.blocks.len() < TOOL_CALLS_MAX * 3 || self.answer.blocks.contains_key(&i),
                     "Too many output items"
                 );
-                self.blocks.entry(i).or_default().item = v["item"].clone();
+                self.answer.blocks.entry(i).or_default().item = v["item"].clone();
             }
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
-                self.started = true;
-                let args = &mut self.blocks.get_mut(&index()?).context("Missing function call")?.args;
+                self.answer.started = true;
+                let args = &mut self.answer.blocks.get_mut(&index()?).context("Missing function call")?.args;
                 if kind.ends_with(".done") {
                     *args = v["arguments"].as_str().context("Missing arguments")?.to_owned();
                 } else {
@@ -195,13 +207,13 @@ impl Native {
             "response.completed" | "response.incomplete" | "" | "response" => {
                 let final_reply = if v["response"].is_object() { &v["response"] } else { v };
                 if final_reply["status"] == "failed" {
-                    return Err(retry::event(final_reply, self.started));
+                    return Err(retry::event(final_reply, self.answer.started));
                 }
-                self.reply.cut_off = kind == "response.incomplete" || final_reply["status"] == "incomplete";
-                if self.reply.cut_off && final_reply["incomplete_details"]["reason"] != "max_output_tokens" {
+                self.answer.reply.cut_off = kind == "response.incomplete" || final_reply["status"] == "incomplete";
+                if self.answer.reply.cut_off && final_reply["incomplete_details"]["reason"] != "max_output_tokens" {
                     bail!("Incomplete Responses answer: {}", final_reply["incomplete_details"]["reason"])
                 }
-                self.reply.tokens = counts(&final_reply["usage"], false);
+                self.answer.reply.tokens = response_counts(&final_reply["usage"]);
                 // The terminal response is authoritative. A gateway may instead send
                 // its output only through the preceding indexed events.
                 let mut full = String::new();
@@ -210,13 +222,16 @@ impl Native {
                         self.item(item, None, &mut full)?;
                     }
                 } else {
-                    ensure!(!self.blocks.is_empty() || !self.reply.text.is_empty(), "Missing response output");
-                    for block in std::mem::take(&mut self.blocks).into_values() {
+                    ensure!(
+                        !self.answer.blocks.is_empty() || !self.answer.reply.text.is_empty(),
+                        "Missing response output"
+                    );
+                    for block in std::mem::take(&mut self.answer.blocks).into_values() {
                         self.item(&block.item, Some(block.args), &mut full)?;
                     }
                 }
-                if let Some(suffix) = full.strip_prefix(&self.reply.text) {
-                    self.text(suffix, out);
+                if let Some(suffix) = full.strip_prefix(&self.answer.reply.text) {
+                    self.answer.text(suffix, out);
                 } else if !full.is_empty() {
                     bail!("Final output disagrees with streamed text")
                 }
@@ -225,6 +240,10 @@ impl Native {
             _ => {}
         }
         Ok(false)
+    }
+
+    pub fn finish(self) -> StepResponse {
+        self.answer.reply
     }
 
     fn item(&mut self, item: &Value, args: Option<String>, full: &mut String) -> anyhow::Result<()> {
@@ -243,26 +262,33 @@ impl Native {
                     .map(str::to_owned)
                     .or(args)
                     .context("Missing function arguments")?;
-                self.call(item, "call_id", arguments)?;
+                self.answer.call(item, "call_id", arguments)?;
             }
-            Some("reasoning") if item["encrypted_content"].is_string() => self.reply.reasoning_items.push(item.clone()),
+            Some("reasoning") if item["encrypted_content"].is_string() => {
+                self.answer.reply.reasoning_items.push(item.clone())
+            }
             _ => {}
         }
         Ok(())
     }
 }
 
-fn counts(v: &Value, anthropic: bool) -> Tokens {
+/// What the server counted, in the words of Messages: its input leaves out what the cache took and gave.
+fn message_counts(v: &Value) -> Tokens {
     let output = v["output_tokens"].as_u64();
     let cache_write = v["cache_creation_input_tokens"].as_u64();
-    let cached = if anthropic {
-        v["cache_read_input_tokens"].as_u64()
-    } else {
-        v["input_tokens_details"]["cached_tokens"].as_u64()
-    };
-    let input = v["input_tokens"].as_u64().map(|n| {
-        if anthropic { n.saturating_add(cache_write.unwrap_or(0)).saturating_add(cached.unwrap_or(0)) } else { n }
-    });
-    let total = v["total_tokens"].as_u64().or_else(|| input.zip(output).map(|(i, o)| i.saturating_add(o)));
+    let cached = v["cache_read_input_tokens"].as_u64();
+    let input = v["input_tokens"]
+        .as_u64()
+        .map(|n| n.saturating_add(cache_write.unwrap_or(0)).saturating_add(cached.unwrap_or(0)));
+    let total = input.zip(output).map(|(i, o)| i.saturating_add(o));
     Tokens { input, output, total, cached: cached.map(|n| n.min(input.unwrap_or(n))), cache_write }
+}
+
+/// What the server counted, in the words of Responses.
+fn response_counts(v: &Value) -> Tokens {
+    let (input, output) = (v["input_tokens"].as_u64(), v["output_tokens"].as_u64());
+    let cached = v["input_tokens_details"]["cached_tokens"].as_u64();
+    let total = v["total_tokens"].as_u64().or_else(|| input.zip(output).map(|(i, o)| i.saturating_add(o)));
+    Tokens { input, output, total, cached: cached.map(|n| n.min(input.unwrap_or(n))), cache_write: None }
 }
