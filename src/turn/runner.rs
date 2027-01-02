@@ -889,8 +889,9 @@ impl<'a> Calls<'a> {
             jobs.into_iter()
                 .enumerate()
                 .map(|(index, job)| {
-                    let failed = |_| Some((tools::ToolOutcome::failed("Reader panicked"), None, Vec::new()));
-                    let (outcome, warning, notes) = job?.join().unwrap_or_else(failed)?;
+                    // A tool that panics ends the turn here as it does when it runs alone.
+                    let (outcome, warning, notes) =
+                        job?.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
                     let (key, item) = &items[index];
                     if let Prepared::Approved(call) = item {
                         self.record(call, key, start + index, &outcome);
