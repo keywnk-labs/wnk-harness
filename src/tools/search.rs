@@ -170,9 +170,6 @@ impl Browse {
             let mut before = std::collections::VecDeque::new();
             let mut after = 0;
             for (i, line) in text.lines().enumerate() {
-                if ctx.cancel.is_cancelled() {
-                    anyhow::bail!("Stopped")
-                }
                 let hit = left > 0 && matches(line);
                 if hit {
                     while let Some((n, previous)) = before.pop_front() {
