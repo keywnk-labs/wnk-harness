@@ -424,6 +424,8 @@ impl Turn<'_> {
         let policy = Policy::new(options, mode, request.workspace.as_deref());
         let mut engine = engine.clone().with_user_input(keyboard.is_some()).with_tool_search(options.tool_search);
         engine.budget = options.budget.map(|n| std::sync::Arc::new(crate::usage::Budget::new(n)));
+        // Asked now and taken once the skills and the connectors are there: git works meanwhile.
+        let git = git::Status::begin(&request);
         let mut tools = match skills::prepare(options, skill, &mut request, notes) {
             Ok(tools) => tools,
             Err(error) => {
@@ -431,7 +433,6 @@ impl Turn<'_> {
                 return Ok(Ended { failed: true, ..Ended::default() });
             }
         };
-        git::include(&mut request);
         let mut steering = Steering::new(keyboard);
         let connections = if mode.restricted() {
             Vec::new()
@@ -454,6 +455,7 @@ impl Turn<'_> {
                 tools.extend(connection.agent_tools(&mut taken));
             }
         }
+        git.include(&mut request);
         let mut meter = usage::Meter::begin();
         let (sink, received) = input::events();
         let running = match mode {
