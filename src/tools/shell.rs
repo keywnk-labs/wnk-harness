@@ -74,29 +74,22 @@ pub type Output<'a> = dyn FnMut(bool, String) + 'a;
 
 pub trait ShellRunner: Send + Sync {
     /// Run in `ctx.workspace` with `ctx.shell_env()?` and stop the process tree
-    /// on timeout or when `ctx.cancel` is cancelled.
-    fn run(&self, command: &str, ctx: &ToolContext<'_>, timeout: Duration) -> anyhow::Result<ShellOutput>;
-
-    /// Report chunks as they arrive. Existing runners may return just the final output.
-    fn stream(
+    /// on timeout or when `ctx.cancel` is cancelled. Give `output` what the command
+    /// prints as it arrives. The whole of it is in the result too.
+    fn run(
         &self,
         command: &str,
         ctx: &ToolContext<'_>,
         timeout: Duration,
-        _output: &mut Output<'_>,
-    ) -> anyhow::Result<ShellOutput> {
-        self.run(command, ctx, timeout)
-    }
+        output: &mut Output<'_>,
+    ) -> anyhow::Result<ShellOutput>;
 }
 
 /// PowerShell on Windows, `sh` elsewhere, with nothing but the standard library.
 pub struct StdShell;
 
 impl ShellRunner for StdShell {
-    fn run(&self, command: &str, ctx: &ToolContext<'_>, timeout: Duration) -> anyhow::Result<ShellOutput> {
-        Self::run_with_env(command, ctx, timeout, &[])
-    }
-    fn stream(
+    fn run(
         &self,
         command: &str,
         ctx: &ToolContext<'_>,
@@ -117,16 +110,6 @@ impl StdShell {
         let command = &format!("[Console]::InputEncoding=[Text.UTF8Encoding]::new($false); {command}");
         input.push(b'\n');
         run_process(shell_command(command), ctx, Duration::from_secs(30), &mut |_, _| {}, Some(input), false)
-    }
-    pub(crate) fn run_with_env(
-        command: &str,
-        ctx: &ToolContext<'_>,
-        timeout: Duration,
-        env: &[(&str, &str)],
-    ) -> anyhow::Result<ShellOutput> {
-        let mut cmd = shell_command(command);
-        cmd.envs(env.iter().copied());
-        run_command(cmd, ctx, timeout, &mut |_, _| {})
     }
 }
 
@@ -289,7 +272,7 @@ impl ShellTool {
             .get("timeout_secs")
             .and_then(Value::as_u64)
             .map_or(SHELL_DEFAULT_TIMEOUT_SECS, |s| s.clamp(1, SHELL_MAX_TIMEOUT_SECS));
-        match self.0.stream(command, ctx, Duration::from_secs(timeout_secs), output) {
+        match self.0.run(command, ctx, Duration::from_secs(timeout_secs), output) {
             Ok(out) => {
                 let combined = [out.stdout.trim_end(), out.stderr.trim_end()]
                     .into_iter()
@@ -561,7 +544,7 @@ efXYZ"
         let command = if cfg!(windows) { "echo ready; Start-Sleep -Seconds 30" } else { "echo ready; sleep 30" };
         let mut live = String::new();
         let out = StdShell
-            .stream(command, &ctx, Duration::from_secs(10), &mut |err, text| {
+            .run(command, &ctx, Duration::from_secs(10), &mut |err, text| {
                 assert!(!err);
                 live.push_str(&text);
                 if live.contains("ready") {
@@ -583,14 +566,14 @@ efXYZ"
         let case = crate::test_temp::case();
         let cancel = Cancel::new();
         let ctx = ToolContext { workspace: case.path(), temp_dir: None, cancel: &cancel, writer: None };
-        let out = StdShell.run("echo shell-ok", &ctx, Duration::from_secs(30)).unwrap();
+        let out = StdShell.run("echo shell-ok", &ctx, Duration::from_secs(30), &mut |_, _| {}).unwrap();
         assert!(out.success() && out.stdout.contains("shell-ok"), "{out:?}");
 
-        let failed = StdShell.run("exit 3", &ctx, Duration::from_secs(30)).unwrap();
+        let failed = StdShell.run("exit 3", &ctx, Duration::from_secs(30), &mut |_, _| {}).unwrap();
         assert_eq!((failed.exit_code, failed.success()), (Some(3), false));
 
         let sleep = if cfg!(windows) { "Start-Sleep -Seconds 30" } else { "sleep 30" };
-        let slow = StdShell.run(sleep, &ctx, Duration::from_millis(300)).unwrap();
+        let slow = StdShell.run(sleep, &ctx, Duration::from_millis(300), &mut |_, _| {}).unwrap();
         assert!(slow.timed_out && !slow.success() && slow.duration < Duration::from_secs(20), "{slow:?}");
 
         let stopper = cancel.clone();
@@ -598,7 +581,7 @@ efXYZ"
             std::thread::sleep(Duration::from_millis(300));
             stopper.cancel();
         });
-        let stopped = StdShell.run(sleep, &ctx, Duration::from_secs(60)).unwrap();
+        let stopped = StdShell.run(sleep, &ctx, Duration::from_secs(60), &mut |_, _| {}).unwrap();
         assert!(stopped.stopped && stopped.duration < Duration::from_secs(20), "{stopped:?}");
     }
 
@@ -615,7 +598,7 @@ efXYZ"
         } else {
             r#"printf '%s\n' "$TEMP" "$TMP" "$TMPDIR"; printf ok > "$TMPDIR/part.txt""#
         };
-        let out = StdShell.run(command, &ctx, Duration::from_secs(30)).unwrap();
+        let out = StdShell.run(command, &ctx, Duration::from_secs(30), &mut |_, _| {}).unwrap();
         assert!(out.success(), "{out:?}");
         assert_eq!(out.stdout.lines().collect::<Vec<_>>(), [scratch.to_str().unwrap(); 3]);
         assert_eq!(std::fs::read_to_string(scratch.join("part.txt")).unwrap(), "ok");

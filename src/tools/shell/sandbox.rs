@@ -6,10 +6,7 @@ use std::time::Duration;
 pub struct SandboxShell;
 
 impl ShellRunner for SandboxShell {
-    fn run(&self, command: &str, ctx: &ToolContext<'_>, timeout: Duration) -> anyhow::Result<ShellOutput> {
-        self.stream(command, ctx, timeout, &mut |_, _| {})
-    }
-    fn stream(
+    fn run(
         &self,
         command: &str,
         ctx: &ToolContext<'_>,
@@ -126,7 +123,8 @@ mod tests {
     fn job_shell_receives_utf8_only_after_assignment() {
         let dir = crate::test_temp::case();
         let ctx = ToolContext { workspace: dir.path(), temp_dir: None, cancel: &crate::Cancel::new(), writer: None };
-        let out = SandboxShell.run("Write-Output 'job 好'; exit 7", &ctx, Duration::from_secs(15)).unwrap();
+        let out =
+            SandboxShell.run("Write-Output 'job 好'; exit 7", &ctx, Duration::from_secs(15), &mut |_, _| {}).unwrap();
         assert_eq!(out.stdout.trim(), "job 好", "{out:?}");
         assert_eq!(out.exit_code, Some(7));
     }
