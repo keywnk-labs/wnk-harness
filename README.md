@@ -201,26 +201,28 @@ tool calls, results, images, streamed text and reported usage. Signed thinking a
 encrypted reasoning blocks are reused during the turn and omitted from history.
 Use provider-specific options in `extra_body`.
 
-### Route fast and slow requests
+### Route requests to a fast model
 
 Configure both models before adding a top-level routing table to `models.toml`.
+The default model stays the one for normal work.
 
 ```toml
+default_model = "local/large"
+
 [routing]
 fast = "local/small"
-slow = "local/large"
 fast_max_chars = 120
 ```
 
-The slow model handles normal turns, image input and edit delegation. The fast model
+The default model handles normal turns, image input and edit delegation. The fast model
 handles summaries, read-only delegation and text requests with low or minimal effort.
 A positive `fast_max_chars` also routes a fresh text prompt of that length or shorter
 to the fast model when effort is unset. The default threshold is zero.
 A turn stays on its selected model across tool calls. Explicit `--model provider/id`
 or `Request.model` pins that model for the turn and its helpers.
 Only route to providers you trust with the corresponding data. Each request uses
-its own model's limits and price, sharing one budget. Omitting this table preserves
-the existing `default_model` behavior.
+its own model's limits and price, sharing one budget. Without this table every request
+uses the default model.
 
 ## Track usage and cost
 

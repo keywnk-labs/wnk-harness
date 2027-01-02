@@ -283,7 +283,7 @@ impl Engine {
                 // An explicit model keeps delegated work on the same provider.
                 book.routing = None;
             } else if let Some(route) = &book.routing {
-                request.model = Some(route.select(&request).to_owned());
+                request.model = route.select(&request).map(str::to_owned);
             }
             engine.turn_models = Some(Arc::new(book));
             let subagent = super::subagent::Subagent {
@@ -883,9 +883,9 @@ pub(crate) mod tests {
         ]);
         request.project_rules = true;
         let config = r#"
+default_model="v/full"
 [routing]
 fast="v/quick"
-slow="v/full"
 fast_max_chars=3
 [providers.v]
 base_url="http://localhost/v1"
@@ -894,7 +894,7 @@ id="full"
 [[providers.v.models]]
 id="quick"
 "#;
-        assert!(crate::llm::models::ModelsBook::read(&config.replace("v/full", "v/missing")).is_err());
+        assert!(crate::llm::models::ModelsBook::read(&config.replace("v/quick", "v/missing")).is_err());
         std::fs::write(engine.models_store().path(), config).unwrap();
         request.prompt = "longer task".into();
         let events = run(&engine, request.clone(), true);
