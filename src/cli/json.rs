@@ -77,8 +77,9 @@ mod tests {
         let (engine, _, request) = scripted(vec![response.into()]);
         let mut config = std::fs::OpenOptions::new().append(true).open(engine.models_store().path()).unwrap();
         writeln!(config, "price={{input=100,output=200}}").unwrap();
-        let options =
-            Options { stream_json: true, budget: Some(1400), home: request.workspace.clone(), ..Default::default() };
+        // The engine of a run is made with the budget of its options (`cli::engine`).
+        let engine = engine.with_budget(Some(1400));
+        let options = Options { stream_json: true, home: request.workspace.clone(), ..Default::default() };
         let mut out = Vec::new();
         let end = Turn { engine: &engine, options: &options, request, skill: None }
             .run(&mut Session::new(Mode::Default), None, &mut out, &mut Vec::new())

@@ -396,9 +396,7 @@ pub(super) fn run_turn(
         let mut response = loop {
             let schemas = if finishing { &Value::Null } else { &tool_schemas };
             let body = client::build_chat_body(&model, &messages, schemas, held);
-            if let Some(budget) = &engine.turn.budget {
-                budget.check(&model, None)?;
-            }
+            engine.turn.may_spend(&model)?;
             let answered =
                 engine.transport.stream_chat(&model, &body, step, &shared.cancel, &mut |delta| match delta {
                     StreamDelta::Thinking(piece) => events(Event::Thinking(piece)),
@@ -442,9 +440,7 @@ pub(super) fn run_turn(
             events(Event::Context { tokens: total_toks });
         }
 
-        if let Some(budget) = &engine.turn.budget {
-            budget.check(&model, Some(response.tokens))?;
-        }
+        engine.turn.spent(&model, response.tokens)?;
 
         if finishing && !response.tool_calls.is_empty() {
             bail!(tr!("Expected a final answer. No further tools ran.", "未收到最終回答，未執行其他工具。"));
@@ -579,9 +575,8 @@ pub(super) fn run_turn(
                 if shared.is_stopped() {
                     return Ok(());
                 }
-                if let Some(budget) = &engine.turn.budget {
-                    budget.check(&model, None)?;
-                }
+                // A delegated turn may have used the rest.
+                engine.turn.may_spend(&model)?;
                 // A call that new input or a question replaced did not fail.
                 let stop = !skipped && failures.record(key, &mut outcome);
                 let output = cut(&outcome.output, UI_OUTPUT_MAX);

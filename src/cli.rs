@@ -353,7 +353,8 @@ pub fn engine(options: &Options) -> Engine {
     let models = options.models.clone().unwrap_or_else(|| home.join(models::FILE));
     let threads = options.threads.clone().unwrap_or_else(|| home.join("threads"));
     let engine = Engine::new(ModelsStore::at(models), ThreadStore::at(threads))
-        .with_subagent_edits(options.allow_subagent_edits);
+        .with_subagent_edits(options.allow_subagent_edits)
+        .with_budget(options.budget);
     if options.sandbox { engine.with_shell(std::sync::Arc::new(crate::tools::shell::SandboxShell)) } else { engine }
 }
 
@@ -422,8 +423,7 @@ impl Turn<'_> {
         let mode = *mode;
         *proposal = None;
         let policy = Policy::new(options, mode, request.workspace.as_deref());
-        let mut engine = engine.clone().with_user_input(keyboard.is_some()).with_tool_search(options.tool_search);
-        engine.turn.budget = options.budget.map(|n| std::sync::Arc::new(crate::usage::Budget::new(n)));
+        let engine = engine.clone().with_user_input(keyboard.is_some()).with_tool_search(options.tool_search);
         // Asked now and taken once the skills and the connectors are there: git works meanwhile.
         let git = git::Status::begin(&request);
         let mut tools = match skills::prepare(options, skill, &mut request, notes) {

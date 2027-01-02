@@ -59,7 +59,8 @@ Headless runs never prompt for permission. Thinking requires `--thinking`. Image
 The positive decimal limit applies separately to each turn, including summaries and subagents.
 A price is required before a request. Missing token counts or reaching the limit stops the turn
 with a nonzero exit status before another tool or model call. One request can cross the limit
-because the server only reports its usage after completion.
+because the server only reports its usage after completion. Rust hosts set the same limit
+with `Engine::with_budget`.
 
 ### Choose permissions
 

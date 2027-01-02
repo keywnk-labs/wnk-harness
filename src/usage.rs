@@ -49,28 +49,37 @@ pub struct Usage {
     pub tokens: Tokens,
 }
 
-/// One CLI turn, including summaries and delegated calls. A charge is known only
-/// after the provider reports usage. Fail closed if accounting is incomplete.
+/// What one turn may still cost, with its summaries and the work it delegates
+/// ([`Engine::with_budget`](crate::Engine::with_budget)). A charge is known only after the
+/// provider reports usage. What cannot be counted ends the turn: it is never taken as free.
 pub(crate) struct Budget(std::sync::Mutex<u128>);
+
 impl Budget {
     pub fn new(max: u128) -> Self {
         Self(std::sync::Mutex::new(max))
     }
-    pub fn check(&self, model: &crate::llm::models::ResolvedModel, charge: Option<Tokens>) -> anyhow::Result<()> {
+
+    /// Whether a request to `model`, or a tool, may start.
+    pub fn open(&self, model: &crate::llm::models::ResolvedModel) -> anyhow::Result<()> {
         let mut left = crate::util::lock(&self.0);
-        let Some(rate) = model.price else {
+        if model.price.is_none() {
             *left = 0;
-            anyhow::bail!("--max-budget-usd needs a price for {}", model.key)
-        };
-        if let Some(tokens) = charge {
-            let Some(cost) = tokens.cost(rate) else {
-                *left = 0;
-                anyhow::bail!("--max-budget-usd needs input and output usage from {}", model.key)
-            };
-            *left = left.saturating_sub(cost);
+            anyhow::bail!("The turn budget needs a price for {}", model.key)
         }
-        anyhow::ensure!(*left > 0, "Reached --max-budget-usd. No further requests or tools will run.");
+        anyhow::ensure!(*left > 0, "Reached the turn budget. No further requests or tools will run.");
         Ok(())
+    }
+
+    /// Take what a request to `model` used, and say whether anything is left.
+    pub fn charge(&self, model: &crate::llm::models::ResolvedModel, tokens: Tokens) -> anyhow::Result<()> {
+        if let Some(cost) = model.price.and_then(|rate| tokens.cost(rate)) {
+            let mut left = crate::util::lock(&self.0);
+            *left = left.saturating_sub(cost);
+        } else if model.price.is_some() {
+            *crate::util::lock(&self.0) = 0;
+            anyhow::bail!("The turn budget needs input and output usage from {}", model.key)
+        }
+        self.open(model)
     }
 }
 

@@ -29,7 +29,19 @@ pub(crate) struct Scope {
     /// The turn only looks, and proposes a plan.
     pub(super) planning: bool,
     /// What the turn may still cost.
-    pub(crate) budget: Option<Arc<crate::usage::Budget>>,
+    budget: Option<Arc<crate::usage::Budget>>,
+}
+
+impl Scope {
+    /// Whether a request to `model`, or a tool, may start within the budget of the turn.
+    pub(super) fn may_spend(&self, model: &ResolvedModel) -> anyhow::Result<()> {
+        self.budget.as_ref().map_or(Ok(()), |budget| budget.open(model))
+    }
+
+    /// Take what a request to `model` used from the budget of the turn.
+    pub(super) fn spent(&self, model: &ResolvedModel, tokens: crate::usage::Tokens) -> anyhow::Result<()> {
+        self.budget.as_ref().map_or(Ok(()), |budget| budget.charge(model, tokens))
+    }
 }
 
 /// The agent: its models, its threads, its tools, and how it reaches a server.
@@ -37,7 +49,9 @@ pub(crate) struct Scope {
 pub struct Engine {
     pub(crate) models: ModelsStore,
     catalog: Arc<Catalog>,
-    pub(crate) turn: Scope,
+    pub(super) turn: Scope,
+    /// The most a turn may cost, in the units of [`Tokens::cost`](crate::usage::Tokens::cost).
+    budget: Option<u128>,
     threads: ThreadStore,
     pub(super) tools: Arc<Vec<Box<dyn AgentTool>>>,
     native: bool,
@@ -63,6 +77,7 @@ impl Engine {
             models,
             catalog: Default::default(),
             turn: Scope::default(),
+            budget: None,
             threads,
             tools: Arc::new(core_tools(Arc::new(StdShell))),
             transport: Arc::new(HttpTransport),
@@ -116,6 +131,15 @@ impl Engine {
     /// [`TurnHandle::respond`] from the host, even if all tools are allowed.
     pub fn with_user_input(mut self, enabled: bool) -> Self {
         self.user_input = enabled;
+        self
+    }
+
+    /// Stop a turn once its requests cost `max`, with those of its summaries and of the work it
+    /// delegates. `max` is in the units of [`Tokens::cost`](crate::usage::Tokens::cost)
+    /// ([`COST_PER_DOLLAR`](crate::usage::COST_PER_DOLLAR) of them to the dollar). Such a turn
+    /// fails at a model without a price, or a server that does not count what it used.
+    pub fn with_budget(mut self, max: Option<u128>) -> Self {
+        self.budget = max;
         self
     }
 
@@ -331,6 +355,7 @@ impl Engine {
         let book = self.models.load()?;
         let mut engine = self.clone();
         engine.turn.versions = Arc::default();
+        engine.turn.budget = self.budget.map(|max| Arc::new(crate::usage::Budget::new(max)));
         engine.turn.routing = book.routing.clone().filter(|_| !named);
         engine.turn.models = Some(Arc::new(book));
         Ok(engine)
