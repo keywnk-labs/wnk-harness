@@ -13,6 +13,10 @@ use crate::tools::{AgentTool, ToolContext, ToolOutcome, ToolPlan, resolve_path, 
 use crate::util::{cut, lock};
 use crate::{Action, Engine, Event, Request, Sink};
 
+/// What a delegated turn is told of itself.
+const PERSONA: &str = "Work only on the delegated task within this project. \
+    Return a brief report with evidence, changed files and remaining issues.";
+
 pub(super) struct Subagent<'a> {
     pub engine: &'a Engine,
     pub parent: &'a str,
@@ -82,12 +86,12 @@ impl AgentTool for Subagent<'_> {
             prompt: task.into(),
             workspace: Some(ctx.workspace.into()),
             project_rules: true,
-            model: match self.engine.routing(){
-                Some(route)=>route.for_child(edit).map(str::to_owned),
-                None=>self.model.map(str::to_owned),
+            model: match self.engine.routing() {
+                Some(route) => route.for_child(edit).map(str::to_owned),
+                None => self.model.map(str::to_owned),
             },
             effort: self.effort.map(str::to_owned),
-            persona: "Work only on the delegated task within this project. Return a brief report with evidence, changed files and remaining issues.".into(),
+            persona: PERSONA.into(),
             ..Default::default()
         };
         let id = new_thread_id();
