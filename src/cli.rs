@@ -465,6 +465,8 @@ impl Turn<'_> {
         };
         steering.start(running.clone(), notes)?;
         let (mut session, mut failed, mut said) = (None, false, false);
+        // The call whose output is shown as it comes, and whether the last line of it is ended.
+        let mut live: Option<(String, bool)> = None;
         // The line of what the model says is ended before anything about the turn.
         let end_line = |said: &mut bool, out: &mut dyn Write| -> std::io::Result<()> {
             if std::mem::take(said) {
@@ -549,9 +551,10 @@ impl Turn<'_> {
                     }
                 },
                 Event::Diagnostics { path, text, .. } => writeln!(notes, "[LSP {}]\n{text}", path.display())?,
-                Event::ToolOutput { text, .. } => {
+                Event::ToolOutput { id, text, .. } => {
                     write!(notes, "{text}")?;
                     notes.flush()?;
+                    live = Some((id, text.ends_with('\n')));
                 }
                 Event::ToolTask { task_id, status, message, .. } => {
                     let message = message.unwrap_or_default();
@@ -567,12 +570,22 @@ impl Turn<'_> {
                     end_line(&mut said, out)?;
                     writeln!(notes, "* {summary}")?;
                 }
-                Event::ToolResult { output, failed, warning, .. } => {
+                Event::ToolResult { id, output, failed, warning } => {
+                    let shown = live.take().filter(|(call, _)| *call == id);
+                    if let Some((_, false)) = shown {
+                        writeln!(notes)?;
+                    }
                     if let Some(warning) = warning {
                         writeln!(notes, "[{warning}]")?;
                     }
                     if failed {
-                        for line in cut(output.trim(), FAILED_OUTPUT_MAX).lines() {
+                        // What a command printed was shown as it came. Only how it ended is new: the last part.
+                        let new = if shown.is_some() {
+                            output.trim().rsplit("\n\n").next().unwrap_or_default()
+                        } else {
+                            &output
+                        };
+                        for line in cut(new.trim(), FAILED_OUTPUT_MAX).lines() {
                             writeln!(notes, "    {line}")?;
                         }
                     }
@@ -1159,6 +1172,24 @@ mod tests {
         assert!(sent[4]["tools"].to_string().contains("shell"));
         assert!(matches!(talk.read("/mode plan", &mut notes), Ok(Typed::Said(_))));
         assert!(talk.read("/approve-plan", &mut notes).is_err());
+    }
+
+    #[test]
+    fn what_a_failed_command_printed_is_shown_once() {
+        use crate::turn::engine::tests::{answer, scripted, tool};
+        use serde_json::json;
+        let (engine, _, request) = scripted(vec![
+            tool("shell", json!({"command":"echo only-once; exit 3"})),
+            answer(json!({"content":"done"}), "stop"),
+        ]);
+        let options = Options { yes: true, home: request.workspace.clone(), ..Default::default() };
+        let mut notes = Vec::new();
+        let turn = Turn { engine: &engine, options: &options, request, skill: None };
+        turn.run(&mut Session::default(), None, &mut Vec::new(), &mut notes).unwrap();
+        let notes = String::from_utf8(notes).unwrap();
+        // In the line that names the call, and as the command printed it: not again with its result.
+        assert_eq!(notes.matches("only-once").count(), 2, "{notes}");
+        assert!(notes.contains("    [exit code 3"), "{notes}");
     }
 
     #[test]
