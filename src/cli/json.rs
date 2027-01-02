@@ -37,6 +37,7 @@ pub(super) fn emit(out: &mut dyn Write, event: &Event, thinking: bool, requests:
         Event::Context { tokens } => json!({"type":"context","tokens":tokens}),
         Event::PlanUpdated(plan) => json!({"type":"plan","plan":plan}),
         Event::ToolCall { id, name, summary } => json!({"type":"tool_call","id":id,"name":name,"summary":summary}),
+        Event::Diagnostics { id, path, text } => json!({"type":"diagnostics","id":id,"path":path,"text":text}),
         Event::ToolOutput { id, stderr, text } => {
             json!({"type":"tool_output","id":id,"stream":if *stderr{"stderr"}else{"stdout"},"text":text})
         }

@@ -27,6 +27,7 @@ pub struct Engine {
     pub(super) planning: bool,
     pub(super) tool_search: crate::mcp::ToolSearch,
     pub(crate) transport: Arc<dyn Transport>,
+    pub(super) lsp: Option<Arc<crate::lsp::Servers>>,
     pub(crate) budget: Option<Arc<crate::usage::Budget>>,
     pub(super) hook: Option<Arc<dyn super::hooks::ToolHook>>,
 }
@@ -49,6 +50,7 @@ impl Engine {
             transport: Arc::new(HttpTransport),
             hook: None,
             budget: None,
+            lsp: None,
             native: true,
             subagent_edits: false,
             user_input: false,
@@ -98,6 +100,12 @@ impl Engine {
     /// [`TurnHandle::respond`] from the host, even if all tools are allowed.
     pub fn with_user_input(mut self, enabled: bool) -> Self {
         self.user_input = enabled;
+        self
+    }
+
+    /// Check approved project writes with trusted stdio language servers.
+    pub fn with_lsp(mut self, servers: crate::lsp::Servers) -> Self {
+        self.lsp = Some(Arc::new(servers));
         self
     }
 

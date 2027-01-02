@@ -534,6 +534,27 @@ model separately and preserves the actual result. A Stop block or nonempty feedb
 for another step, up to two revisions. Streamed text can include the earlier draft.
 A third rejection or a Stop execution error fails the turn. Feedback is saved in history.
 
+### Check edits with a language server
+
+`--lsp PATH` reads a trusted TOML file. For example, with rust-analyzer on PATH use
+
+```toml
+[[servers]]
+command = "rust-analyzer"
+args = []
+language_id = "rust"
+extensions = ["rs"]
+timeout_ms = 30000
+```
+
+After a native project write, the first server matching the extension receives
+the saved document over stdio. It runs a fresh session for that change. The harness
+accepts push or pull diagnostics for the changed file. Up to 20 warnings and errors
+go to the CLI, `Event::Diagnostics` and the next model step. A timeout or server
+failure leaves the save intact. A server may still be indexing or may require a
+separate build. No diagnostics does not certify a clean build.
+Language servers run with your account and may launch project build scripts.
+
 ## Shorten the model context
 
 At 85% of the configured context window, the engine can ask the current model to summarize earlier completed turns.

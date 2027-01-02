@@ -102,6 +102,9 @@ impl AgentTool for Subagent<'_> {
             Event::ToolResult { id: call, output, failed, warning } => {
                 forward(Event::ToolResult { id: format!("{id}-{call}"), output, failed, warning });
             }
+            Event::Diagnostics { id: call, path, text } => {
+                forward(Event::Diagnostics { id: format!("{id}-{call}"), path, text })
+            }
             Event::ToolImage { id: call, bytes } => forward(Event::ToolImage { id: format!("{id}-{call}"), bytes }),
             Event::Usage(_) => forward(event),
             Event::Text(text) => report.push_str(&text),

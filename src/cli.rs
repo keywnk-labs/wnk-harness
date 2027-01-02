@@ -59,6 +59,7 @@ A turn:
       --allow-subagent-edits  allow explicit edit-mode delegation in this run
       --permissions <file>  use trusted allow, ask and deny rules
       --sandbox <name>   job (Windows), bwrap (Linux) or off
+      --lsp <file>       report diagnostics after saving files
       --hooks <file>     run trusted tool and Stop hooks from this TOML file
       --skill <name>     load this skill for each turn (repeatable)
       --trust-project-skills  include .agents/skills under -C or the current directory
@@ -137,6 +138,7 @@ pub struct Options {
     pub thinking: bool,
     pub stream_json: bool,
     pub budget: Option<u128>,
+    pub lsp: Option<PathBuf>,
     pub hooks: Option<PathBuf>,
     pub permissions: Option<PathBuf>,
     pub sandbox: bool,
@@ -287,6 +289,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                     _ => return Err("Choose job on Windows, bwrap on Linux or off".into()),
                 }
             }
+            "--lsp" => options.lsp = Some(value("--lsp")?.into()),
             "--hooks" => options.hooks = Some(value("--hooks")?.into()),
             "--home" => options.home = Some(value("--home")?.into()),
             "--models" => options.models = Some(value("--models")?.into()),
@@ -543,6 +546,7 @@ impl Turn<'_> {
                         }
                     }
                 },
+                Event::Diagnostics { path, text, .. } => writeln!(notes, "[LSP {}]\n{text}", path.display())?,
                 Event::ToolOutput { text, .. } => {
                     write!(notes, "{text}")?;
                     notes.flush()?;
@@ -829,6 +833,17 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
                 writeln!(notes, "error: {problem}")?;
                 return Ok(1);
             }
+            let engine = if let Some(path) = &options.lsp {
+                match crate::lsp::Servers::load(path) {
+                    Ok(servers) => engine.with_lsp(servers),
+                    Err(e) => {
+                        writeln!(notes, "error: {}: {e:#}", path.display())?;
+                        return Ok(1);
+                    }
+                }
+            } else {
+                engine
+            };
             let engine = if let Some(path) = &options.hooks {
                 match hooks::Commands::load(path) {
                     Ok(commands) => engine.with_hook(commands),

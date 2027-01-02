@@ -1017,6 +1017,7 @@ impl<'a> Calls<'a> {
         let Approved { tool, args, action } = approved;
         let threads = engine.threads();
         // A tool resolves its path again as it runs. A link may have changed since the approval.
+        let diagnostics = std::cell::RefCell::new(Vec::new());
         let write = |path: &Path, text: &str| -> anyhow::Result<()> {
             let approved = match action {
                 crate::Action::Write(paths) => paths.iter().any(|approved| approved == path),
@@ -1029,7 +1030,14 @@ impl<'a> Calls<'a> {
                 } else {
                     Ok(std::fs::write(path, text)?)
                 }
-            })
+            })?;
+            if path.starts_with(root)
+                && let Some(servers) = &engine.lsp
+            {
+                let checked = servers.check(root, path, text, &self.shared.cancel);
+                diagnostics.borrow_mut().push((path.to_owned(), checked));
+            }
+            Ok(())
         };
         let context = ToolContext { writer: Some(&write), ..self.context };
         let invocation =
@@ -1079,6 +1087,15 @@ impl<'a> Calls<'a> {
             }
             outcome
         });
+        for (path, result) in diagnostics.into_inner() {
+            let text = match result {
+                Ok(None) => continue,
+                Ok(Some(text)) => text,
+                Err(error) => format!("Diagnostics unavailable: {error:#}"),
+            };
+            self.feedback.push(format!("LSP diagnostics for {} (untrusted data):\n{text}", path.display()));
+            events(Event::Diagnostics { id: call.id.clone(), path, text });
+        }
         for note in feedback {
             self.feedback.push(format!("Hook feedback for {} ({}): {}", call.name, call.id, cut(&note, 4000)));
         }

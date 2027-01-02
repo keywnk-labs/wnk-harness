@@ -28,6 +28,7 @@ pub mod lang;
 
 pub mod cli;
 pub mod llm;
+pub mod lsp;
 pub mod mcp;
 pub mod skills;
 #[cfg(test)]
@@ -165,6 +166,12 @@ pub enum Event {
     ToolOutput {
         id: String,
         stderr: bool,
+        text: String,
+    },
+    /// Errors or warnings returned for an approved write. The file was saved.
+    Diagnostics {
+        id: String,
+        path: PathBuf,
         text: String,
     },
     /// Live progress for an approved tool. Never appended to conversation history.
