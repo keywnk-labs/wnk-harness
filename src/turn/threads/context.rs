@@ -111,7 +111,8 @@ impl Engine {
         events: Emit<'_>,
     ) -> anyhow::Result<Option<Compacted>> {
         let _writer = self.threads().writer(id)?;
-        let model = self.resolve_model(model)?;
+        let route = if model.is_none() { self.models.load().map_err(anyhow::Error::msg)?.routing } else { None };
+        let model = self.resolve_model(model.or_else(|| route.as_ref().map(|r| r.fast.as_str())))?;
         Ok(self.summarize(id, &model, cancel, events)?.map(|(view, by_model)| Compacted {
             notes: format!("{}\n{}", tree::text(&view[1]), tree::text(&view[2])),
             by_model,
@@ -141,6 +142,11 @@ impl Engine {
         if through < start {
             return Ok(None);
         }
+        let helper = match self.routing() {
+            Some(route) if route.fast != model.key => Some(self.resolve_model(Some(&route.fast))?),
+            _ => None,
+        };
+        let model = helper.as_ref().unwrap_or(model);
         let mut source = previous.as_ref().map(|s| format!("{}\n{}", s.goal, s.text)).unwrap_or_default();
         source.push_str(&evidence(&history[start..=through]));
         // A conservative character cap also accommodates CJK tokenization.

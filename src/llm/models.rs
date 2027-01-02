@@ -42,6 +42,11 @@ pub const TEMPLATE: &str = r#"# OpenAI-compatible providers and models for wnk-h
 
 # default_model = "vllm/Qwen/Qwen3-Coder-30B-A3B-Instruct"
 
+# [routing]
+# fast = "vllm/fast-model"
+# slow = "vllm/full-model"
+# fast_max_chars = 0
+
 # [providers.vllm]
 # protocol = "chat_completions"  # or "anthropic", "responses"
 # prompt_caching = true  # optional for Anthropic only
@@ -63,6 +68,31 @@ pub const TEMPLATE: &str = r#"# OpenAI-compatible providers and models for wnk-h
 # extra_body = { temperature = 0.2, chat_template_kwargs = { enable_thinking = true } }
 "#;
 
+/// Optional routing policy for a new turn. Explicit choices pin the whole turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Routing {
+    pub fast: String,
+    pub slow: String,
+    /// Allow the fast model for short, fresh text prompts. Zero disables this.
+    #[serde(default)]
+    pub fast_max_chars: usize,
+}
+
+impl Routing {
+    pub(crate) fn select(&self, request: &crate::Request) -> &str {
+        let effort = request.effort.as_deref().unwrap_or("").trim();
+        let short = self.fast_max_chars > 0
+            && request.resume.is_none()
+            && request.prompt.chars().count() <= self.fast_max_chars;
+        if request.images.is_empty() && (matches!(effort, "low" | "minimal") || (effort.is_empty() && short)) {
+            &self.fast
+        } else {
+            &self.slow
+        }
+    }
+}
+
 /// All providers and models configured in `models.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -71,6 +101,8 @@ pub struct ModelsBook {
     /// An empty value selects the first model of the first provider.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub default_model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub routing: Option<Routing>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub providers: BTreeMap<String, ProviderSpec>,
 }
@@ -286,6 +318,13 @@ impl ModelsBook {
                 }
             }
         }
+        if let Some(routing) = &self.routing {
+            for name in [&routing.fast, &routing.slow] {
+                if name.trim().is_empty() || self.find_spec(Some(name)).is_none() {
+                    bail!("Unknown routing model: {name}");
+                }
+            }
+        }
         let default = &self.default_model;
         if !default.is_empty() && self.find_spec(Some(default)).is_none() {
             bail!(trf!(
@@ -332,6 +371,7 @@ impl ModelsBook {
         let wanted = wanted.map(str::trim).filter(|s| !s.is_empty());
         let target = match wanted {
             Some(explicit) => explicit,
+            None if self.routing.is_some() => &self.routing.as_ref()?.slow,
             None if !self.default_model.is_empty() => self.default_model.as_str(),
             None => {
                 let (provider_id, provider) = self.providers.iter().next()?;

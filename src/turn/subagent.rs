@@ -82,7 +82,10 @@ impl AgentTool for Subagent<'_> {
             prompt: task.into(),
             workspace: Some(ctx.workspace.into()),
             project_rules: true,
-            model: self.model.map(str::to_owned),
+            model: match self.engine.routing(){
+                Some(route)=>Some(if edit{route.slow.clone()}else{route.fast.clone()}),
+                None=>self.model.map(str::to_owned),
+            },
             effort: self.effort.map(str::to_owned),
             persona: "Work only on the delegated task within this project. Return a brief report with evidence, changed files and remaining issues.".into(),
             ..Default::default()

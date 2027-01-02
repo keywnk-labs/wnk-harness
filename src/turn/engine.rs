@@ -19,6 +19,8 @@ use crate::{Event, Request, Sink};
 pub struct Engine {
     pub(crate) models: ModelsStore,
     catalog: Arc<Catalog>,
+    // Pin one configuration across a turn, its children and its summaries.
+    turn_models: Option<Arc<models::ModelsBook>>,
     threads: ThreadStore,
     pub(super) tools: Arc<Vec<Box<dyn AgentTool>>>,
     native: bool,
@@ -45,6 +47,7 @@ impl Engine {
         Self {
             models,
             catalog: Default::default(),
+            turn_models: None,
             threads,
             tools: Arc::new(core_tools(Arc::new(StdShell))),
             transport: Arc::new(HttpTransport),
@@ -255,7 +258,7 @@ impl Engine {
     pub fn start_with(&self, request: Request, more: Vec<Box<dyn AgentTool>>, events: Sink) -> TurnHandle {
         let shared = Arc::new(Shared::new());
         let turn_shared = shared.clone();
-        let engine = self.clone();
+        let mut engine = self.clone();
         std::thread::spawn(move || {
             let id = request.resume.clone().unwrap_or_else(super::threads::new_thread_id);
             // A custom transport or a delegated turn can still produce a delta after stop.
@@ -267,6 +270,22 @@ impl Engine {
                 }
             }));
             let mut emit = |event| crate::util::lock(&sink)(event);
+            let mut request = request;
+            let mut book = match engine.models.load() {
+                Ok(book) => book,
+                Err(error) => {
+                    turn_shared.close();
+                    emit(Event::Failed(error));
+                    return;
+                }
+            };
+            if request.model.as_deref().is_some_and(|name| !name.trim().is_empty()) {
+                // An explicit model keeps delegated work on the same provider.
+                book.routing = None;
+            } else if let Some(route) = &book.routing {
+                request.model = Some(route.select(&request).to_owned());
+            }
+            engine.turn_models = Some(Arc::new(book));
             let subagent = super::subagent::Subagent {
                 engine: &engine,
                 parent: &id,
@@ -296,6 +315,10 @@ impl Engine {
         TurnHandle(shared)
     }
 
+    pub(super) fn routing(&self) -> Option<&models::Routing> {
+        self.turn_models.as_deref()?.routing.as_ref()
+    }
+
     /// How many tokens a conversation with `model` (`None`: the default one) can hold.
     pub fn context_window(&self, model: Option<&str>) -> Option<u64> {
         self.discovered(model, false).ok()?.find_spec(model)?.2.context_window
@@ -315,7 +338,10 @@ impl Engine {
     /// `models.toml` with what the providers said of their deployments laid over it. `fetch`: the
     /// provider of `wanted` is asked first if its answer is old or it gave none. Blocking then.
     pub fn discovered(&self, wanted: Option<&str>, fetch: bool) -> Result<models::ModelsBook, String> {
-        let mut book = self.models.load()?;
+        let mut book = match &self.turn_models {
+            Some(book) => book.as_ref().clone(),
+            None => self.models.load()?,
+        };
         let selected = book.find_spec(wanted).map(|(name, _, _)| name.to_owned());
         for (name, provider) in &mut book.providers {
             let endpoint = provider.endpoint(&|key| std::env::var(key).ok());
@@ -840,6 +866,52 @@ pub(crate) mod tests {
         assert!(requests[3]["messages"].to_string().contains("child read result"));
         assert!(requests[4]["messages"].to_string().contains("Child report"));
         assert!(!requests[4]["messages"].to_string().contains("child read result"));
+    }
+
+    #[test]
+    fn automatic_routing_keeps_one_model_per_turn_and_honors_explicit_overrides() {
+        let done = || answer(json!({"content":"done"}), "stop");
+        let (engine, server, mut request) = scripted(vec![
+            tool("subagent", json!({"task":"inspect"})),
+            done(),
+            done(),
+            done(),
+            done(),
+            tool("subagent", json!({"task":"inspect"})),
+            done(),
+            done(),
+        ]);
+        request.project_rules = true;
+        let config = r#"
+[routing]
+fast="v/quick"
+slow="v/full"
+fast_max_chars=3
+[providers.v]
+base_url="http://localhost/v1"
+[[providers.v.models]]
+id="full"
+[[providers.v.models]]
+id="quick"
+"#;
+        assert!(crate::llm::models::ModelsBook::read(&config.replace("v/full", "v/missing")).is_err());
+        std::fs::write(engine.models_store().path(), config).unwrap();
+        request.prompt = "longer task".into();
+        let events = run(&engine, request.clone(), true);
+        assert!(
+            events.iter().any(
+                |event| matches!(event,Event::Usage(u) if u.kind==crate::UsageKind::Subagent && u.model=="v/quick")
+            )
+        );
+        request.prompt = "短".into();
+        run(&engine, request.clone(), true);
+        request.effort = Some("high".into());
+        run(&engine, request.clone(), true);
+        request.model = Some("v/full".into());
+        run(&engine, request, true);
+        let requests = server.requests.lock().unwrap();
+        let models = requests.iter().map(|r| r["model"].as_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(models, ["full", "quick", "full", "quick", "full", "full", "full", "full"]);
     }
 
     #[test]
