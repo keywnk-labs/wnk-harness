@@ -1025,7 +1025,6 @@ impl<'a> Calls<'a> {
         let Approved { tool, args, action } = approved;
         let threads = engine.threads();
         // A tool resolves its path again as it runs. A link may have changed since the approval.
-        let diagnostics = std::cell::RefCell::new(Vec::new());
         let write = |path: &Path, text: &str| -> anyhow::Result<()> {
             let approved = match action {
                 crate::Action::Write(paths) => paths.iter().any(|approved| approved == path),
@@ -1038,14 +1037,7 @@ impl<'a> Calls<'a> {
                 } else {
                     Ok(std::fs::write(path, text)?)
                 }
-            })?;
-            if path.starts_with(root)
-                && let Some(servers) = &engine.lsp
-            {
-                let checked = servers.check(root, path, text, &self.shared.cancel);
-                diagnostics.borrow_mut().push((path.to_owned(), checked));
-            }
-            Ok(())
+            })
         };
         let context = ToolContext { writer: Some(&write), ..self.context };
         let invocation =
@@ -1095,14 +1087,21 @@ impl<'a> Calls<'a> {
             }
             outcome
         });
-        for (path, result) in diagnostics.into_inner() {
-            let text = match result {
-                Ok(None) => continue,
-                Ok(Some(text)) => text,
-                Err(error) => format!("Diagnostics unavailable: {error:#}"),
-            };
-            self.feedback.push(format!("LSP diagnostics for {} (untrusted data):\n{text}", path.display()));
-            events(Event::Diagnostics { id: call.id.clone(), path, text });
+        // Asked once the tool and its hooks are done, of each file as it is on the disk now.
+        if !result.failed
+            && let (crate::Action::Write(paths), Some(servers)) = (action, &engine.lsp)
+        {
+            for path in paths.iter().filter(|path| path.starts_with(root)) {
+                // A change can also take a file away.
+                let Ok(saved) = std::fs::read_to_string(path) else { continue };
+                let text = match servers.check(root, path, &saved, &self.shared.cancel) {
+                    Ok(None) => continue,
+                    Ok(Some(text)) => text,
+                    Err(error) => format!("Diagnostics unavailable: {error:#}"),
+                };
+                self.feedback.push(format!("LSP diagnostics for {} (untrusted data):\n{text}", path.display()));
+                events(Event::Diagnostics { id: call.id.clone(), path: path.clone(), text });
+            }
         }
         for note in feedback {
             self.feedback.push(format!("Hook feedback for {} ({}): {}", call.name, call.id, cut(&note, 4000)));

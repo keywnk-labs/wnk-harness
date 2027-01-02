@@ -593,7 +593,7 @@ extensions = ["rs"]
 timeout_ms = 30000
 ```
 
-After a native project write, the first server matching the extension receives
+After a native project write and its hooks, the first server matching the extension receives
 the saved document over stdio. The server starts with the first such write and stays
 for the CLI session, so it indexes the project once. The harness opens the document,
 accepts push or pull diagnostics for it and closes it again. Up to 20 warnings and errors
