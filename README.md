@@ -594,10 +594,12 @@ timeout_ms = 30000
 ```
 
 After a native project write, the first server matching the extension receives
-the saved document over stdio. It runs a fresh session for that change. The harness
-accepts push or pull diagnostics for the changed file. Up to 20 warnings and errors
+the saved document over stdio. The server starts with the first such write and stays
+for the CLI session, so it indexes the project once. The harness opens the document,
+accepts push or pull diagnostics for it and closes it again. Up to 20 warnings and errors
 go to the CLI, `Event::Diagnostics` and the next model step. A timeout or server
-failure leaves the save intact. A server may still be indexing or may require a
+failure leaves the save intact. A server that timed out goes on indexing for the next
+write, and one that failed starts again with it. A server may still be indexing or may require a
 separate build. No diagnostics does not certify a clean build.
 Language servers run with your account and may launch project build scripts.
 

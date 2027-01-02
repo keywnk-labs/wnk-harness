@@ -57,6 +57,7 @@ mod trust;
 
 const MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 pub use client::{Connection, Tool, close, connect, prepare};
+pub(crate) use client::{stopped, worker};
 
 pub use config::{Config, Server};
 pub use trust::{Authorized, Launch, Pending, Target, Trust};

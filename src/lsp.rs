@@ -1,7 +1,11 @@
-//! One bounded stdio diagnostics session per approved file change.
-//! Only an explicitly configured, trusted language server can run.
+//! Diagnostics for approved file changes, from trusted stdio language servers.
+//! Only an explicitly configured server can run. It starts with the first change it is
+//! asked about and stays until the host lets go of [`Servers`], so a project is indexed
+//! once. Each change opens its document, waits for the diagnostics and closes it again:
+//! between changes the server reads every file from the disk, as a command that changes
+//! one writes it.
 use crate::{Cancel, util::cut};
-use anyhow::{Context, bail, ensure};
+use anyhow::{Context, ensure};
 use async_lsp::{
     MainLoop, ServerSocket,
     lsp_types::{self as lsp, Url, notification as notify, request as req},
@@ -9,16 +13,27 @@ use async_lsp::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::{HashMap, hash_map::Entry};
 use std::ops::ControlFlow;
-use std::{path::Path, process::Stdio, time::Duration};
-use tokio::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::{process::Stdio, sync::Arc, time::Duration};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::sync::{Mutex, mpsc};
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
+
+pub struct Servers {
+    servers: Vec<Server>,
+    /// The servers that run, each by its place in `servers` and its project. The lock is
+    /// held for a whole check: one change is looked at at a time.
+    sessions: Mutex<HashMap<(usize, PathBuf), Session>>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Servers {
+struct Config {
     servers: Vec<Server>,
 }
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Server {
@@ -27,60 +42,83 @@ struct Server {
     args: Vec<String>,
     extensions: Vec<String>,
     language_id: String,
-    timeout_ms: Option<u64>,
+    /// How long one change waits: for the server to start, the first time, and for what it finds.
+    #[serde(default = "default_timeout")]
+    timeout_ms: u64,
+}
+
+fn default_timeout() -> u64 {
+    30_000
 }
 
 impl Servers {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let servers: Self = toml::from_str(&std::fs::read_to_string(path)?)?;
-        for server in &servers.servers {
+        let Config { servers } = toml::from_str(&std::fs::read_to_string(path)?)?;
+        for server in &servers {
             ensure!(
                 !server.command.is_empty() && !server.language_id.is_empty() && !server.extensions.is_empty(),
                 "Expected a command, language_id and extensions"
             );
-            ensure!((1..=120000).contains(&server.timeout_ms.unwrap_or(30000)), "timeout_ms must be 1 to 120000");
+            ensure!((1..=120_000).contains(&server.timeout_ms), "timeout_ms must be 1 to 120000");
         }
-        Ok(servers)
+        Ok(Self { servers, sessions: Mutex::default() })
     }
 
+    /// What the server for `path` says of `text`, which was just saved there. `None`: no server
+    /// is for such a file, or it found nothing. Blocking: the servers run on the worker thread.
     pub(crate) fn check(
-        &self,
+        self: &Arc<Self>,
         root: &Path,
         path: &Path,
         text: &str,
         cancel: &Cancel,
     ) -> anyhow::Result<Option<String>> {
         let Some(ext) = path.extension().and_then(|s| s.to_str()) else { return Ok(None) };
-        let Some(server) = self.servers.iter().find(|s| s.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
+        let Some(index) = self.servers.iter().position(|s| s.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
         else {
             return Ok(None);
         };
-        ensure!(path.starts_with(root) && !cancel.is_cancelled(), "LSP request stopped");
         ensure!(text.len() <= 8 * 1024 * 1024, "File too large for diagnostics");
-        let root_uri = Url::from_directory_path(root).map_err(|_| anyhow::anyhow!("Invalid workspace URI"))?;
         let uri = Url::from_file_path(path).map_err(|_| anyhow::anyhow!("Invalid document URI"))?;
-        let timeout = Duration::from_millis(server.timeout_ms.unwrap_or(30000));
-        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
-        runtime.block_on(async {
-            let mut cmd=tokio::process::Command::new(&server.command);
-            #[cfg(windows)] cmd.creation_flags(0x08000000);
-            let mut child=cmd.args(&server.args).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-                .kill_on_drop(true).spawn().context("Cannot start language server")?;
-            let (tx,rx)=tokio::sync::oneshot::channel();
-            cancel.on_cancel(move||{let _=tx.send(());});
-            let read=child.stdout.take().context("No stdout")?;
-            let write=child.stdin.take().context("No stdin")?;
-            let request=server.request(read,write,root_uri,uri,text);
-            let result=tokio::select!{
-                _=rx=>Err(anyhow::anyhow!("LSP cancelled")),
-                response=tokio::time::timeout(timeout,request)=>response.context("LSP diagnostics timed out").and_then(|r|r),
+        let (servers, root, text, cancel) = (self.clone(), root.to_owned(), text.to_owned(), cancel.clone());
+        let (done, result) = std::sync::mpsc::channel();
+        crate::mcp::worker()?.spawn(async move {
+            let _ = done.send(servers.diagnose(index, root, &uri, &text, &cancel).await);
+        });
+        result.recv().context("The language server check ended without a result")?
+    }
+
+    async fn diagnose(
+        &self,
+        index: usize,
+        root: PathBuf,
+        uri: &Url,
+        text: &str,
+        cancel: &Cancel,
+    ) -> anyhow::Result<Option<String>> {
+        let server = &self.servers[index];
+        let mut sessions = self.sessions.lock().await;
+        let key = (index, root);
+        let found = {
+            let check = async {
+                let session = match sessions.entry(key.clone()) {
+                    Entry::Occupied(running) => running.into_mut(),
+                    Entry::Vacant(free) => free.insert(Session::launch(server, &key.1).await?),
+                };
+                session.check(&server.language_id, uri, text).await
             };
-            if result.is_ok(){
-                let _=tokio::time::timeout(Duration::from_millis(400),child.wait()).await;
+            tokio::select! {
+                _ = crate::mcp::stopped(cancel) => anyhow::bail!("LSP cancelled"),
+                found = tokio::time::timeout(Duration::from_millis(server.timeout_ms), check) => found,
             }
-            let _=child.kill().await;
-            result
-        })
+        };
+        // A server that only takes long stays, and goes on indexing for the next change. One
+        // that failed is ended here, and the next change starts it again.
+        let found = found.context("LSP diagnostics timed out")?;
+        if found.is_err() {
+            sessions.remove(&key);
+        }
+        found
     }
 }
 
@@ -90,20 +128,72 @@ enum Update {
     Indexing(bool),
 }
 
-impl Server {
-    async fn request(
-        &self,
-        input: impl tokio::io::AsyncRead + Unpin,
-        output: impl tokio::io::AsyncWrite + Unpin,
+/// How a server gives its diagnostics.
+enum Diagnostics {
+    /// It sends them when it has them.
+    Pushed,
+    /// It is asked, with the name it gave for what it offers.
+    Pulled { identifier: Option<String> },
+}
+
+/// Told to the task that carries the messages of a server, to end it with the session.
+struct Ended;
+
+/// A language server that runs, and what was learned of it when it started.
+struct Session {
+    socket: ServerSocket,
+    updates: mpsc::UnboundedReceiver<Update>,
+    /// Killed when it is dropped. `None`: a test speaks to the server in memory.
+    _child: Option<tokio::process::Child>,
+    diagnostics: Diagnostics,
+    /// Whether the server is told of a save, and then whether with the text.
+    save: Option<bool>,
+    indexing: bool,
+    /// How many documents were opened. It is the version of the one that is open.
+    opened: i32,
+    /// A check that was given up left this document open.
+    open: Option<Url>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // The task would else find that nobody speaks to it any more, which it takes for a fault.
+        let _ = self.socket.emit(Ended);
+    }
+}
+
+impl Session {
+    async fn launch(server: &Server, root: &Path) -> anyhow::Result<Self> {
+        let mut command = tokio::process::Command::new(&server.command);
+        #[cfg(windows)]
+        command.creation_flags(0x08000000);
+        let mut child = command
+            .args(&server.args)
+            .current_dir(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .context("Cannot start language server")?;
+        let read = child.stdout.take().context("No stdout")?;
+        let write = child.stdin.take().context("No stdin")?;
+        let root = Url::from_directory_path(root).map_err(|_| anyhow::anyhow!("Invalid workspace URI"))?;
+        let mut session = Self::start(read, write, root).await?;
+        session._child = Some(child);
+        Ok(session)
+    }
+
+    async fn start(
+        input: impl AsyncRead + Send + Unpin + 'static,
+        output: impl AsyncWrite + Send + Unpin + 'static,
         root: Url,
-        uri: Url,
-        text: &str,
-    ) -> anyhow::Result<Option<String>> {
+    ) -> anyhow::Result<Self> {
         let folders = vec![lsp::WorkspaceFolder { uri: root.clone(), name: "workspace".into() }];
-        let (tx, mut updates) = mpsc::unbounded_channel();
-        let (driver, socket) = MainLoop::new_client(|_| {
+        let (tx, updates) = mpsc::unbounded_channel();
+        let workspace = folders.clone();
+        let (driver, socket) = MainLoop::new_client(move |_| {
             let mut router = Router::new(tx);
-            let workspace = folders.clone();
             router
                 .notification::<notify::PublishDiagnostics>(|tx, params| {
                     let _ = tx.send(Update::Report(params));
@@ -119,6 +209,7 @@ impl Server {
                 .request::<req::WorkspaceFoldersRequest, _>(move |_, _| std::future::ready(Ok(Some(workspace.clone()))))
                 .request::<req::WorkDoneProgressCreate, _>(|_, _| async { Ok(()) })
                 .request::<req::RegisterCapability, _>(|_, _| async { Ok(()) })
+                .event::<Ended>(|_, _| ControlFlow::Break(Ok(())))
                 .unhandled_notification(|tx, n| {
                     if n.method == "experimental/serverStatus"
                         && let Some(ready) = n.params["quiescent"].as_bool()
@@ -129,109 +220,122 @@ impl Server {
                 });
             router
         });
-        let driver = driver.run_buffered(input.compat(), output.compat_write());
-        tokio::pin!(driver);
+        // It runs between the checks too: a server that nobody reads from stops indexing.
+        tokio::spawn(async move {
+            let _ = driver.run_buffered(input.compat(), output.compat_write()).await;
+        });
         let params = serde_json::from_value(json!({
             "processId":std::process::id(),"rootUri":root,"workspaceFolders":folders,
             "capabilities":{"experimental":{"serverStatusNotification":true},
                 "textDocument":{"publishDiagnostics":{"versionSupport":true},"diagnostic":{}},
                 "workspace":{"configuration":true,"diagnostics":{"refreshSupport":true}}}
         }))?;
-        let query = async {
-            let caps = socket.request::<req::Initialize>(params).await?.capabilities;
-            socket.notify::<notify::Initialized>(lsp::InitializedParams {})?;
-            socket.notify::<notify::DidOpenTextDocument>(lsp::DidOpenTextDocumentParams {
-                text_document: lsp::TextDocumentItem::new(uri.clone(), self.language_id.clone(), 1, text.into()),
-            })?;
-            if let Some(lsp::TextDocumentSyncCapability::Options(opts)) = caps.text_document_sync
-                && let Some(save) = opts.save
-                && !matches!(save, lsp::TextDocumentSyncSaveOptions::Supported(false))
-            {
-                let include =
-                    matches!(save,lsp::TextDocumentSyncSaveOptions::SaveOptions(opts) if opts.include_text==Some(true));
-                socket.notify::<notify::DidSaveTextDocument>(lsp::DidSaveTextDocumentParams {
-                    text_document: lsp::TextDocumentIdentifier::new(uri.clone()),
-                    text: include.then(|| text.to_owned()),
-                })?;
-            }
-            let provider = caps.diagnostic_provider.map(|p| match p {
-                lsp::DiagnosticServerCapabilities::Options(options) => options.identifier,
-                lsp::DiagnosticServerCapabilities::RegistrationOptions(options) => {
-                    options.diagnostic_options.identifier
-                }
-            });
-            collect(&socket, &mut updates, &uri, provider).await
+        let caps = socket.request::<req::Initialize>(params).await?.capabilities;
+        socket.notify::<notify::Initialized>(lsp::InitializedParams {})?;
+        let save = match caps.text_document_sync {
+            Some(lsp::TextDocumentSyncCapability::Options(options)) => match options.save {
+                None | Some(lsp::TextDocumentSyncSaveOptions::Supported(false)) => None,
+                Some(lsp::TextDocumentSyncSaveOptions::Supported(true)) => Some(false),
+                Some(lsp::TextDocumentSyncSaveOptions::SaveOptions(save)) => Some(save.include_text == Some(true)),
+            },
+            _ => None,
         };
-        let result = tokio::select! {
-            result=query=>result,
-            end=&mut driver=>{end?;bail!("Language server closed before returning diagnostics")}
-        };
-        if result.is_ok() {
-            let shutdown = async {
-                socket.request::<req::Shutdown>(()).await?;
-                socket.notify::<notify::Exit>(())?;
-                std::future::pending::<async_lsp::Result<()>>().await
-            };
-            tokio::select! {
-                _=&mut driver=>{},
-                _=shutdown=>{},
-                _=tokio::time::sleep(Duration::from_millis(400))=>{},
+        let diagnostics = match caps.diagnostic_provider {
+            None => Diagnostics::Pushed,
+            Some(lsp::DiagnosticServerCapabilities::Options(options)) => {
+                Diagnostics::Pulled { identifier: options.identifier }
             }
-        }
-        result
+            Some(lsp::DiagnosticServerCapabilities::RegistrationOptions(options)) => {
+                Diagnostics::Pulled { identifier: options.diagnostic_options.identifier }
+            }
+        };
+        Ok(Self { socket, updates, _child: None, diagnostics, save, indexing: false, opened: 0, open: None })
     }
-}
 
-/// Some servers give an empty reply during startup, followed by a refresh
-/// when indexing completes. Keep listening until that point or the deadline.
-async fn collect(
-    socket: &ServerSocket,
-    updates: &mut mpsc::UnboundedReceiver<Update>,
-    uri: &Url,
-    provider: Option<Option<String>>,
-) -> anyhow::Result<Option<String>> {
-    let mut indexing = false;
-    let mut query = provider.is_some();
-    let mut empty = false;
-    loop {
-        if query && !indexing {
-            query = false;
-            let params = lsp::DocumentDiagnosticParams {
-                text_document: lsp::TextDocumentIdentifier::new(uri.clone()),
-                identifier: provider.clone().flatten(),
-                previous_result_id: None,
-                work_done_progress_params: Default::default(),
-                partial_result_params: Default::default(),
-            };
-            let report = socket.request::<req::DocumentDiagnosticRequest>(params).await?;
-            if let lsp::DocumentDiagnosticReportResult::Report(lsp::DocumentDiagnosticReport::Full(report)) = report {
-                if let Some(text) = format_items(&report.full_document_diagnostic_report.items) {
-                    return Ok(Some(text));
-                }
-                empty = true;
+    /// Open `uri` with `text`, take what the server says of it, and close it.
+    async fn check(&mut self, language_id: &str, uri: &Url, text: &str) -> anyhow::Result<Option<String>> {
+        self.close()?;
+        // What came since the last check is of documents that are closed.
+        while let Ok(update) = self.updates.try_recv() {
+            if let Update::Indexing(active) = update {
+                self.indexing = active;
             }
         }
-        let update = if empty && !indexing {
-            match tokio::time::timeout(Duration::from_millis(1500), updates.recv()).await {
-                Ok(update) => update,
-                Err(_) => return Ok(None),
-            }
-        } else {
-            updates.recv().await
-        };
-        match update.context("Language server disconnected")? {
-            Update::Refresh => query = provider.is_some(),
-            Update::Indexing(active) => {
-                indexing = active;
-                query = !active && provider.is_some();
-            }
-            Update::Report(params) if params.uri == *uri && params.version.is_none_or(|n| n == 1) => {
-                if let Some(text) = format_items(&params.diagnostics) {
-                    return Ok(Some(text));
+        self.opened += 1;
+        self.socket.notify::<notify::DidOpenTextDocument>(lsp::DidOpenTextDocumentParams {
+            text_document: lsp::TextDocumentItem::new(uri.clone(), language_id.into(), self.opened, text.into()),
+        })?;
+        self.open = Some(uri.clone());
+        if let Some(include_text) = self.save {
+            self.socket.notify::<notify::DidSaveTextDocument>(lsp::DidSaveTextDocumentParams {
+                text_document: lsp::TextDocumentIdentifier::new(uri.clone()),
+                text: include_text.then(|| text.to_owned()),
+            })?;
+        }
+        let found = self.collect(uri).await?;
+        self.close()?;
+        Ok(found)
+    }
+
+    fn close(&mut self) -> anyhow::Result<()> {
+        if let Some(uri) = self.open.take() {
+            self.socket.notify::<notify::DidCloseTextDocument>(lsp::DidCloseTextDocumentParams {
+                text_document: lsp::TextDocumentIdentifier::new(uri),
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Some servers give an empty reply during startup, followed by a refresh
+    /// when indexing completes. Keep listening until that point or the deadline.
+    async fn collect(&mut self, uri: &Url) -> anyhow::Result<Option<String>> {
+        let pulled = matches!(self.diagnostics, Diagnostics::Pulled { .. });
+        let mut query = pulled;
+        let mut empty = false;
+        loop {
+            if query
+                && !self.indexing
+                && let Diagnostics::Pulled { identifier } = &self.diagnostics
+            {
+                query = false;
+                let params = lsp::DocumentDiagnosticParams {
+                    text_document: lsp::TextDocumentIdentifier::new(uri.clone()),
+                    identifier: identifier.clone(),
+                    previous_result_id: None,
+                    work_done_progress_params: Default::default(),
+                    partial_result_params: Default::default(),
+                };
+                let report = self.socket.request::<req::DocumentDiagnosticRequest>(params).await?;
+                if let lsp::DocumentDiagnosticReportResult::Report(lsp::DocumentDiagnosticReport::Full(report)) = report
+                {
+                    if let Some(text) = format_items(&report.full_document_diagnostic_report.items) {
+                        return Ok(Some(text));
+                    }
+                    empty = true;
                 }
-                empty = true;
             }
-            _ => {}
+            let update = if empty && !self.indexing {
+                match tokio::time::timeout(Duration::from_millis(1500), self.updates.recv()).await {
+                    Ok(update) => update,
+                    Err(_) => return Ok(None),
+                }
+            } else {
+                self.updates.recv().await
+            };
+            match update.context("Language server disconnected")? {
+                Update::Refresh => query = pulled,
+                Update::Indexing(active) => {
+                    self.indexing = active;
+                    query = !active && pulled;
+                }
+                Update::Report(params) if params.uri == *uri && params.version.is_none_or(|n| n == self.opened) => {
+                    if let Some(text) = format_items(&params.diagnostics) {
+                        return Ok(Some(text));
+                    }
+                    empty = true;
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -261,8 +365,10 @@ fn format_items(items: &[lsp::Diagnostic]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     #[tokio::test]
-    async fn push_ignores_stale_versions_and_pull_reads_the_requested_document() {
+    async fn one_server_answers_each_change_and_a_late_report_of_an_earlier_one_is_passed_over() {
         for pull in [false, true] {
             let uri = Url::parse("file:///project/main.rs").unwrap();
             let root = Url::parse("file:///project/").unwrap();
@@ -270,24 +376,31 @@ mod tests {
                 lsp::Range::new(lsp::Position::new(2, 4), lsp::Position::new(2, 5)),
                 "wrong type".into(),
             );
+            let started = Arc::new(AtomicUsize::new(0));
+            let (initialized, closed) = (started.clone(), Arc::new(AtomicUsize::new(0)));
+            let closes = closed.clone();
             let (server, _) = MainLoop::new_server(|client| {
                 let mut router = Router::new((client, diagnostic));
                 router
-                    .request::<req::Initialize, _>(move |_, _| async move {
-                        let mut result = lsp::InitializeResult::default();
-                        if pull {
-                            result.capabilities.diagnostic_provider =
-                                Some(lsp::DiagnosticServerCapabilities::Options(Default::default()))
+                    .request::<req::Initialize, _>(move |_, _| {
+                        initialized.fetch_add(1, Ordering::SeqCst);
+                        async move {
+                            let mut result = lsp::InitializeResult::default();
+                            if pull {
+                                result.capabilities.diagnostic_provider =
+                                    Some(lsp::DiagnosticServerCapabilities::Options(Default::default()))
+                            }
+                            Ok(result)
                         }
-                        Ok(result)
                     })
                     .notification::<notify::Initialized>(|_, _| ControlFlow::Continue(()))
                     .notification::<notify::DidOpenTextDocument>(move |(client, d), open| {
-                        let uri = open.text_document.uri;
+                        let (uri, now) = (open.text_document.uri, open.text_document.version);
                         assert_eq!(open.text_document.text, "let x");
                         if !pull {
-                            for version in [0, 1] {
-                                let items = if version == 0 { vec![] } else { vec![d.clone()] };
+                            // The report of the document before this one comes late, and says nothing is wrong.
+                            for version in [now - 1, now] {
+                                let items = if version == now { vec![d.clone()] } else { vec![] };
                                 client
                                     .notify::<notify::PublishDiagnostics>(lsp::PublishDiagnosticsParams::new(
                                         uri.clone(),
@@ -297,6 +410,10 @@ mod tests {
                                     .unwrap();
                             }
                         }
+                        ControlFlow::Continue(())
+                    })
+                    .notification::<notify::DidCloseTextDocument>(move |_, _| {
+                        closes.fetch_add(1, Ordering::SeqCst);
                         ControlFlow::Continue(())
                     })
                     .request::<req::DocumentDiagnosticRequest, _>(|(_, d), _| {
@@ -311,28 +428,28 @@ mod tests {
                             })
                             .into())
                         }
-                    })
-                    .request::<req::Shutdown, _>(|_, _| async { Ok(()) })
-                    .notification::<notify::Exit>(|_, _| ControlFlow::Break(Ok(())));
+                    });
                 router
             });
             let (a, b) = tokio::io::duplex(16384);
             let (rx, tx) = tokio::io::split(a);
             let (r, w) = tokio::io::split(b);
             let server = tokio::spawn(server.run_buffered(rx.compat(), tx.compat_write()));
-            let config = Server {
-                command: String::new(),
-                args: vec![],
-                extensions: vec![],
-                language_id: "rust".into(),
-                timeout_ms: None,
-            };
-            let answer = tokio::time::timeout(Duration::from_secs(3), config.request(r, w, root, uri, "let x"))
-                .await
-                .unwrap()
-                .unwrap();
-            assert_eq!(answer.as_deref(), Some("3:5 error wrong type"));
-            server.await.unwrap().unwrap();
+            let mut session = Session::start(r, w, root).await.unwrap();
+            for change in 1..=2 {
+                let answer =
+                    tokio::time::timeout(Duration::from_secs(3), session.check("rust", &uri, "let x")).await.unwrap();
+                assert_eq!(answer.unwrap().as_deref(), Some("3:5 error wrong type"));
+                assert_eq!(session.opened, change);
+            }
+            // A check that was given up left its document open: the next one closes it first.
+            session.open = Some(uri.clone());
+            session.check("rust", &uri, "let x").await.unwrap();
+            // The server read that close before the open it answered, after the closes of the two checks.
+            assert!(closed.load(Ordering::SeqCst) >= 3);
+            drop(session);
+            let _ = server.await;
+            assert_eq!(started.load(Ordering::SeqCst), 1);
         }
     }
 
@@ -346,16 +463,20 @@ mod tests {
         let path = dir.join("src/main.rs");
         let text = "fn main() { let x = ; }";
         std::fs::write(&path, text).unwrap();
-        let servers = Servers {
+        let servers = Arc::new(Servers {
             servers: vec![Server {
                 command: std::env::var("WNK_TEST_RUST_ANALYZER").unwrap(),
                 args: vec![],
                 language_id: "rust".into(),
                 extensions: vec!["rs".into()],
-                timeout_ms: Some(60000),
+                timeout_ms: 60000,
             }],
-        };
-        let diagnostics = servers.check(dir, &path, text, &Cancel::new()).unwrap().unwrap();
-        assert!(diagnostics.contains("error"), "{diagnostics}");
+            sessions: Mutex::default(),
+        });
+        // The second change is answered by the server that the first one started.
+        for _ in 0..2 {
+            let diagnostics = servers.check(dir, &path, text, &Cancel::new()).unwrap().unwrap();
+            assert!(diagnostics.contains("error"), "{diagnostics}");
+        }
     }
 }
