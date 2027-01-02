@@ -544,6 +544,19 @@ fn safe_prefix_len(text: &str, hold_bytes: usize) -> usize {
     cut
 }
 
+/// An error of Chat Completions. A server gives its status as the number in `code`, or names
+/// the kind of error in `type`.
+fn chat_error(error: &Value, started: bool) -> anyhow::Error {
+    let code = &error["code"];
+    let number = code.as_u64().or_else(|| code.as_str()?.parse().ok()).and_then(|n| u16::try_from(n).ok());
+    let status = number.or(match error["type"].as_str().or(code.as_str()) {
+        Some("rate_limit_error" | "rate_limit_exceeded") => Some(429),
+        Some("server_error") => Some(503),
+        _ => None,
+    });
+    retry::event(error, status, started)
+}
+
 fn malformed() -> &'static str {
     tr!("Invalid event in the model response. The reply is incomplete.", "模型回傳的串流事件損毀，回覆不完整。")
 }
@@ -580,7 +593,7 @@ impl Decoder {
         let complete = match self {
             Self::Chat(chat) => {
                 if said["error"].is_object() {
-                    return Err(retry::event(said, false).context(url.to_string()));
+                    return Err(chat_error(&said["error"], false).context(url.to_string()));
                 }
                 let Some(choice) = said["choices"].get(0).filter(|choice| choice["message"].is_object()) else {
                     bail!("{url}: the server answered with nothing that can be read");
@@ -692,7 +705,7 @@ impl Chat {
     fn feed(&mut self, chunk: &Value, out: &mut Vec<StreamDelta>) -> anyhow::Result<()> {
         let malformed = malformed();
         if chunk.get("error").is_some_and(|e| !e.is_null()) {
-            return Err(retry::event(chunk, self.started));
+            return Err(chat_error(&chunk["error"], self.started));
         }
         if let Some(value) = chunk.get("usage").filter(|u| u.is_object()) {
             let tokens = usage(value);
@@ -824,6 +837,52 @@ mod tests {
             });
             assert!(result.is_err());
             assert_eq!(n, 1);
+        }
+    }
+
+    #[test]
+    fn each_protocol_says_which_of_its_errors_may_pass() {
+        let events = |list: &[Value]| list.iter().map(|event| format!("data: {event}\n\n")).collect::<String>();
+        let read = |protocol, body: String| {
+            read_stream(std::io::Cursor::new(body.into_bytes()), 1, &Cancel::default(), "http://x", protocol, |_| {})
+        };
+        let messages = events(&[
+            json!({"type":"message_start","message":{"usage":{}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":"ok"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_stop"}),
+        ]);
+        let responses = events(&[
+            json!({"type":"response.output_text.delta","delta":"ok"}),
+            json!({"type":"response.completed","response":{"usage":{},
+                "output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}}),
+        ]);
+        for (protocol, busy, wrong, answer) in [
+            (
+                Protocol::Anthropic,
+                json!({"type":"error","error":{"type":"overloaded_error","message":"busy"}}),
+                json!({"type":"error","error":{"type":"invalid_request_error","message":"wrong"}}),
+                messages,
+            ),
+            (
+                Protocol::Responses,
+                json!({"type":"error","code":"rate_limit_exceeded","message":"busy"}),
+                json!({"type":"response.failed","response":{"error":{"code":"invalid_prompt","message":"wrong"}}}),
+                responses,
+            ),
+        ] {
+            let mut n = 0;
+            let reply = retry::request(&Cancel::new(), || {
+                n += 1;
+                read(protocol, if n == 1 { events(std::slice::from_ref(&busy)) } else { answer.clone() })
+            });
+            assert_eq!((reply.unwrap().text.as_str(), n), ("ok", 2));
+            let mut n = 0;
+            let refused = retry::request(&Cancel::new(), || {
+                n += 1;
+                read(protocol, events(std::slice::from_ref(&wrong)))
+            });
+            assert_eq!((refused.unwrap_err().to_string().as_str(), n), ("wrong", 1));
         }
     }
 

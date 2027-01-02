@@ -59,7 +59,14 @@ impl Messages {
     pub fn feed(&mut self, v: &Value, out: &mut Vec<StreamDelta>) -> anyhow::Result<bool> {
         let kind = v["type"].as_str().unwrap_or("");
         if kind == "error" || !v["error"].is_null() {
-            return Err(retry::event(v, self.answer.started));
+            let error = &v["error"];
+            // The kinds of error that Messages says may pass.
+            let status = match error["type"].as_str() {
+                Some("rate_limit_error") => Some(429),
+                Some("overloaded_error" | "api_error") => Some(503),
+                _ => None,
+            };
+            return Err(retry::event(error, status, self.answer.started));
         }
         let index = || v["index"].as_u64().context("Missing block index");
         match kind {
@@ -171,11 +178,15 @@ impl Responses {
     /// One event of the stream, or the whole response. `true`: the answer is complete.
     pub fn feed(&mut self, v: &Value, out: &mut Vec<StreamDelta>) -> anyhow::Result<bool> {
         let kind = v["type"].as_str().unwrap_or("");
-        if kind == "error" || !v["error"].is_null() {
-            return Err(retry::event(v, self.answer.started));
+        // An error event has its code and message itself. A response that failed has them in `error`.
+        if kind == "error" {
+            return Err(self.failed(v));
+        }
+        if !v["error"].is_null() {
+            return Err(self.failed(&v["error"]));
         }
         if kind == "response.failed" {
-            return Err(retry::event(&v["response"], self.answer.started));
+            return Err(self.failed(&v["response"]["error"]));
         }
         let index = || v["output_index"].as_u64().context("Missing output_index");
         match kind {
@@ -207,7 +218,7 @@ impl Responses {
             "response.completed" | "response.incomplete" | "" | "response" => {
                 let final_reply = if v["response"].is_object() { &v["response"] } else { v };
                 if final_reply["status"] == "failed" {
-                    return Err(retry::event(final_reply, self.answer.started));
+                    return Err(self.failed(&final_reply["error"]));
                 }
                 self.answer.reply.cut_off = kind == "response.incomplete" || final_reply["status"] == "incomplete";
                 if self.answer.reply.cut_off && final_reply["incomplete_details"]["reason"] != "max_output_tokens" {
@@ -244,6 +255,16 @@ impl Responses {
 
     pub fn finish(self) -> StepResponse {
         self.answer.reply
+    }
+
+    /// The codes of an error that Responses says may pass.
+    fn failed(&self, error: &Value) -> anyhow::Error {
+        let status = match error["code"].as_str() {
+            Some("rate_limit_exceeded") => Some(429),
+            Some("server_error") => Some(503),
+            _ => None,
+        };
+        retry::event(error, status, self.answer.started)
     }
 
     fn item(&mut self, item: &Value, args: Option<String>, full: &mut String) -> anyhow::Result<()> {

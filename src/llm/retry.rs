@@ -25,23 +25,15 @@ pub(super) fn http(status: u16, message: String, after: Option<&str>) -> anyhow:
     }
 }
 
-pub(super) fn event(event: &Value, started: bool) -> anyhow::Error {
-    let err = &event["error"];
-    let message =
-        err["message"].as_str().or_else(|| event["message"].as_str()).unwrap_or("stream error from server").to_owned();
-    if started {
-        return anyhow::Error::msg(message);
+/// An error that a server sent in place of an answer, or within one. `error` is the object of
+/// the error, and `status` the HTTP status that its protocol says it stands for. Once the answer
+/// has `started`, the request is not sent again whatever the error.
+pub(super) fn event(error: &Value, status: Option<u16>, started: bool) -> anyhow::Error {
+    let message = error["message"].as_str().unwrap_or("stream error from server").to_owned();
+    match status {
+        Some(status) if !started => http(status, message, None),
+        _ => anyhow::Error::msg(message),
     }
-    let status =
-        [&event["status"], &event["status_code"], &err["status"], &err["status_code"], &err["code"], &event["code"]]
-            .iter()
-            .find_map(|v| v.as_u64().and_then(|n| u16::try_from(n).ok()).or_else(|| v.as_str()?.parse().ok()))
-            .unwrap_or_else(|| match err["type"].as_str().or(err["code"].as_str()).or(event["code"].as_str()) {
-                Some("rate_limit_error" | "rate_limit_exceeded") => 429,
-                Some("overloaded_error" | "server_error" | "api_error") => 503,
-                _ => 0,
-            });
-    http(status, message, None)
 }
 
 pub(super) fn request<T>(cancel: &Cancel, send: impl FnMut() -> anyhow::Result<T>) -> anyhow::Result<T> {
