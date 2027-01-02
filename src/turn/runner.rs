@@ -554,12 +554,12 @@ pub(super) fn run_turn(
                 };
                 let asked = Asked { call, key: &key, cut_off: response.cut_off, known, step, ix };
                 let ran = match question {
-                    Some(i) if i == ix => calls.ask(asked, parsed, events).map(Err),
+                    Some(i) if i == ix => calls.ask(asked, parsed, events).map(Prepared::Done),
                     Some(_) => {
                         let name = &call.name;
                         let summary = trf!("Skipped {name}: a question comes first", "略過 {name}：先等待提問的回答");
                         events(Event::ToolCall { id: call.id.clone(), name: name.clone(), summary });
-                        Some(Err(Ran::skipped(threads::BESIDE_QUESTION)))
+                        Some(Prepared::Done(Ran::skipped(threads::BESIDE_QUESTION)))
                     }
                     None => calls.prepare(asked, parsed, events),
                 };
@@ -571,12 +571,12 @@ pub(super) fn run_turn(
                 let call = &group[offset];
                 let asked = Asked { call, key: &key, cut_off: response.cut_off, known, step, ix: start + offset };
                 let Ran { mut outcome, warning, skipped } = match item {
-                    Err(done) => done,
-                    Ok(_) if count > 1 => match results[offset].take() {
+                    Prepared::Done(done) => done,
+                    Prepared::Approved(_) if count > 1 => match results[offset].take() {
                         Some(outcome) => Ran { outcome, warning: None, skipped: false },
                         None => Ran::skipped(threads::SUPERSEDED),
                     },
-                    Ok(approved) => calls.execute(asked, &approved, events),
+                    Prepared::Approved(approved) => calls.execute(asked, &approved, events),
                 };
                 if shared.is_stopped() {
                     return Ok(());
@@ -828,6 +828,14 @@ struct Calls<'a> {
     feedback: Vec<String>,
 }
 
+/// A call of a batch, once it was asked about.
+enum Prepared<'a> {
+    /// It has its result already: it was refused, something took its place, or it could not be read.
+    Done(Ran),
+    /// It may run.
+    Approved(Approved<'a>),
+}
+
 struct Approved<'a> {
     tool: &'a dyn AgentTool,
     args: Value,
@@ -850,18 +858,14 @@ impl<'a> Calls<'a> {
             .max(1)
     }
 
-    fn parallel(
-        &mut self,
-        items: &[(CallKey, Result<Approved<'a>, Ran>)],
-        start: usize,
-    ) -> Vec<Option<tools::ToolOutcome>> {
+    fn parallel(&mut self, items: &[(CallKey, Prepared<'a>)], start: usize) -> Vec<Option<tools::ToolOutcome>> {
         let ToolContext { workspace, temp_dir, cancel, .. } = self.context;
         let shared = self.shared;
         std::thread::scope(|scope| {
             let jobs = items
                 .iter()
                 .map(|(_, item)| {
-                    let approved = item.as_ref().ok()?;
+                    let Prepared::Approved(approved) = item else { return None };
                     Some(scope.spawn(move || {
                         if shared.interrupted() || shared.is_stopped() {
                             return None;
@@ -887,7 +891,7 @@ impl<'a> Calls<'a> {
                 .map(|(index, job)| {
                     let result = job?.join().unwrap_or_else(|_| Some(tools::ToolOutcome::failed("Reader panicked")))?;
                     let (key, approved) = &items[index];
-                    if let Ok(call) = approved {
+                    if let Prepared::Approved(call) = approved {
                         self.record(call, key, start + index, &result);
                     }
                     Some(result)
@@ -923,13 +927,13 @@ impl<'a> Calls<'a> {
         Some(Ran { outcome: tools::ToolOutcome { output, failed: false }, warning: None, skipped: false })
     }
 
-    /// Get the approval before scheduling any work, one question at a time.
+    /// Get the approval before scheduling any work, one question at a time. `None`: the turn was stopped.
     fn prepare(
         &mut self,
         asked: Asked<'_>,
         parsed: serde_json::Result<Value>,
         events: Emit<'_>,
-    ) -> Option<Result<Approved<'a>, Ran>> {
+    ) -> Option<Prepared<'a>> {
         if self.shared.is_stopped() {
             return None;
         }
@@ -949,7 +953,7 @@ impl<'a> Calls<'a> {
             Ok(ready) => ready,
             Err(error) => {
                 events(Event::ToolCall { id: call.id.clone(), name: call.name.clone(), summary: cut(&error, 120) });
-                return Some(Err(Ran::failed(error)));
+                return Some(Prepared::Done(Ran::failed(error)));
             }
         };
         let plan = tool.describe(&args, self.context.workspace);
@@ -1006,12 +1010,13 @@ impl<'a> Calls<'a> {
             return None;
         }
         if let Some(why) = refusal {
-            return Some(Err(Ran { outcome: tools::ToolOutcome::failed(why), warning: None, skipped: superseded }));
+            let refused = Ran { outcome: tools::ToolOutcome::failed(why), warning: None, skipped: superseded };
+            return Some(Prepared::Done(refused));
         }
         if tool.parallel_read() && !matches!(plan.action, crate::Action::Read(_)) {
-            return Some(Err(Ran::failed("Expected a read-only action".into())));
+            return Some(Prepared::Done(Ran::failed("Expected a read-only action".into())));
         }
-        Some(Ok(Approved { tool, args, action: plan.action }))
+        Some(Prepared::Approved(Approved { tool, args, action: plan.action }))
     }
 
     fn execute(&mut self, asked: Asked<'_>, approved: &Approved<'_>, events: Emit<'_>) -> Ran {
