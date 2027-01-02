@@ -125,7 +125,7 @@ fn anthropic(messages: &[Value]) -> anyhow::Result<(Vec<Value>, Vec<Value>)> {
                 blocks.push(json!({"type":"tool_result","tool_use_id":msg["tool_call_id"],"content":msg["content"]}))
             }
             "assistant" => {
-                blocks.extend(msg["_wnk_reasoning"].as_array().into_iter().flatten().cloned());
+                blocks.extend(msg[super::client::REASONING].as_array().into_iter().flatten().cloned());
                 blocks.extend(message_parts(&msg["content"])?);
                 for call in msg["tool_calls"].as_array().into_iter().flatten() {
                     let f = &call["function"];
@@ -162,7 +162,7 @@ fn responses(messages: &[Value]) -> anyhow::Result<Vec<Value>> {
                 input.push(json!({"type":"function_call_output","call_id":msg["tool_call_id"],"output":msg["content"]}))
             }
             Some("assistant") => {
-                input.extend(msg["_wnk_reasoning"].as_array().into_iter().flatten().cloned());
+                input.extend(msg[super::client::REASONING].as_array().into_iter().flatten().cloned());
                 if let Some(text) = msg["content"].as_str().filter(|s| !s.is_empty()) {
                     input.push(json!({"role":"assistant","content":text}));
                 }

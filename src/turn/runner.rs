@@ -465,7 +465,7 @@ pub(super) fn run_turn(
             assistant_msg["reasoning_content"] = Value::String(reasoning);
         }
         if !response.reasoning_items.is_empty() {
-            assistant_msg["_wnk_reasoning"] = Value::Array(std::mem::take(&mut response.reasoning_items));
+            assistant_msg[client::REASONING] = Value::Array(std::mem::take(&mut response.reasoning_items));
         }
         if response.cut_off {
             threads::for_model(std::slice::from_mut(&mut assistant_msg));

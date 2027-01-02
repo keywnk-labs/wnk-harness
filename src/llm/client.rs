@@ -323,6 +323,10 @@ const LINE_MAX: usize = 4 * 1024 * 1024;
 const ANSWER_MAX: usize = 64 * 1024 * 1024;
 /// The most tool calls one answer may make.
 pub(super) const TOOL_CALLS_MAX: usize = 128;
+/// Where an assistant message holds the signed or encrypted reasoning of its answer, for the later
+/// requests of the same turn. Only Messages and Responses give any, and their requests are written
+/// from it (`wire`). It is never in a transcript.
+pub(crate) const REASONING: &str = "_wnk_reasoning";
 /// How much of an answer that is no event stream is kept, to see what it says.
 const PLAIN_MAX: usize = 1024 * 1024;
 
