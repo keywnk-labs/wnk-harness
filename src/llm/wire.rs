@@ -16,7 +16,8 @@ pub(super) fn encode(protocol: Protocol, body: &ChatBody<'_>) -> anyhow::Result<
 /// The fields of a request that every protocol takes as they are, and the effort that each names its own way.
 fn common(body: &ChatBody<'_>) -> (serde_json::Map<String, Value>, Option<Value>) {
     let mut fields = body.fields.clone();
-    for key in ["stream_options", "messages", "tools", "tool_choice", "input", "system"] {
+    // The two that a request is given for Chat Completions alone.
+    for key in ["stream_options", "tool_choice"] {
         fields.remove(key);
     }
     let effort = fields.remove("reasoning_effort");
