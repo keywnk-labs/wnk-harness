@@ -107,16 +107,13 @@ pub struct ModelsBook {
     pub providers: BTreeMap<String, ProviderSpec>,
 }
 
-/// The provider wire format. Existing deployments use Chat Completions.
+/// The provider wire format: `chat_completions`, `anthropic` or `responses`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
     #[default]
-    #[serde(alias = "openai", alias = "chat")]
     ChatCompletions,
-    #[serde(alias = "anthropic_messages")]
     Anthropic,
-    #[serde(alias = "openai_responses")]
     Responses,
 }
 
