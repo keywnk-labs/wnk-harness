@@ -44,6 +44,23 @@ Run `wnk-harness` without a prompt for an interactive conversation. The CLI prin
 at the start of a turn. Use `wnk-harness --resume ID` with that ID to continue later.
 Run `wnk-harness --help` for all options.
 
+### Run headless
+
+```sh
+wnk-harness --output-format stream-json --max-budget-usd 0.25 "Review this project"
+```
+
+Use an argument or pipe a prompt. Each stdout line is a JSON object with a `type`, starting
+with `started` for a ready turn. `text`, `tool_call`, `tool_output`, `tool_result`, `usage` and
+other events precede `done` or `error` with `total_cost_usd`. Diagnostics use stderr.
+Check the exit status too, since configuration errors can occur before a turn starts.
+Headless runs never prompt for permission. Thinking requires `--thinking`. Images report size only.
+
+The positive decimal limit applies separately to each turn, including summaries and subagents.
+A price is required before a request. Missing token counts or reaching the limit stops the turn
+with a nonzero exit status before another tool or model call. One request can cross the limit
+because the server only reports its usage after completion.
+
 ### Choose permissions
 
 | CLI mode | Ordinary project reads | Ordinary project writes | Shell and MCP tools |
@@ -523,6 +540,21 @@ The library exposes `ThreadStore::checkpoints` and `ThreadStore::rollback`.
 Rollback restores the original bytes or removes a newly created file. It stops if the current content differs
 from what the tool wrote. The conversation stays intact. Checkpoints are private to that thread and expire with it.
 Shell commands, paths outside the working directory, remote tools and external connectors are outside this undo history.
+
+## Workspace tools
+
+The CLI adds up to 2,000 characters of Git branch and status information to
+`prompt_context` at the start of a local turn, without saving it or including diffs.
+Search accepts `{"query":"^fn +test","regex":true,"ignore_case":true,"context":2}`.
+The default is a literal case-sensitive search. Context is limited to 20 lines on either side.
+Up to four consecutive independent project readers can execute together after approval.
+Results stay in call order. Hooks serialize calls. Shell stdout and stderr stream to CLI
+diagnostics and `Event::ToolOutput` up to 256 KiB per stream.
+
+After a successful native read (even one page) or write, the harness remembers the file's
+SHA-256 digest with the thread. A later native write, edit or patch refuses changed content
+until the model rereads it. Files never seen can still be written with permission.
+This check cannot lock out a concurrent editor or protect writes made by a shell.
 
 ## Repository map
 

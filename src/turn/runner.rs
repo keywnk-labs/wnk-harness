@@ -396,6 +396,9 @@ pub(super) fn run_turn(
         let mut response = loop {
             let schemas = if finishing { &Value::Null } else { &tool_schemas };
             let body = client::build_chat_body(&model, &messages, schemas, held);
+            if let Some(budget) = &engine.budget {
+                budget.check(&model, None)?;
+            }
             let answered =
                 engine.transport.stream_chat(&model, &body, step, &shared.cancel, &mut |delta| match delta {
                     StreamDelta::Thinking(piece) => events(Event::Thinking(piece)),
@@ -437,6 +440,10 @@ pub(super) fn run_turn(
             // The answer is counted in it: so is everything up to it.
             (window.server_total, window.counted) = (total_toks, messages.len() + 1);
             events(Event::Context { tokens: total_toks });
+        }
+
+        if let Some(budget) = &engine.budget {
+            budget.check(&model, Some(response.tokens))?;
         }
 
         if finishing && !response.tool_calls.is_empty() {
@@ -550,6 +557,9 @@ pub(super) fn run_turn(
                 };
                 if shared.is_stopped() {
                     return Ok(());
+                }
+                if let Some(budget) = &engine.budget {
+                    budget.check(&model, None)?;
                 }
                 // A call that new input or a question replaced did not fail.
                 let stop = !skipped && failures.record(key, &mut outcome);

@@ -42,6 +42,31 @@ pub struct Usage {
     pub tokens: Tokens,
 }
 
+/// One CLI turn, including summaries and delegated calls. A charge is known only
+/// after the provider reports usage. Fail closed if accounting is incomplete.
+pub(crate) struct Budget(std::sync::Mutex<u128>);
+impl Budget {
+    pub fn new(max: u128) -> Self {
+        Self(std::sync::Mutex::new(max))
+    }
+    pub fn check(&self, model: &crate::llm::models::ResolvedModel, charge: Option<Tokens>) -> anyhow::Result<()> {
+        let mut left = crate::util::lock(&self.0);
+        let Some(rate) = model.price else {
+            *left = 0;
+            anyhow::bail!("--max-budget-usd needs a price for {}", model.key)
+        };
+        if let Some(tokens) = charge {
+            let Some(cost) = tokens.cost(rate) else {
+                *left = 0;
+                anyhow::bail!("--max-budget-usd needs input and output usage from {}", model.key)
+            };
+            *left = left.saturating_sub(cost);
+        }
+        anyhow::ensure!(*left > 0, "Reached --max-budget-usd. No further requests or tools will run.");
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

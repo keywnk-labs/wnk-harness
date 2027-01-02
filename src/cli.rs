@@ -13,6 +13,7 @@
 mod git;
 mod hooks;
 mod input;
+mod json;
 mod mcp;
 mod permissions;
 pub use permissions::Mode;
@@ -62,6 +63,8 @@ A turn:
       --trust-project-mcp  include .mcp.json under -C or the current directory
       --tool-search <mode>  load MCP schemas on demand: auto (default), always or off
       --shared-skills    include ~/.agents/skills
+      --output-format <text|stream-json>  write one JSON event per line in headless mode
+      --max-budget-usd <amount>  stop at the reported cost limit for this turn
       --thinking         show what the model thinks
       --lang <en|zh-TW>  the language of its errors and notes
 
@@ -130,6 +133,8 @@ pub struct Options {
     pub mode: Mode,
     pub yes: bool,
     pub thinking: bool,
+    pub stream_json: bool,
+    pub budget: Option<u128>,
     pub hooks: Option<PathBuf>,
     pub allow_subagent_edits: bool,
     pub skills: Vec<String>,
@@ -259,6 +264,14 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "--init" => what = What::Init,
             "--mode" => options.mode = Mode::parse(&value("--mode")?)?,
             "-y" | "--yes" => options.yes = true,
+            "--output-format" => {
+                options.stream_json = match value("--output-format")?.as_str() {
+                    "text" => false,
+                    "stream-json" => true,
+                    _ => return Err("--output-format expects text or stream-json".into()),
+                }
+            }
+            "--max-budget-usd" => options.budget = Some(json::budget(&value("--max-budget-usd")?)?),
             "--thinking" => options.thinking = true,
             "--allow-subagent-edits" => options.allow_subagent_edits = true,
             "--hooks" => options.hooks = Some(value("--hooks")?.into()),
@@ -292,6 +305,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         }
         What::Fork(_) if options.resume.is_none() => return Err("--fork needs --resume <id>".into()),
         _ => {}
+    }
+    if (options.stream_json || options.budget.is_some()) && !matches!(what, What::Run | What::Continue) {
+        return Err("Use --output-format stream-json and --max-budget-usd with a turn".into());
     }
     if let Some(conflict) = options.mode.conflict(&options) {
         return Err(conflict.into());
@@ -387,7 +403,8 @@ impl Turn<'_> {
         let mode = *mode;
         *proposal = None;
         let policy = Policy::new(options, mode, request.workspace.as_deref());
-        let engine = engine.clone().with_user_input(keyboard.is_some()).with_tool_search(options.tool_search);
+        let mut engine = engine.clone().with_user_input(keyboard.is_some()).with_tool_search(options.tool_search);
+        engine.budget = options.budget.map(|n| std::sync::Arc::new(crate::usage::Budget::new(n)));
         let mut tools = match skills::prepare(options, skill, &mut request, notes) {
             Ok(tools) => tools,
             Err(error) => {
@@ -436,6 +453,15 @@ impl Turn<'_> {
             Ok(())
         };
         while let Some(event) = steering.next(&received, notes)? {
+            if options.stream_json {
+                if let Err(e) = json::emit(out, &event, options.thinking, &meter.requests) {
+                    running.stop();
+                    return Err(e);
+                }
+                if matches!(event, Event::Text(_) | Event::Thinking(_) | Event::ToolOutput { .. }) {
+                    continue;
+                }
+            }
             match event {
                 Event::Started { session: thread, model } => {
                     writeln!(notes, "[{thread} · {model}]")?;
@@ -594,6 +620,9 @@ pub fn run(
 /// Do what `command` says at a terminal. The keyboard is read on a thread of its own until
 /// the process ends, so that a turn can be asked about, steered and stopped while it runs.
 pub fn run_terminal(command: Command, out: &mut dyn Write, notes: &mut dyn Write) -> std::io::Result<i32> {
+    if command.options.stream_json {
+        return run(command, &mut std::io::empty(), out, notes);
+    }
     let keyboard = Keyboard::start(std::io::BufReader::new(std::io::stdin()));
     run_with(command, Input::Keyboard(keyboard), out, notes)
 }

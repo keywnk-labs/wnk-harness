@@ -27,6 +27,7 @@ pub struct Engine {
     pub(super) planning: bool,
     pub(super) tool_search: crate::mcp::ToolSearch,
     pub(crate) transport: Arc<dyn Transport>,
+    pub(crate) budget: Option<Arc<crate::usage::Budget>>,
     pub(super) hook: Option<Arc<dyn super::hooks::ToolHook>>,
 }
 
@@ -47,6 +48,7 @@ impl Engine {
             tools: Arc::new(core_tools(Arc::new(StdShell))),
             transport: Arc::new(HttpTransport),
             hook: None,
+            budget: None,
             native: true,
             subagent_edits: false,
             user_input: false,

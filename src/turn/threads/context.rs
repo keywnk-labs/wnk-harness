@@ -154,12 +154,18 @@ impl Engine {
         let limit = body.max_tokens().unwrap_or(1024).min(1024).min(model.context_window / 4);
         body.fields.insert("max_tokens".into(), json!(limit));
         ensure!(!cancel.is_cancelled(), "Stopped");
+        if let Some(budget) = &self.budget {
+            budget.check(model, None)?;
+        }
         let response = self.transport.stream_chat(model, &body, 0, cancel, &mut |_| {});
         ensure!(!cancel.is_cancelled(), "Stopped");
         // Even a discarded summary costs tokens. Its separate request does not
         // measure the conversation's current context.
         if let Ok(reply) = &response {
             runner::report_usage(reply, model, crate::UsageKind::Compaction, events);
+            if let Some(budget) = &self.budget {
+                budget.check(model, Some(reply.tokens))?;
+            }
         }
         let written = match response {
             Ok(reply) if !reply.cut_off && reply.tool_calls.is_empty() && !reply.text.trim().is_empty() => {
