@@ -30,6 +30,9 @@ toml = "1"
 ureq = "3.5"
 yaml_serde = "0.10"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
 [dev-dependencies]
 tempfile = "3"
 

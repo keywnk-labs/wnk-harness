@@ -2,6 +2,9 @@
 //! way of its own (one that knows its shells, or what it may not start)
 //! gives a [`ShellRunner`]; [`StdShell`] is what there is without one.
 
+mod sandbox;
+pub use sandbox::SandboxShell;
+
 use std::io::{PipeWriter, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -118,21 +121,56 @@ impl StdShell {
 }
 
 pub(crate) fn run_command(
-    mut cmd: Command,
+    cmd: Command,
     ctx: &ToolContext<'_>,
     timeout: Duration,
     output: &mut Output<'_>,
 ) -> anyhow::Result<ShellOutput> {
+    run_process(cmd, ctx, timeout, output, None, false)
+}
+
+fn run_process(
+    mut cmd: Command,
+    ctx: &ToolContext<'_>,
+    timeout: Duration,
+    output: &mut Output<'_>,
+    input: Option<Vec<u8>>,
+    job: bool,
+) -> anyhow::Result<ShellOutput> {
     let started = Instant::now();
+    #[cfg(not(windows))]
+    anyhow::ensure!(!job, "Windows Job Objects require Windows");
     let (stdout, stderr) = (Pipe::new()?, Pipe::new()?);
     cmd.current_dir(ctx.workspace)
         .envs(ctx.shell_env()?)
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(stdout.writer.try_clone()?)
         .stderr(stderr.writer.try_clone()?);
     let mut child = cmd.spawn().context("failed to start the shell")?;
     // It holds the ends of the pipes that it gave the command.
     drop(cmd);
+
+    // The Windows wrapper waits for stdin. It cannot see the user's command
+    // until the kernel has accepted the process into the job.
+    #[cfg(windows)]
+    let guard = if job {
+        match sandbox::attach(&child) {
+            Ok(handle) => Some(handle),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e).context("Cannot assign the shell to a job");
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(bytes) = input {
+        let mut stdin = child.stdin.take().context("Expected piped stdin")?;
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+        });
+    }
 
     let (mut timed_out, mut stopped) = (false, false);
     let status = loop {
@@ -153,6 +191,8 @@ pub(crate) fn run_command(
         }
         std::thread::sleep(POLL);
     };
+    #[cfg(windows)]
+    drop(guard);
     let mut text = |pipe: Pipe, error: bool| {
         let kept = pipe.kept.clone();
         let result = pipe.read_so_far(PIPE_GRACE);

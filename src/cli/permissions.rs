@@ -149,12 +149,161 @@ impl Grants {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Effect {
+    Allow,
+    Ask,
+    Deny,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Rule {
+    effect: Effect,
+    tool: String,
+    path: Option<String>,
+    command: Option<String>,
+    source: Option<String>,
+    name: Option<String>,
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    rules: Vec<Rule>,
+}
+
+#[derive(Default)]
+pub(super) struct Rules(Vec<(Rule, Option<globset::GlobMatcher>)>);
+
+impl Rules {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        let config: Config = toml::from_str(&std::fs::read_to_string(path)?)?;
+        let mut rules = Vec::new();
+        for rule in config.rules {
+            let filters = [rule.path.is_some(), rule.command.is_some(), rule.source.is_some() || rule.name.is_some()];
+            anyhow::ensure!(
+                !rule.tool.trim().is_empty() && filters.into_iter().filter(|x| *x).count() <= 1,
+                "Each rule needs a tool and at most one kind of selector"
+            );
+            let matcher = rule
+                .path
+                .as_deref()
+                .map(|p| {
+                    globset::GlobBuilder::new(p)
+                        .case_insensitive(cfg!(windows))
+                        .literal_separator(true)
+                        .build()
+                        .map(|g| g.compile_matcher())
+                })
+                .transpose()?;
+            rules.push((rule, matcher))
+        }
+        Ok(Self(rules))
+    }
+
+    pub fn decide(&self, policy: &Policy, ask: &Approval, grants: &Grants) -> Decision {
+        let fallback = policy.decide(ask, grants);
+        if fallback == Decision::Deny {
+            return fallback;
+        }
+        let effect = self
+            .0
+            .iter()
+            .filter_map(|(rule, matcher)| {
+                if rule.tool != "*" && rule.tool != ask.tool {
+                    return None;
+                }
+                if let Some(pattern) = matcher {
+                    let (Action::Read(paths) | Action::Write(paths)) = &ask.action else { return None };
+                    let root = policy.root.as_ref()?;
+                    let matches = |p: &PathBuf| p.strip_prefix(root).is_ok_and(|s| pattern.is_match(s));
+                    if paths.is_empty()
+                        || !match rule.effect {
+                            Effect::Allow => paths.iter().all(matches),
+                            _ => paths.iter().any(matches),
+                        }
+                    {
+                        return None;
+                    }
+                }
+                if let Some(exact) = &rule.command
+                    && !matches!(&ask.action,Action::Run(cmd) if cmd==exact)
+                {
+                    return None;
+                }
+                if rule.source.is_some() || rule.name.is_some() {
+                    let Action::Tool { source, name } = &ask.action else { return None };
+                    if rule.source.as_ref().is_some_and(|s| s != source)
+                        || rule.name.as_ref().is_some_and(|n| n != name)
+                    {
+                        return None;
+                    }
+                }
+                Some(rule.effect)
+            })
+            .max();
+        match effect {
+            Some(Effect::Deny) => Decision::Deny,
+            Some(Effect::Ask) => Decision::Ask { remember: false },
+            Some(Effect::Allow) => Decision::Allow,
+            None => fallback,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cli::{Keyboard, Options, Session, Turn, parse};
     use crate::turn::engine::tests::{answer, scripted, tool};
     use serde_json::json;
+
+    #[test]
+    fn explicit_rules_beat_auto_approval_and_cannot_expand_read_only() {
+        let project = crate::test_temp::case();
+        let path = project.path().join("rules.toml");
+        std::fs::write(
+            &path,
+            r#"
+[[rules]]
+effect="allow"
+tool="write"
+path="src/**"
+[[rules]]
+effect="ask"
+tool="write"
+path="**/*.toml"
+[[rules]]
+effect="deny"
+tool="*"
+path="src/private/**"
+[[rules]]
+effect="allow"
+tool="shell"
+command="cargo test"
+"#,
+        )
+        .unwrap();
+        let rules = Rules::load(&path).unwrap();
+        let decide = |mode, yes, tool: &str, action| {
+            let policy = Policy::new(&Options { yes, ..Default::default() }, mode, Some(project.path()));
+            rules.decide(
+                &policy,
+                &Approval { id: "id".into(), tool: tool.into(), action, summary: String::new(), detail: String::new() },
+                &Grants::default(),
+            )
+        };
+        let write = |p: &str| Action::Write(vec![resolve_path(p, project.path())]);
+        assert_eq!(decide(Mode::Default, false, "write", write("src/main.rs")), Decision::Allow);
+        assert_eq!(decide(Mode::ReadOnly, false, "write", write("src/main.rs")), Decision::Deny);
+        assert_eq!(decide(Mode::Default, true, "write", write("src/a.toml")), Decision::Ask { remember: false });
+        assert_eq!(decide(Mode::Default, true, "write", write("src/private/a.toml")), Decision::Deny);
+        assert_eq!(decide(Mode::Default, false, "shell", Action::Run("cargo test".into())), Decision::Allow);
+        assert_ne!(
+            decide(Mode::Default, false, "shell", Action::Run("cargo test; echo surprise".into())),
+            Decision::Allow
+        );
+    }
 
     #[test]
     fn typed_grants_cover_one_action_and_end_with_the_session() {

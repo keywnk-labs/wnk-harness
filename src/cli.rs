@@ -57,6 +57,8 @@ A turn:
       --mode <name>      default, read-only, plan or auto-edit
   -y, --yes              run every tool without asking
       --allow-subagent-edits  allow explicit edit-mode delegation in this run
+      --permissions <file>  use trusted allow, ask and deny rules
+      --sandbox <name>   job (Windows), bwrap (Linux) or off
       --hooks <file>     run trusted before/after commands from this TOML file
       --skill <name>     load this skill for each turn (repeatable)
       --trust-project-skills  include .agents/skills under -C or the current directory
@@ -136,6 +138,8 @@ pub struct Options {
     pub stream_json: bool,
     pub budget: Option<u128>,
     pub hooks: Option<PathBuf>,
+    pub permissions: Option<PathBuf>,
+    pub sandbox: bool,
     pub allow_subagent_edits: bool,
     pub skills: Vec<String>,
     pub trust_project_skills: bool,
@@ -274,6 +278,15 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "--max-budget-usd" => options.budget = Some(json::budget(&value("--max-budget-usd")?)?),
             "--thinking" => options.thinking = true,
             "--allow-subagent-edits" => options.allow_subagent_edits = true,
+            "--permissions" => options.permissions = Some(value("--permissions")?.into()),
+            "--sandbox" => {
+                options.sandbox = match value("--sandbox")?.as_str() {
+                    "off" => false,
+                    "job" if cfg!(windows) => true,
+                    "bwrap" if cfg!(target_os = "linux") => true,
+                    _ => return Err("Choose job on Windows, bwrap on Linux or off".into()),
+                }
+            }
             "--hooks" => options.hooks = Some(value("--hooks")?.into()),
             "--home" => options.home = Some(value("--home")?.into()),
             "--models" => options.models = Some(value("--models")?.into()),
@@ -336,7 +349,9 @@ pub fn engine(options: &Options) -> Engine {
     let home = options.home();
     let models = options.models.clone().unwrap_or_else(|| home.join(models::FILE));
     let threads = options.threads.clone().unwrap_or_else(|| home.join("threads"));
-    Engine::new(ModelsStore::at(models), ThreadStore::at(threads)).with_subagent_edits(options.allow_subagent_edits)
+    let engine = Engine::new(ModelsStore::at(models), ThreadStore::at(threads))
+        .with_subagent_edits(options.allow_subagent_edits);
+    if options.sandbox { engine.with_shell(std::sync::Arc::new(crate::tools::shell::SandboxShell)) } else { engine }
 }
 
 /// How a turn ended, for the conversation it ran in.
@@ -355,6 +370,7 @@ struct Ended {
 struct Session {
     mcp: mcp::Session,
     grants: Grants,
+    rules: permissions::Rules,
     /// That of the run at first. `/mode` changes it.
     mode: Mode,
     proposal: Option<(String, crate::turn::plan::Plan)>,
@@ -399,7 +415,7 @@ impl Turn<'_> {
         notes: &mut dyn Write,
     ) -> std::io::Result<Ended> {
         let Self { engine, options, mut request, skill } = self;
-        let Session { mcp, grants, mode, proposal } = session;
+        let Session { mcp, grants, mode, proposal, rules } = session;
         let mode = *mode;
         *proposal = None;
         let policy = Policy::new(options, mode, request.workspace.as_deref());
@@ -514,7 +530,7 @@ impl Turn<'_> {
                     end_line(&mut said, out)?;
                     steering.question(&ask, notes)?;
                 }
-                Event::NeedsApproval(ask) => match policy.decide(&ask, grants) {
+                Event::NeedsApproval(ask) => match rules.decide(&policy, &ask, grants) {
                     Decision::Allow => running.answer(&ask.id, true),
                     Decision::Deny => running.answer(&ask.id, false),
                     Decision::Ask { remember } => {
@@ -826,6 +842,15 @@ fn run_with(command: Command, input: Input<'_>, out: &mut dyn Write, notes: &mut
             };
             let workspace = options.workspace();
             let mut session = Session::new(options.mode);
+            if let Some(path) = &options.permissions {
+                session.rules = match permissions::Rules::load(path) {
+                    Ok(rules) => rules,
+                    Err(error) => {
+                        writeln!(notes, "error: {}: {error:#}", path.display())?;
+                        return Ok(1);
+                    }
+                }
+            }
             let turn = |prompt: String, resume: Option<String>, skill| Turn {
                 engine: &engine,
                 options: &options,

@@ -92,6 +92,42 @@ The CLI reads `models.toml` and stores conversations in `threads/` under the sam
 Use `--home` or `WNK_HARNESS_HOME` to select this directory. The default is `~/.wnk-harness`.
 Use `--models` or `--threads` to select either path separately.
 
+### Permission rules and shell containment
+
+Use `--permissions PATH` to load a trusted TOML file once when starting the CLI.
+
+```toml
+[[rules]]
+effect = "allow"
+tool = "write"
+path = "src/**"
+
+[[rules]]
+effect = "ask"
+tool = "shell"
+command = "cargo test"
+
+[[rules]]
+effect = "deny"
+tool = "*"
+path = "**/*.key"
+```
+
+Deny takes precedence over ask, then allow, then the current mode and session grants.
+Explicit ask and deny also apply with `--yes`. Plan and read-only restrictions still apply.
+A rule without a selector covers every call of that tool. A path glob matches the resolved
+workspace-relative target, including the requested directory for a search. A command is an
+exact match for the whole command. External calls can match `source` and `name` from
+`Action::Tool`. Rules do not inspect a program's own file accesses or each search result.
+
+Shell containment defaults to off. `--sandbox job` on Windows puts PowerShell in a Job Object
+before handing it the command. The job limits the tree to 64 active processes and terminates
+remaining members when the shell exits. It leaves filesystem, credentials and network access
+unchanged. `--sandbox bwrap` on Linux requires bubblewrap and user namespaces. It exposes
+system binaries and libraries read-only, the workspace writable at `/work`, temporary storage
+and a private network namespace. Setup failure fails the call. Both apply only to the shell tool.
+Hooks, language servers and MCP servers are separate trusted programs.
+
 ### Add instructions while a turn runs
 
 In a terminal, type another line or use `/steer Explain first and skip file changes`. The CLI prints
