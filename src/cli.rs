@@ -59,7 +59,7 @@ A turn:
       --allow-subagent-edits  allow explicit edit-mode delegation in this run
       --permissions <file>  use trusted allow, ask and deny rules
       --sandbox <name>   job (Windows), bwrap (Linux) or off
-      --hooks <file>     run trusted before/after commands from this TOML file
+      --hooks <file>     run trusted tool and Stop hooks from this TOML file
       --skill <name>     load this skill for each turn (repeatable)
       --trust-project-skills  include .agents/skills under -C or the current directory
       --trust-project-mcp  include .mcp.json under -C or the current directory

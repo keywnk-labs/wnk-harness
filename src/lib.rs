@@ -87,7 +87,8 @@ impl Request {
 }
 
 /// What a tool would do, whatever it is called: what the rules of a host look at.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Action {
     /// Read these files or look in these folders.
     Read(Vec<PathBuf>),

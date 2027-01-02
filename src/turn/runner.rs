@@ -352,6 +352,7 @@ pub(super) fn run_turn(
         images,
         progress: Progress::default(),
         unsaved: None,
+        feedback: Vec::new(),
     };
     let mut window = Window {
         engine,
@@ -370,6 +371,7 @@ pub(super) fn run_turn(
     let mut batch_size = 0;
     let mut limit_note = None;
     let mut reminded = false;
+    let mut stop_rounds = 0;
     let mut step = 0;
 
     loop {
@@ -481,6 +483,24 @@ pub(super) fn run_turn(
             continue;
         }
         if response.tool_calls.is_empty() {
+            // A stop check concerns a complete parent answer only. The model
+            // sees its feedback as an engine notice within this same turn.
+            if parent.is_none()
+                && !response.cut_off
+                && !response.text.trim().is_empty()
+                && !shared.interrupted()
+                && let Some(hook) = &engine.hook
+                && let Some(note) =
+                    hook.stop(thread_id, &context, &response.text, stop_rounds)?.filter(|s| !s.trim().is_empty())
+            {
+                anyhow::ensure!(stop_rounds < 2, "Stop hook blocked completion after two revisions");
+                stop_rounds += 1;
+                let notice = json!({"role":"user","content":format!("{}Stop hook feedback:\n{}",threads::NOTICE,cut(&note,4000))});
+                messages.push(steered(&writer, notice, shared.take_input(false), events)?);
+                batch_size = 0;
+                phase = if limit_note.is_some() { Phase::Finishing } else { Phase::Working };
+                continue;
+            }
             // Only the turn of the user takes what the user adds. A delegated one leaves it to its parent.
             let user = parent.is_none().then_some(shared);
             match after_answer(response, finishing, user, &writer, &mut messages, events)? {
@@ -604,7 +624,7 @@ pub(super) fn run_turn(
             }
         }
         // One message for all of them: strict chat templates take no two user messages in a row.
-        let mut notices = Vec::new();
+        let mut notices = std::mem::take(&mut calls.feedback);
         if let Some(project) = &calls.guides
             && project.text.len() > known
         {
@@ -802,6 +822,7 @@ struct Calls<'a> {
     progress: Progress,
     /// The last answer with a save, if one of its saves failed.
     unsaved: Option<Unsaved>,
+    feedback: Vec<String>,
 }
 
 struct Approved<'a> {
@@ -1014,7 +1035,8 @@ impl<'a> Calls<'a> {
         let invocation =
             super::hooks::HookCall { session: thread_id, tool: &call.name, args, action, context: &context };
         let mut looked_at = None;
-        let (result, warning) = engine.run_approved(&invocation, || {
+        let mut feedback = Vec::new();
+        let (result, warning) = engine.run_approved(&invocation, &mut feedback, || {
             let mut round = 0_u64;
             let mut host = |event| match event {
                 tools::ToolEvent::FileRead { path, digest } => {
@@ -1057,6 +1079,9 @@ impl<'a> Calls<'a> {
             }
             outcome
         });
+        for note in feedback {
+            self.feedback.push(format!("Hook feedback for {} ({}): {}", call.name, call.id, cut(&note, 4000)));
+        }
         if tool.saves() {
             self.saved(step, &result);
         }

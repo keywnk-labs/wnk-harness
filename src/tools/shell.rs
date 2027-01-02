@@ -108,6 +108,16 @@ impl ShellRunner for StdShell {
 }
 
 impl StdShell {
+    pub(crate) fn run_with_input(
+        command: &str,
+        ctx: &ToolContext<'_>,
+        mut input: Vec<u8>,
+    ) -> anyhow::Result<ShellOutput> {
+        #[cfg(windows)]
+        let command = &format!("[Console]::InputEncoding=[Text.UTF8Encoding]::new($false); {command}");
+        input.push(b'\n');
+        run_process(shell_command(command), ctx, Duration::from_secs(30), &mut |_, _| {}, Some(input), false)
+    }
     pub(crate) fn run_with_env(
         command: &str,
         ctx: &ToolContext<'_>,

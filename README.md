@@ -511,6 +511,29 @@ Only approved calls reach a hook. A failing before command blocks the call. A fa
 and keeps the original result. Commands run by a hook have no automatic undo. Rust hosts can pass a
 `turn::hooks::ToolHook` to `Engine::with_hook` to inspect the arguments, action and result directly.
 
+### Structured hooks
+
+The same explicit file also accepts a list of JSON hooks. This Windows example asks
+the model to check the answer once.
+
+```toml
+[[hooks]]
+event = "Stop"
+command = '''$e = [Console]::In.ReadToEnd() | ConvertFrom-Json
+if ($e.round -eq 0) { '{"decision":"block","feedback":"Check the answer against the test results."}' }'''
+```
+
+Events are `PreToolUse`, `PostToolUse` and `Stop`. Use an optional `tool` name for tool events.
+Stdin receives one JSON object with `event`, `cwd`, `session` and either `tool`, `action`,
+`arguments`, `result` (null before execution, otherwise `output` and `failed`) or `answer`
+and a zero-based `round` at Stop. Only pass trusted commands since these can read tool inputs.
+
+Leave stdout empty to continue or return an object with optional `decision` (`allow` or
+`block`) and `feedback`. A pre-hook block vetoes the call. Post-hook feedback goes to the
+model separately and preserves the actual result. A Stop block or nonempty feedback asks
+for another step, up to two revisions. Streamed text can include the earlier draft.
+A third rejection or a Stop execution error fails the turn. Feedback is saved in history.
+
 ## Shorten the model context
 
 At 85% of the configured context window, the engine can ask the current model to summarize earlier completed turns.
