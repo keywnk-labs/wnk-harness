@@ -15,11 +15,6 @@ pub struct HookCall<'a> {
 }
 
 pub trait ToolHook: Send + Sync {
-    /// Optional model-visible feedback. Before execution an error vetoes the operation.
-    fn feedback(&self, _call: &HookCall<'_>, _result: Option<&ToolOutcome>) -> anyhow::Result<Option<String>> {
-        Ok(None)
-    }
-
     /// A nonempty reply continues the main turn with the host's feedback.
     fn stop(
         &self,
@@ -30,12 +25,15 @@ pub trait ToolHook: Send + Sync {
     ) -> anyhow::Result<Option<String>> {
         Ok(None)
     }
-    fn before(&self, _call: &HookCall<'_>) -> anyhow::Result<()> {
-        Ok(())
+    /// Before an approved call runs. An error vetoes the call. A note goes to the model with the result.
+    fn before(&self, _call: &HookCall<'_>) -> anyhow::Result<Option<String>> {
+        Ok(None)
     }
 
-    fn after(&self, _call: &HookCall<'_>, _result: &ToolOutcome) -> anyhow::Result<()> {
-        Ok(())
+    /// After it ran. A note goes to the model beside the result. An error is a warning for the host
+    /// and leaves the result as it is.
+    fn after(&self, _call: &HookCall<'_>, _result: &ToolOutcome) -> anyhow::Result<Option<String>> {
+        Ok(None)
     }
 }
 
@@ -47,9 +45,8 @@ impl Engine {
         execute: impl FnOnce() -> ToolOutcome,
     ) -> (ToolOutcome, Option<String>) {
         let Some(hook) = &self.hook else { return (execute(), None) };
-        match hook.before(call).and_then(|()| hook.feedback(call, None)) {
-            Ok(Some(note)) => feedback.push(note),
-            Ok(None) => {}
+        match hook.before(call) {
+            Ok(note) => feedback.extend(note),
             Err(error) => return (ToolOutcome::failed(format!("{}: {error:#}", super::threads::BLOCKED)), None),
         }
         if call.context.cancel.is_cancelled() {
@@ -60,7 +57,7 @@ impl Engine {
         let warning = if call.context.cancel.is_cancelled() {
             None
         } else {
-            match hook.after(call, &result).and_then(|()| hook.feedback(call, Some(&result))) {
+            match hook.after(call, &result) {
                 Ok(note) => {
                     feedback.extend(note);
                     None

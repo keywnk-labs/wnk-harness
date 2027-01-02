@@ -546,45 +546,35 @@ The engine removes the child's temporary transcript after the task and records i
 ## Run hooks around tools
 
 Pass a trusted file explicitly with `wnk-harness --hooks PATH`. The CLI never discovers commands in a project.
-A Windows example for a TOML file follows.
-
-```toml
-[before]
-write = 'if ($env:WNK_PATH -like "*.lock") { exit 1 }'
-
-[after]
-patch = 'if ($env:WNK_STATUS -eq "success") { cargo fmt --all -- --check }'
-```
-
-Use a tool name or `"*"` for the default. The CLI runs PowerShell on Windows and `sh` elsewhere, in the working directory.
-The commands run with your account permissions and a 30-second timeout. Use trusted commands. Their environment includes
-`WNK_SESSION`, `WNK_TOOL`, `WNK_PHASE`, `WNK_PATH` (first file path if any) and `WNK_STATUS` (empty before execution,
-then `success` or `failed`). Hook output stays out of the model context.
-
-Only approved calls reach a hook. A failing before command blocks the call. A failing after command adds a warning
-and keeps the original result. Commands run by a hook have no automatic undo. Rust hosts can pass a
-`turn::hooks::ToolHook` to `Engine::with_hook` to inspect the arguments, action and result directly.
-
-### Structured hooks
-
-The same explicit file also accepts a list of JSON hooks. This Windows example asks
+The file is a list of hooks in TOML. This Windows example refuses a write to a lock file and asks
 the model to check the answer once.
 
 ```toml
+[[hooks]]
+event = "PreToolUse"
+tool = "write"
+command = '''$e = [Console]::In.ReadToEnd() | ConvertFrom-Json
+if ($e.arguments.path -like "*.lock") { '{"decision":"block","feedback":"Lock files are generated."}' }'''
+
 [[hooks]]
 event = "Stop"
 command = '''$e = [Console]::In.ReadToEnd() | ConvertFrom-Json
 if ($e.round -eq 0) { '{"decision":"block","feedback":"Check the answer against the test results."}' }'''
 ```
 
-Events are `PreToolUse`, `PostToolUse` and `Stop`. Use an optional `tool` name for tool events.
+The CLI runs PowerShell on Windows and `sh` elsewhere, in the working directory, with your account
+permissions and a 30-second timeout. Only approved calls reach a hook. Commands run by a hook have no
+automatic undo. Rust hosts can pass a `turn::hooks::ToolHook` to `Engine::with_hook` instead.
+
+Events are `PreToolUse`, `PostToolUse` and `Stop`. Use an optional `tool` name, or `"*"`, for tool events.
 Stdin receives one JSON object with `event`, `cwd`, `session` and either `tool`, `action`,
 `arguments`, `result` (null before execution, otherwise `output` and `failed`) or `answer`
 and a zero-based `round` at Stop. Only pass trusted commands since these can read tool inputs.
 
 Leave stdout empty to continue or return an object with optional `decision` (`allow` or
-`block`) and `feedback`. A pre-hook block vetoes the call. Post-hook feedback goes to the
-model separately and preserves the actual result. A Stop block or nonempty feedback asks
+`block`) and `feedback`. A pre-hook block or a pre-hook command that fails vetoes the call.
+Post-hook feedback goes to the model separately and preserves the actual result. A post-hook
+command that fails adds a warning and keeps the result. A Stop block or nonempty feedback asks
 for another step, up to two revisions. Streamed text can include the earlier draft.
 A third rejection or a Stop execution error fails the turn. Feedback is saved in history.
 

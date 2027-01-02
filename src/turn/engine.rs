@@ -991,15 +991,15 @@ id="quick"
         use crate::turn::hooks::{HookCall, ToolHook};
         struct Policy(Arc<Mutex<Vec<String>>>);
         impl ToolHook for Policy {
-            fn before(&self, call: &HookCall<'_>) -> anyhow::Result<()> {
+            fn before(&self, call: &HookCall<'_>) -> anyhow::Result<Option<String>> {
                 self.0.lock().unwrap().push(format!("before {}", call.tool));
                 anyhow::ensure!(call.args["path"] != "protected", "protected");
-                Ok(())
+                Ok(None)
             }
-            fn after(&self, call: &HookCall<'_>, result: &crate::tools::ToolOutcome) -> anyhow::Result<()> {
+            fn after(&self, call: &HookCall<'_>, result: &crate::tools::ToolOutcome) -> anyhow::Result<Option<String>> {
                 self.0.lock().unwrap().push(format!("after {} {}", call.tool, result.failed));
                 anyhow::ensure!(call.tool != "write", "audit unavailable");
-                Ok(())
+                Ok(None)
             }
         }
         let write = |path| tool("write", json!({"path":path,"content":"x"}));
@@ -1033,7 +1033,11 @@ id="quick"
     fn an_after_hook_warning_does_not_invalidate_the_saved_plan() {
         struct Audit;
         impl crate::turn::hooks::ToolHook for Audit {
-            fn after(&self, _: &crate::turn::hooks::HookCall<'_>, _: &crate::tools::ToolOutcome) -> anyhow::Result<()> {
+            fn after(
+                &self,
+                _: &crate::turn::hooks::HookCall<'_>,
+                _: &crate::tools::ToolOutcome,
+            ) -> anyhow::Result<Option<String>> {
                 anyhow::bail!("log unavailable")
             }
         }

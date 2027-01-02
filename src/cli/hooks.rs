@@ -1,12 +1,9 @@
 //! Only an explicit CLI flag selects a trusted hook file. Never search the workspace.
-use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::Duration;
 
 use anyhow::{Context, bail};
 use serde::Deserialize;
 
-use crate::Action;
 use crate::tools::{ToolContext, ToolOutcome, shell::StdShell};
 use crate::turn::hooks::{HookCall, ToolHook};
 
@@ -14,8 +11,6 @@ use crate::turn::hooks::{HookCall, ToolHook};
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Commands {
     hooks: Vec<Command>,
-    before: BTreeMap<String, String>,
-    after: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize)]
@@ -91,38 +86,7 @@ impl Commands {
         Ok(toml::from_str(&file)?)
     }
 
-    fn run(&self, call: &HookCall<'_>, result: Option<&ToolOutcome>) -> anyhow::Result<()> {
-        let (phase, commands) = if result.is_some() { ("after", &self.after) } else { ("before", &self.before) };
-        let Some(command) = commands.get(call.tool).or_else(|| commands.get("*")) else { return Ok(()) };
-        let path = match call.action {
-            Action::Read(paths) | Action::Write(paths) => paths.first().and_then(|p| p.to_str()).unwrap_or_default(),
-            _ => "",
-        };
-        let status = match result {
-            None => "",
-            Some(outcome) if outcome.failed => "failed",
-            Some(_) => "success",
-        };
-        let env = [
-            ("WNK_SESSION", call.session),
-            ("WNK_TOOL", call.tool),
-            ("WNK_PHASE", phase),
-            ("WNK_PATH", path),
-            ("WNK_STATUS", status),
-        ];
-        let output = StdShell::run_with_env(command, call.context, Duration::from_secs(30), &env)?;
-        if output.timed_out {
-            bail!("{phase} hook timed out");
-        }
-        if !output.success() {
-            bail!("{phase} hook for {} exited with status {:?}", call.tool, output.exit_code);
-        }
-        Ok(())
-    }
-}
-
-impl ToolHook for Commands {
-    fn feedback(&self, call: &HookCall<'_>, result: Option<&ToolOutcome>) -> anyhow::Result<Option<String>> {
+    fn tool(&self, call: &HookCall<'_>, result: Option<&ToolOutcome>) -> anyhow::Result<Option<String>> {
         let phase = if result.is_some() { Phase::PostToolUse } else { Phase::PreToolUse };
         let payload = serde_json::json!({
             "session":call.session,"tool":call.tool,"arguments":call.args,"action":call.action,
@@ -130,16 +94,18 @@ impl ToolHook for Commands {
         });
         self.send(phase, Some(call.tool), call.context, payload)
     }
+}
 
+impl ToolHook for Commands {
     fn stop(&self, session: &str, ctx: &ToolContext<'_>, answer: &str, round: usize) -> anyhow::Result<Option<String>> {
         self.send(Phase::Stop, None, ctx, serde_json::json!({"session":session,"answer":answer,"round":round}))
     }
-    fn before(&self, call: &HookCall<'_>) -> anyhow::Result<()> {
-        self.run(call, None)
+    fn before(&self, call: &HookCall<'_>) -> anyhow::Result<Option<String>> {
+        self.tool(call, None)
     }
 
-    fn after(&self, call: &HookCall<'_>, result: &ToolOutcome) -> anyhow::Result<()> {
-        self.run(call, Some(result))
+    fn after(&self, call: &HookCall<'_>, result: &ToolOutcome) -> anyhow::Result<Option<String>> {
+        self.tool(call, Some(result))
     }
 }
 
@@ -161,7 +127,6 @@ mod tests {
                 .into_iter()
                 .map(|event| Command { event, tool: None, command: command.into() })
                 .collect(),
-            ..Default::default()
         };
         let (engine, server, req) = scripted(vec![
             tool("list", json!({})),
@@ -171,7 +136,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = engine.with_hook(hooks).start(req, Box::new(move |event| drop(tx.send(event))));
         loop {
-            match rx.recv_timeout(Duration::from_secs(15)).unwrap() {
+            match rx.recv_timeout(std::time::Duration::from_secs(15)).unwrap() {
                 Event::NeedsApproval(ask) => handle.answer(&ask.id, true),
                 Event::Done { .. } => break,
                 Event::Failed(reason) => panic!("{reason}"),
