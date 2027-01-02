@@ -25,6 +25,7 @@ impl Transport for Case {
         on_delta: &mut dyn FnMut(StreamDelta),
     ) -> Result<StepResponse> {
         let mut reply = StepResponse {
+            reasoning_items: Vec::new(),
             reasoning_content: None,
             text: String::new(),
             tool_calls: Vec::new(),

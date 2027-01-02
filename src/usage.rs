@@ -16,6 +16,9 @@ pub struct Tokens {
     pub input: Option<u64>,
     pub output: Option<u64>,
     pub cached: Option<u64>,
+    /// Tokens used to write a cache entry, also part of input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
 }
 
 impl Tokens {
@@ -24,8 +27,12 @@ impl Tokens {
     pub fn cost(self, price: Price) -> Option<u128> {
         let (input, cached) = (self.input?, self.cached.unwrap_or_default());
         let charge = |n: u64, rate: u64| u128::from(n) * u128::from(rate);
-        let prompt = charge(input - cached, price.input) + charge(cached, price.cached.unwrap_or(price.input));
-        Some(prompt + charge(self.output?, price.output))
+        let written = self.cache_write.unwrap_or(0);
+        let regular = input.checked_sub(cached)?.checked_sub(written)?;
+        let prompt = charge(regular, price.input)
+            + charge(cached, price.cached.unwrap_or(price.input))
+            + charge(written, price.cache_write.unwrap_or(price.input));
+        prompt.checked_add(charge(self.output?, price.output))
     }
 }
 
@@ -73,12 +80,13 @@ mod tests {
 
     #[test]
     fn cache_is_a_discount_on_input_and_never_adds_tokens() {
-        let rate = Price { input: 100, output: 200, cached: Some(20) };
-        let tokens = Tokens { input: Some(1000), output: Some(100), cached: Some(250), total: Some(1100) };
+        let rate = Price { cache_write: None, input: 100, output: 200, cached: Some(20) };
+        let tokens =
+            Tokens { cache_write: None, input: Some(1000), output: Some(100), cached: Some(250), total: Some(1100) };
         assert_eq!(tokens.cost(rate), Some(100000));
         assert_eq!(tokens.cost(Price { cached: None, ..rate }), Some(120000));
         assert_eq!(Tokens { output: None, ..tokens }.cost(rate), None);
         assert_eq!(Tokens { input: None, ..tokens }.cost(rate), None);
-        assert_eq!(tokens.cost(Price { input: 0, output: 0, cached: None }), Some(0));
+        assert_eq!(tokens.cost(Price { cache_write: None, input: 0, output: 0, cached: None }), Some(0));
     }
 }

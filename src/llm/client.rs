@@ -14,9 +14,10 @@ use anyhow::{Context, bail, ensure};
 use serde_json::{Value, json};
 
 use super::discovery::{self, Metadata};
+use super::native::Native;
 use super::retry;
 pub use crate::llm::images::user_message;
-use crate::llm::models::ResolvedModel;
+use crate::llm::models::{Protocol, ResolvedModel};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -159,7 +160,12 @@ pub fn build_chat_body<'a>(model: &ResolvedModel, messages: &'a [Value], tools: 
     }
     // Apply window retries to both ways of setting the limit. Otherwise an extra_body
     // value would keep the same rejected request in the loop indefinitely.
-    let configured = model.max_tokens.map(u64::from).or_else(|| map.get("max_tokens")?.as_u64());
+    let configured = model
+        .max_tokens
+        .map(u64::from)
+        .or_else(|| map.get("max_tokens")?.as_u64())
+        .or_else(|| map.get("max_output_tokens")?.as_u64())
+        .or((model.protocol == Protocol::Anthropic).then_some(4096));
     if let Some(configured_max) = configured {
         let room = model.context_window.saturating_sub(held).saturating_sub(WINDOW_MARGIN);
         map.insert("max_tokens".into(), json!(configured_max.min(room.max(MIN_ANSWER))));
@@ -208,11 +214,13 @@ pub enum StreamDelta {
 }
 
 /// Final outcome of one `/chat/completions` streaming call.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepResponse {
     pub text: String,
     /// Provider reasoning to echo only in subsequent steps of the same turn.
     pub reasoning_content: Option<String>,
+    /// Signed or encrypted provider blocks, replayed within the current turn only.
+    pub reasoning_items: Vec<Value>,
     pub tool_calls: Vec<AssembledToolCall>,
     /// What the server counted. Its total is the conversation so far with this answer.
     pub tokens: Tokens,
@@ -264,11 +272,16 @@ pub fn stream_chat(
     cancel: &Cancel,
     mut on_delta: impl FnMut(StreamDelta),
 ) -> anyhow::Result<StepResponse> {
-    let url = format!("{}/chat/completions", model.base_url);
+    let endpoint = match model.protocol {
+        Protocol::ChatCompletions => "chat/completions",
+        Protocol::Anthropic => "messages",
+        Protocol::Responses => "responses",
+    };
+    let url = format!("{}/{endpoint}", model.base_url);
     let agent = cancel.http_agent(http_agent);
     // Cancellation during pool initialization could not yet shut it down.
     check_running(cancel)?;
-    let payload = serde_json::to_string(body)?;
+    let payload = super::wire::encode(model.protocol, body)?;
     retry::request(cancel, || {
         let mut req = agent.post(&url).header("Content-Type", "application/json").header("Accept", "text/event-stream");
         if let Some(key) = &model.api_key {
@@ -290,7 +303,7 @@ pub fn stream_chat(
         }
 
         let reader = BufReader::new(response.into_body().into_reader());
-        read_stream(reader, step, cancel, &url, &mut on_delta)
+        read_stream(reader, step, cancel, &url, model.protocol, &mut on_delta)
     })
 }
 
@@ -304,7 +317,7 @@ const LINE_MAX: usize = 4 * 1024 * 1024;
 /// The most that is read of one answer.
 const ANSWER_MAX: usize = 64 * 1024 * 1024;
 /// The most tool calls one answer may make.
-const TOOL_CALLS_MAX: usize = 128;
+pub(super) const TOOL_CALLS_MAX: usize = 128;
 /// How much of an answer that is no event stream is kept, to see what it says.
 const PLAIN_MAX: usize = 1024 * 1024;
 
@@ -317,9 +330,11 @@ fn read_stream(
     step: usize,
     cancel: &Cancel,
     url: &str,
+    protocol: Protocol,
     mut on_delta: impl FnMut(StreamDelta),
 ) -> anyhow::Result<StepResponse> {
     let mut parser = StreamParser::new(step);
+    parser.native = Native::new(protocol);
     let (mut line, mut plain, mut read) = (Vec::new(), Vec::new(), 0usize);
     let mut emit = |deltas: Vec<StreamDelta>| -> anyhow::Result<()> {
         for delta in deltas {
@@ -360,6 +375,12 @@ fn read_stream(
     if !parser.saw_data {
         // No stream: a server that answers with one object, or says what is wrong with status 200.
         let said: Value = serde_json::from_slice(&plain).unwrap_or(Value::Null);
+        if let Some(mut native) = parser.native.take() {
+            let mut deltas = Vec::new();
+            ensure!(native.feed(said, &mut deltas)?, "Incomplete response");
+            emit(deltas)?;
+            return Ok(native.reply);
+        }
         if said["error"].is_object() {
             return Err(retry::event(&said, false).context(url.to_string()));
         }
@@ -388,6 +409,7 @@ fn usage(value: &Value) -> Tokens {
     let output = value["completion_tokens"].as_u64();
     let cached = value["prompt_tokens_details"]["cached_tokens"].as_u64();
     Tokens {
+        cache_write: None,
         total: value["total_tokens"].as_u64().or_else(|| input.map(|p| p.saturating_add(output.unwrap_or_default()))),
         input,
         output,
@@ -535,6 +557,7 @@ fn safe_prefix_len(text: &str, hold_bytes: usize) -> usize {
 
 /// Pure SSE line parser for OpenAI `/v1/chat/completions`.
 pub struct StreamParser {
+    native: Option<Native>,
     step: usize,
     partial: String,
     text: String,
@@ -554,6 +577,7 @@ impl StreamParser {
     pub fn new(step: usize) -> Self {
         Self {
             step,
+            native: None,
             partial: String::new(),
             text: String::new(),
             splitter: ThinkSplitter::default(),
@@ -584,7 +608,7 @@ impl StreamParser {
             };
             self.saw_data = true;
             if data == "[DONE]" {
-                ensure!(self.partial.is_empty(), malformed);
+                ensure!(self.partial.is_empty() && self.native.is_none(), malformed);
                 return Ok(true);
             }
             if !self.partial.is_empty() {
@@ -602,6 +626,9 @@ impl StreamParser {
         };
         let chunk: Value = parsed.context(malformed)?;
         ensure!(chunk.is_object(), malformed);
+        if let Some(native) = &mut self.native {
+            return native.feed(chunk, out);
+        }
         if chunk.get("error").is_some_and(|e| !e.is_null()) {
             return Err(retry::event(&chunk, self.started));
         }
@@ -676,6 +703,9 @@ impl StreamParser {
     }
 
     pub fn finish(mut self, out: &mut Vec<StreamDelta>) -> StepResponse {
+        if let Some(native) = self.native {
+            return native.reply;
+        }
         let start_ix = out.len();
         self.splitter.finish(out);
         for emitted in &out[start_ix..] {
@@ -697,6 +727,7 @@ impl StreamParser {
         StepResponse {
             text: self.text,
             reasoning_content: self.reasoning_content,
+            reasoning_items: Vec::new(),
             tool_calls,
             tokens: self.tokens,
             cut_off: self.cut_off,
@@ -738,7 +769,14 @@ mod tests {
     }
 
     fn stream(body: &str) -> anyhow::Result<StepResponse> {
-        read_stream(std::io::Cursor::new(body.as_bytes().to_vec()), 1, &Cancel::default(), "http://x", |_| {})
+        read_stream(
+            std::io::Cursor::new(body.as_bytes().to_vec()),
+            1,
+            &Cancel::default(),
+            "http://x",
+            Protocol::ChatCompletions,
+            |_| {},
+        )
     }
 
     #[test]
@@ -753,7 +791,9 @@ mod tests {
         }
         let cancel = Cancel::new();
         let reader = BufReader::new(Late(cancel.clone()));
-        assert!(read_stream(reader, 1, &cancel, "http://x", |_| panic!("late event")).is_err());
+        assert!(
+            read_stream(reader, 1, &cancel, "http://x", Protocol::ChatCompletions, |_| panic!("late event")).is_err()
+        );
     }
 
     #[test]
@@ -763,7 +803,7 @@ mod tests {
             let body = format!("data: {}\n\ndata: [DONE]\n", json!({"choices":[{"delta":delta}]}));
             let cancel = Cancel::new();
             let mut seen = Vec::new();
-            let result = read_stream(body.as_bytes(), 1, &cancel, "http://x", |delta| {
+            let result = read_stream(body.as_bytes(), 1, &cancel, "http://x", Protocol::ChatCompletions, |delta| {
                 seen.push(delta);
                 cancel.cancel();
             });
@@ -804,7 +844,10 @@ mod tests {
         assert!(stream(&format!("{over}data: {{")).is_err());
         assert!(stream(&format!("{over}data: {{\ndata: [DONE]\n")).is_err());
         let invalid = b"data: {\"choices\":[{\"delta\":{\"content\":\"\xff\"}}]}\n\ndata: [DONE]\n";
-        assert!(read_stream(invalid.as_slice(), 1, &Cancel::default(), "http://x", |_| {}).is_err());
+        assert!(
+            read_stream(invalid.as_slice(), 1, &Cancel::default(), "http://x", Protocol::ChatCompletions, |_| {})
+                .is_err()
+        );
     }
 
     #[test]
@@ -876,7 +919,8 @@ mod tests {
                 arguments: "{\"path\":\"a.rs\"}".into()
             }]
         );
-        let counted = Tokens { total: Some(1280), input: Some(1200), output: Some(80), cached: Some(1024) };
+        let counted =
+            Tokens { cache_write: None, total: Some(1280), input: Some(1200), output: Some(80), cached: Some(1024) };
         assert_eq!(finished.tokens, counted);
         let more_than_all = json!({"prompt_tokens": 10, "prompt_tokens_details": {"cached_tokens": 25}});
         assert_eq!(usage(&more_than_all).cached, Some(10));
@@ -895,6 +939,7 @@ mod tests {
         extra_body.insert("top_k".into(), json!(20));
         extra_body.insert("chat_template_kwargs".into(), json!({"enable_thinking": true}));
         let model = ResolvedModel {
+            protocol: Default::default(),
             key: "vllm/qwen".into(),
             id: "Qwen/Qwen3".into(),
             base_url: "http://localhost:8000/v1".into(),

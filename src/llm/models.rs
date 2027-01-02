@@ -43,6 +43,8 @@ pub const TEMPLATE: &str = r#"# OpenAI-compatible providers and models for wnk-h
 # default_model = "vllm/Qwen/Qwen3-Coder-30B-A3B-Instruct"
 
 # [providers.vllm]
+# protocol = "chat_completions"  # or "anthropic", "responses"
+# prompt_caching = true  # optional for Anthropic only
 # base_url = "http://127.0.0.1:8000/v1"
 # api_key = "${VLLM_API_KEY}"
 #
@@ -73,10 +75,25 @@ pub struct ModelsBook {
     pub providers: BTreeMap<String, ProviderSpec>,
 }
 
-/// One OpenAI-compatible endpoint (such as a `vllm serve` instance).
+/// The provider wire format. Existing deployments use Chat Completions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
+    #[default]
+    #[serde(alias = "openai", alias = "chat")]
+    ChatCompletions,
+    #[serde(alias = "anthropic_messages")]
+    Anthropic,
+    #[serde(alias = "openai_responses")]
+    Responses,
+}
+
+/// A model API endpoint.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderSpec {
+    pub protocol: Protocol,
+    pub prompt_caching: bool,
     /// Base URL including `/v1` when the server expects it, e.g.
     /// `http://127.0.0.1:8000/v1`.
     pub base_url: String,
@@ -126,6 +143,8 @@ pub struct Price {
     pub input: u64,
     pub output: u64,
     pub cached: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<u64>,
 }
 
 /// A model available for selection by the caller.
@@ -147,6 +166,7 @@ pub struct ModelChoice {
 /// A model resolved for a turn, with `${ENV}` placeholders expanded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedModel {
+    pub protocol: Protocol,
     /// `<provider>/<id>`.
     pub key: String,
     /// Raw model id sent in the JSON body (`model`).
@@ -178,8 +198,18 @@ impl ProviderSpec {
     pub fn endpoint(&self, variable: &dyn Fn(&str) -> Option<String>) -> Endpoint {
         let base_url = expand(self.base_url.trim(), variable).trim_end_matches('/').to_string();
         let api_key = expand(self.api_key.trim(), variable).trim().to_string();
-        let api_key = Some(api_key).filter(|key| !key.is_empty());
-        let headers = self.headers.iter().map(|(k, v)| (k.clone(), expand(v, variable))).collect();
+        let mut api_key = Some(api_key).filter(|key| !key.is_empty());
+        let mut headers: Vec<_> = self.headers.iter().map(|(k, v)| (k.clone(), expand(v, variable))).collect();
+        if self.protocol == Protocol::Anthropic {
+            if let Some(key) = api_key.take()
+                && !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-api-key"))
+            {
+                headers.push(("x-api-key".into(), key));
+            }
+            if !headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("anthropic-version")) {
+                headers.push(("anthropic-version".into(), "2023-06-01".into()));
+            }
+        }
         Endpoint { base_url, api_key, headers }
     }
 }
@@ -213,6 +243,9 @@ impl ModelsBook {
                     "provider \"{provider_id}\": name must be letters, digits, - or _",
                     "供應商「{provider_id}」：名稱只能包含英文字母、數字、- 或 _"
                 ));
+            }
+            if provider.prompt_caching && provider.protocol != Protocol::Anthropic {
+                bail!("prompt_caching requires the anthropic protocol for {provider_id}")
             }
             let url = provider.base_url.trim();
             if !(url.starts_with("http://") || url.starts_with("https://")) {
@@ -342,11 +375,15 @@ impl ModelsBook {
             ));
         }
         let mut extra_body = provider.extra_body.clone();
+        if provider.prompt_caching {
+            extra_body.entry("cache_control".into()).or_insert_with(|| serde_json::json!({"type":"ephemeral"}));
+        }
         for (k, v) in &model.extra_body {
             extra_body.insert(k.clone(), v.clone());
         }
         let id = model.id.clone();
         Ok(ResolvedModel {
+            protocol: provider.protocol,
             key: format!("{provider_id}/{id}"),
             id,
             base_url,

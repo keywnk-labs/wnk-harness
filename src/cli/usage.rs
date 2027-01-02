@@ -292,8 +292,14 @@ mod tests {
             model: "local/chat".into(),
             kind,
             window: 1000,
-            price: Some(Price { input: 100, output: 200, cached: Some(20) }),
-            tokens: Tokens { input: Some(100), output: Some(50), cached: Some(10), total: Some(150) },
+            price: Some(Price { cache_write: None, input: 100, output: 200, cached: Some(20) }),
+            tokens: Tokens {
+                cache_write: None,
+                input: Some(100),
+                output: Some(50),
+                cached: Some(10),
+                total: Some(150),
+            },
         }
     }
 

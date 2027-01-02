@@ -235,7 +235,13 @@ mod tests {
         let result = engine.compact_with("short", None, &Cancel::new(), &mut |event| events.push(event)).unwrap();
         assert!(result.is_none());
         let [crate::Event::Usage(used)] = events.as_slice() else { panic!("{events:?}") };
-        let counted = crate::usage::Tokens { total: Some(590), input: Some(560), output: Some(30), cached: Some(128) };
+        let counted = crate::usage::Tokens {
+            cache_write: None,
+            total: Some(590),
+            input: Some(560),
+            output: Some(30),
+            cached: Some(128),
+        };
         assert_eq!((used.kind, used.tokens), (crate::UsageKind::Compaction, counted));
     }
 }

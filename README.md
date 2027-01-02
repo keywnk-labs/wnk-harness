@@ -169,14 +169,46 @@ It respects longer `Retry-After` values up to a minute and returns the error for
 Once output, usage or a tool call has arrived, a stream error ends the request.
 Chat Completions `reasoning_content` stays in memory for later steps in that turn only.
 
+### Select a provider protocol
+
+Each provider defaults to `protocol = "chat_completions"`. The URL includes the API version
+and the harness appends the request endpoint. Replace the example model IDs with IDs
+available in your account.
+
+```toml
+[providers.claude]
+base_url = "https://api.anthropic.com/v1"
+protocol = "anthropic"
+api_key = "${ANTHROPIC_API_KEY}"
+prompt_caching = true
+[[providers.claude.models]]
+id = "your-claude-id"
+max_tokens = 4096
+
+[providers.openai]
+base_url = "https://api.openai.com/v1"
+protocol = "responses"
+api_key = "${OPENAI_API_KEY}"
+[[providers.openai.models]]
+id = "your-openai-id"
+```
+
+Messages uses `x-api-key` and `anthropic-version`. Optional automatic caching adds
+`cache_control` with type `ephemeral`. The provider decides whether the prefix qualifies.
+Responses sends `store = false` and replays the conversation locally. Both translate
+tool calls, results, images, streamed text and reported usage. Signed thinking and
+encrypted reasoning blocks are reused during the turn and omitted from history.
+Use provider-specific options in `extra_body`.
+
 ## Track usage and cost
 
 Set prices under each `[[providers.local.models]]` entry in `models.toml`. Values are integer US cents per million tokens.
 
 ```toml
-price = { input = 100, output = 200, cached = 20 }
+price = { input = 100, output = 200, cached = 20, cache_write = 125 }
 ```
 
+Anthropic input includes both cache reads and writes. Set the optional cache_write rate for writes.
 The CLI prints a summary on stderr. Cached tokens are included in input and charged once. Without a cache rate
 or a reported cache hit, input is billed at the normal rate for this estimate. Missing prices or missing input/output
 counts show as `N/A`. A partial estimate includes only priced requests. This is an estimate based on provider reports.

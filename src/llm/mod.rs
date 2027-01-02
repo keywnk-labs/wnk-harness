@@ -5,4 +5,8 @@ pub mod client;
 pub mod discovery;
 pub(crate) mod images;
 pub mod models;
+mod native;
+#[cfg(test)]
+mod providers;
 mod retry;
+mod wire;
