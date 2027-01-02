@@ -507,48 +507,68 @@ pub(super) fn run_turn(
         batch_size = response.tool_calls.len();
         // Calls proposed before obtaining a decision cannot act on the answer.
         let question = can_ask.then(|| response.tool_calls.iter().position(|call| call.name == "ask_user")).flatten();
-        for (ix, call) in response.tool_calls.into_iter().enumerate() {
-            let parsed = serde_json::from_str::<Value>(&call.arguments);
-            let key = CallKey {
-                name: call.name.clone(),
-                arguments: parsed.as_ref().map_or_else(|_| call.arguments.clone(), Value::to_string),
-            };
-            let asked = Asked { call: &call, key: &key, cut_off: response.cut_off, known, step, ix };
-            let ran = match question {
-                Some(i) if i == ix => calls.ask(asked, parsed, events),
-                Some(_) => {
-                    let name = &call.name;
-                    let summary = trf!("Skipped {name}: a question comes first", "略過 {name}：先等待提問的回答");
-                    events(Event::ToolCall { id: call.id.clone(), name: name.clone(), summary });
-                    Some(Ran::skipped(threads::BESIDE_QUESTION))
+        let mut start = 0;
+        while start < batch_size {
+            let count = if question.is_some() { 1 } else { calls.group_len(&response.tool_calls[start..]) };
+            let group = &response.tool_calls[start..start + count];
+            let mut items = Vec::with_capacity(count);
+            for (offset, call) in group.iter().enumerate() {
+                let ix = start + offset;
+                let parsed = serde_json::from_str::<Value>(&call.arguments);
+                let key = CallKey {
+                    name: call.name.clone(),
+                    arguments: parsed.as_ref().map_or_else(|_| call.arguments.clone(), Value::to_string),
+                };
+                let asked = Asked { call, key: &key, cut_off: response.cut_off, known, step, ix };
+                let ran = match question {
+                    Some(i) if i == ix => calls.ask(asked, parsed, events).map(Err),
+                    Some(_) => {
+                        let name = &call.name;
+                        let summary = trf!("Skipped {name}: a question comes first", "略過 {name}：先等待提問的回答");
+                        events(Event::ToolCall { id: call.id.clone(), name: name.clone(), summary });
+                        Some(Err(Ran::skipped(threads::BESIDE_QUESTION)))
+                    }
+                    None => calls.prepare(asked, parsed, events),
+                };
+                let Some(item) = ran else { return Ok(()) };
+                items.push((key, item));
+            }
+            let mut results = if count > 1 { calls.parallel(&items, start) } else { Vec::new() };
+            for (offset, (key, item)) in items.into_iter().enumerate() {
+                let call = &group[offset];
+                let asked = Asked { call, key: &key, cut_off: response.cut_off, known, step, ix: start + offset };
+                let Ran { mut outcome, warning, skipped } = match item {
+                    Err(done) => done,
+                    Ok(_) if count > 1 => match results[offset].take() {
+                        Some(outcome) => Ran { outcome, warning: None, skipped: false },
+                        None => Ran::skipped(threads::SUPERSEDED),
+                    },
+                    Ok(approved) => calls.execute(asked, &approved, events),
+                };
+                if shared.is_stopped() {
+                    return Ok(());
                 }
-                None => calls.run(asked, parsed, events),
-            };
-            let Some(Ran { mut outcome, warning, skipped }) = ran else {
-                return Ok(());
-            };
-            if shared.is_stopped() {
-                return Ok(());
-            }
-            // A call that new input or a question replaced did not fail.
-            let stop = !skipped && failures.record(key, &mut outcome);
-            let output = cut(&outcome.output, UI_OUTPUT_MAX);
-            events(Event::ToolResult { id: call.id.clone(), output, failed: outcome.failed, warning });
+                // A call that new input or a question replaced did not fail.
+                let stop = !skipped && failures.record(key, &mut outcome);
+                let output = cut(&outcome.output, UI_OUTPUT_MAX);
+                events(Event::ToolResult { id: call.id.clone(), output, failed: outcome.failed, warning });
 
-            let tool_msg = json!({
-                "role": "tool",
-                "tool_call_id": call.id,
-                "content": outcome.output,
-            });
-            writer.append(&tool_msg)?;
-            messages.push(tool_msg);
-            if stop {
-                let name = call.name;
-                bail!(trf!(
-                    "Stopped after three identical failures of {name}. Check the last result.",
-                    "{name} 連續三次發生相同錯誤，已停止。請檢查最後一次結果。"
-                ));
+                let tool_msg = json!({
+                    "role": "tool",
+                    "tool_call_id": call.id,
+                    "content": outcome.output,
+                });
+                writer.append(&tool_msg)?;
+                messages.push(tool_msg);
+                if stop {
+                    let name = &call.name;
+                    bail!(trf!(
+                        "Stopped after three identical failures of {name}. Check the last result.",
+                        "{name} 連續三次發生相同錯誤，已停止。請檢查最後一次結果。"
+                    ));
+                }
             }
+            start += count;
         }
         if let Some(loaded) = search.as_ref().and_then(|s| s.take_update()) {
             calls.tools.truncate(permanent);
@@ -705,6 +725,7 @@ struct CallKey {
 }
 
 /// One tool call of an answer, and where it stands in the turn.
+#[derive(Clone, Copy)]
 struct Asked<'a> {
     call: &'a AssembledToolCall,
     key: &'a CallKey,
@@ -766,7 +787,64 @@ struct Calls<'a> {
     unsaved: Option<Unsaved>,
 }
 
-impl Calls<'_> {
+struct Approved<'a> {
+    tool: &'a dyn AgentTool,
+    args: Value,
+    action: crate::Action,
+}
+
+impl<'a> Calls<'a> {
+    // A write, question, host callback or interactive tool always separates read groups.
+    fn group_len(&self, batch: &[AssembledToolCall]) -> usize {
+        if self.engine.hook.is_some() {
+            return 1;
+        }
+        batch
+            .iter()
+            .take(4)
+            .take_while(|call| {
+                self.tools.iter().find(|t| t.name() == call.name).is_some_and(|tool| tool.parallel_read())
+            })
+            .count()
+            .max(1)
+    }
+
+    fn parallel(
+        &mut self,
+        items: &[(CallKey, Result<Approved<'a>, Ran>)],
+        start: usize,
+    ) -> Vec<Option<tools::ToolOutcome>> {
+        let ToolContext { workspace, temp_dir, cancel, .. } = self.context;
+        let shared = self.shared;
+        std::thread::scope(|scope| {
+            let jobs = items
+                .iter()
+                .map(|(_, item)| {
+                    let approved = item.as_ref().ok()?;
+                    Some(scope.spawn(move || {
+                        if shared.interrupted() || shared.is_stopped() {
+                            return None;
+                        }
+                        let ctx =
+                            ToolContext { workspace, temp_dir, cancel, writer: Some(&|_, _| bail!("Read-only tool")) };
+                        Some(approved.tool.execute(&approved.args, &ctx))
+                    }))
+                })
+                .collect::<Vec<_>>();
+            jobs.into_iter()
+                .enumerate()
+                .map(|(index, job)| {
+                    let result = job?.join().unwrap_or_else(|_| Some(tools::ToolOutcome::failed("Reader panicked")))?;
+                    let (key, approved) = &items[index];
+                    if let Ok(call) = approved {
+                        self.record(call, key, start + index, &result);
+                    }
+                    Some(result)
+                })
+                .collect()
+        })
+    }
+
     fn ask(&self, asked: Asked<'_>, parsed: serde_json::Result<Value>, events: Emit<'_>) -> Option<Ran> {
         let Asked { call, step, ix, cut_off, .. } = asked;
         events(Event::ToolCall {
@@ -794,14 +872,18 @@ impl Calls<'_> {
         Some(Ran { outcome: tools::ToolOutcome { output, failed: false }, warning: None, skipped: false })
     }
 
-    /// Ask about one call and run it. `None`: the turn was stopped while it waited.
-    fn run(&mut self, asked: Asked<'_>, parsed: serde_json::Result<Value>, events: Emit<'_>) -> Option<Ran> {
+    /// Get the approval before scheduling any work, one question at a time.
+    fn prepare(
+        &mut self,
+        asked: Asked<'_>,
+        parsed: serde_json::Result<Value>,
+        events: Emit<'_>,
+    ) -> Option<Result<Approved<'a>, Ran>> {
         if self.shared.is_stopped() {
             return None;
         }
         let Asked { call, key, cut_off, known, step, ix } = asked;
-        let (engine, tools, thread_id, root, parent) =
-            (self.engine, self.tools.as_slice(), self.thread_id, self.root, self.parent);
+        let (tools, thread_id, root, parent) = (self.tools.as_slice(), self.thread_id, self.root, self.parent);
         let ready = match tools.iter().copied().find(|tool| tool.name() == call.name) {
             None => {
                 let names: Vec<_> = tools.iter().map(|tool| tool.name()).collect();
@@ -816,7 +898,7 @@ impl Calls<'_> {
             Ok(ready) => ready,
             Err(error) => {
                 events(Event::ToolCall { id: call.id.clone(), name: call.name.clone(), summary: cut(&error, 120) });
-                return Some(Ran::failed(error));
+                return Some(Err(Ran::failed(error)));
             }
         };
         let plan = tool.describe(&args, self.context.workspace);
@@ -873,12 +955,22 @@ impl Calls<'_> {
             return None;
         }
         if let Some(why) = refusal {
-            return Some(Ran { outcome: tools::ToolOutcome::failed(why), warning: None, skipped: superseded });
+            return Some(Err(Ran { outcome: tools::ToolOutcome::failed(why), warning: None, skipped: superseded }));
         }
+        if tool.parallel_read() && !matches!(plan.action, crate::Action::Read(_)) {
+            return Some(Err(Ran::failed("Expected a read-only action".into())));
+        }
+        Some(Ok(Approved { tool, args, action: plan.action }))
+    }
+
+    fn execute(&mut self, asked: Asked<'_>, approved: &Approved<'_>, events: Emit<'_>) -> Ran {
+        let Asked { call, key, step, ix, .. } = asked;
+        let (engine, thread_id, root, parent) = (self.engine, self.thread_id, self.root, self.parent);
+        let Approved { tool, args, action } = approved;
         let threads = engine.threads();
         // A tool resolves its path again as it runs. A link may have changed since the approval.
         let write = |path: &Path, text: &str| -> anyhow::Result<()> {
-            let approved = match &plan.action {
+            let approved = match action {
                 crate::Action::Write(paths) => paths.iter().any(|approved| approved == path),
                 _ => false,
             };
@@ -890,17 +982,16 @@ impl Calls<'_> {
             }
         };
         let context = ToolContext { writer: Some(&write), ..self.context };
-        let invocation = super::hooks::HookCall {
-            session: thread_id,
-            tool: &call.name,
-            args: &args,
-            action: &plan.action,
-            context: &context,
-        };
+        let invocation =
+            super::hooks::HookCall { session: thread_id, tool: &call.name, args, action, context: &context };
         let mut looked_at = None;
         let (result, warning) = engine.run_approved(&invocation, || {
             let mut round = 0_u64;
             let mut host = |event| match event {
+                tools::ToolEvent::Output { stderr, text } => {
+                    events(Event::ToolOutput { id: call.id.clone(), stderr, text });
+                    None
+                }
                 tools::ToolEvent::Task { task_id, status, message } => {
                     events(Event::ToolTask { id: call.id.clone(), task_id, status, message });
                     None
@@ -921,7 +1012,7 @@ impl Calls<'_> {
                     }
                 }
             };
-            let (outcome, image) = tool.execute_with(&args, &context, &mut host);
+            let (outcome, image) = tool.execute_with(args, &context, &mut host);
             if self.vision
                 && !outcome.failed
                 && let Some(bytes) = image
@@ -939,18 +1030,22 @@ impl Calls<'_> {
         if let Some(bytes) = looked_at {
             events(Event::ToolImage { id: call.id.clone(), bytes });
         }
-        if call.name == "read"
+        self.record(approved, key, ix, &result);
+        Ran { outcome: result, warning, skipped: false }
+    }
+
+    fn record(&mut self, call: &Approved<'_>, key: &CallKey, ix: usize, result: &tools::ToolOutcome) {
+        if key.name == "read"
             && !result.failed
-            && let crate::Action::Read(paths) = &plan.action
+            && let crate::Action::Read(paths) = &call.action
             && let [path] = paths.as_slice()
         {
             self.reads.push((ix, path.clone()));
-        } else if tool.stable_result() {
-            self.progress.inspect(&key.name, &key.arguments, &result);
+        } else if call.tool.stable_result() {
+            self.progress.inspect(&key.name, &key.arguments, result);
         } else {
-            self.progress.record(&call.name, &args, &plan.action, &result);
+            self.progress.record(&key.name, &call.args, &call.action, result);
         }
-        Some(Ran { outcome: result, warning, skipped: false })
     }
 
     /// The model learns how a save went only before its next answer. Thus a save in a later answer replaces a

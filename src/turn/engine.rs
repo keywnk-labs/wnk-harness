@@ -1474,6 +1474,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn independent_approved_reads_overlap_and_keep_call_order() {
+        use crate::tools::{ToolContext, ToolOutcome, ToolPlan};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Reader(AtomicUsize);
+        impl AgentTool for Reader {
+            fn name(&self) -> &str {
+                "peek"
+            }
+            fn description(&self) -> &str {
+                "read a snapshot"
+            }
+            fn parameters(&self) -> Value {
+                json!({})
+            }
+            fn parallel_read(&self) -> bool {
+                true
+            }
+            fn describe(&self, _: &Value, workspace: &std::path::Path) -> ToolPlan {
+                ToolPlan { action: Action::Read(vec![workspace.into()]), summary: "peek".into(), detail: String::new() }
+            }
+            fn execute(&self, args: &Value, _: &ToolContext<'_>) -> ToolOutcome {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let start = std::time::Instant::now();
+                while self.0.load(Ordering::SeqCst) < 2 && start.elapsed() < Duration::from_secs(2) {
+                    std::thread::yield_now()
+                }
+                ToolOutcome { failed: self.0.load(Ordering::SeqCst) != 2, output: args.to_string() }
+            }
+        }
+        let reads = (0..2)
+            .map(|i| json!({"index":i,"id":i.to_string(),"function":{"name":"peek","arguments":i.to_string()}}))
+            .collect::<Vec<_>>();
+        let (engine, _, req) = scripted(vec![
+            answer(json!({"tool_calls":reads}), "tool_calls"),
+            answer(json!({"content":"done"}), "stop"),
+        ]);
+        let events = run(&engine.with_tools(vec![Box::new(Reader(AtomicUsize::new(0)))]), req, true);
+        let results = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ToolResult { id, failed: false, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(results, ["0", "1"], "{events:?}");
+    }
+
+    #[test]
     fn reasoning_content_is_only_echoed_in_the_current_turn() {
         let first = answer(
             json!({"reasoning_content":"private","tool_calls":[{"id":"a","function":{"name":"list","arguments":"{}"}}]}),

@@ -42,12 +42,27 @@ impl std::fmt::Display for TaskStatus {
 
 /// An approved tool may need information from the host while it runs.
 pub enum ToolEvent {
+    Output {
+        stderr: bool,
+        text: String,
+    },
     /// A durable remote task handle and a change in its lifecycle.
-    Task { task_id: String, status: TaskStatus, message: Option<String> },
+    Task {
+        task_id: String,
+        status: TaskStatus,
+        message: Option<String>,
+    },
     /// A progress update for the active call. The host's return value is ignored.
-    Progress { progress: f64, total: Option<f64>, message: Option<String> },
+    Progress {
+        progress: f64,
+        total: Option<f64>,
+        message: Option<String>,
+    },
     /// A reply goes to the tool only. None declines the request.
-    Input { question: String, options: Vec<String> },
+    Input {
+        question: String,
+        options: Vec<String>,
+    },
 }
 
 /// Execution environment handed to a tool after approval.
@@ -116,6 +131,11 @@ pub trait AgentTool: Send + Sync {
     /// the conversation says no: a record of progress, or a lookup in what the host already gave.
     fn needs_approval(&self) -> bool {
         true
+    }
+    /// Opt into parallel execution of independent text reads. The engine calls
+    /// `execute` directly, with no file writer or host input, for these calls.
+    fn parallel_read(&self) -> bool {
+        false
     }
     /// Execute the tool after approval. A file change goes through [`ToolContext::write`].
     fn execute(&self, args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome;

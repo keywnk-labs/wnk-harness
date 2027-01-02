@@ -17,6 +17,10 @@ pub(super) enum Browse {
 }
 
 impl AgentTool for Browse {
+    fn parallel_read(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         match self {
             Self::List => "list",

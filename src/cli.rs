@@ -499,6 +499,10 @@ impl Turn<'_> {
                         }
                     }
                 },
+                Event::ToolOutput { text, .. } => {
+                    write!(notes, "{text}")?;
+                    notes.flush()?;
+                }
                 Event::ToolTask { task_id, status, message, .. } => {
                     let message = message.unwrap_or_default();
                     writeln!(notes, "    MCP {task_id} · {status} {message}")?;

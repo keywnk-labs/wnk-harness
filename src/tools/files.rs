@@ -33,6 +33,10 @@ pub(crate) fn read_lines(output: &str) -> impl Iterator<Item = (usize, &str)> {
 }
 
 impl AgentTool for ReadTool {
+    fn parallel_read(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "read"
     }

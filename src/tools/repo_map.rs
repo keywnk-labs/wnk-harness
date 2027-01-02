@@ -19,6 +19,10 @@ const MAX_FILES: usize = 32;
 pub(super) struct RepoMap;
 
 impl AgentTool for RepoMap {
+    fn parallel_read(&self) -> bool {
+        true
+    }
+
     fn name(&self) -> &str {
         "repo_map"
     }

@@ -160,6 +160,12 @@ pub enum Event {
         status: tools::TaskStatus,
         message: Option<String>,
     },
+    /// A live stdout or stderr chunk. Only the bounded final result enters history.
+    ToolOutput {
+        id: String,
+        stderr: bool,
+        text: String,
+    },
     /// Live progress for an approved tool. Never appended to conversation history.
     ToolProgress {
         id: String,
