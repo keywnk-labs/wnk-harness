@@ -112,7 +112,7 @@ impl Engine {
     ) -> anyhow::Result<Option<Compacted>> {
         let _writer = self.threads().writer(id)?;
         let route = if model.is_none() { self.models.load().map_err(anyhow::Error::msg)?.routing } else { None };
-        let model = self.resolve_model(model.or_else(|| route.as_ref().map(|r| r.fast.as_str())))?;
+        let model = self.resolve_model(model.or_else(|| route.as_ref().map(|r| r.for_summary())))?;
         Ok(self.summarize(id, &model, cancel, events)?.map(|(view, by_model)| Compacted {
             notes: format!("{}\n{}", tree::text(&view[1]), tree::text(&view[2])),
             by_model,
@@ -143,7 +143,7 @@ impl Engine {
             return Ok(None);
         }
         let helper = match self.routing() {
-            Some(route) if route.fast != model.key => Some(self.resolve_model(Some(&route.fast))?),
+            Some(route) if route.for_summary() != model.key => Some(self.resolve_model(Some(route.for_summary()))?),
             _ => None,
         };
         let model = helper.as_ref().unwrap_or(model);

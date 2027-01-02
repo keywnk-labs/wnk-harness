@@ -83,7 +83,7 @@ impl AgentTool for Subagent<'_> {
             workspace: Some(ctx.workspace.into()),
             project_rules: true,
             model: match self.engine.routing(){
-                Some(route)=>(!edit).then(||route.fast.clone()),
+                Some(route)=>route.for_child(edit).map(str::to_owned),
                 None=>self.model.map(str::to_owned),
             },
             effort: self.effort.map(str::to_owned),

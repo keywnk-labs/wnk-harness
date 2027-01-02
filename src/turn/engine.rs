@@ -283,7 +283,7 @@ impl Engine {
                 // An explicit model keeps delegated work on the same provider.
                 book.routing = None;
             } else if let Some(route) = &book.routing {
-                request.model = route.select(&request).map(str::to_owned);
+                request.model = route.for_turn(&request).map(str::to_owned);
             }
             engine.turn_models = Some(Arc::new(book));
             let subagent = super::subagent::Subagent {

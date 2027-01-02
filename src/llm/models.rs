@@ -78,15 +78,27 @@ pub struct Routing {
     pub fast_max_chars: usize,
 }
 
+/// Every choice between the two models is made here. `None` is the default model. A turn whose
+/// model the user named is not routed at all: it and the work it delegates stay with that model.
 impl Routing {
-    /// The fast model, for a turn that it suits. `None`: the default model.
-    pub(crate) fn select(&self, request: &crate::Request) -> Option<&str> {
+    /// For a turn: the fast model if the request suits it.
+    pub(crate) fn for_turn(&self, request: &crate::Request) -> Option<&str> {
         let effort = request.effort.as_deref().unwrap_or("").trim();
         let short = self.fast_max_chars > 0
             && request.resume.is_none()
             && request.prompt.chars().count() <= self.fast_max_chars;
         let fast = request.images.is_empty() && (matches!(effort, "low" | "minimal") || (effort.is_empty() && short));
         fast.then_some(self.fast.as_str())
+    }
+
+    /// For work that a turn delegates: the fast model to look, the default one to change files.
+    pub(crate) fn for_child(&self, edit: bool) -> Option<&str> {
+        (!edit).then_some(self.fast.as_str())
+    }
+
+    /// For the summary of a conversation.
+    pub(crate) fn for_summary(&self) -> &str {
+        &self.fast
     }
 }
 
