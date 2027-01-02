@@ -560,16 +560,15 @@ pub(super) fn run_turn(
                 let Some(item) = ran else { return Ok(()) };
                 items.push((key, item));
             }
-            let mut results = if count > 1 { calls.parallel(&items, start) } else { Vec::new() };
+            let mut results = if count > 1 { calls.parallel(group, &items, start) } else { Vec::new() };
             for (offset, (key, item)) in items.into_iter().enumerate() {
                 let call = &group[offset];
                 let asked = Asked { call, key: &key, cut_off: response.cut_off, known, step, ix: start + offset };
                 let Ran { mut outcome, warning, skipped } = match item {
                     Prepared::Done(done) => done,
-                    Prepared::Approved(_) if count > 1 => match results[offset].take() {
-                        Some(outcome) => Ran { outcome, warning: None, skipped: false },
-                        None => Ran::skipped(threads::SUPERSEDED),
-                    },
+                    Prepared::Approved(_) if count > 1 => {
+                        results[offset].take().unwrap_or_else(|| Ran::skipped(threads::SUPERSEDED))
+                    }
                     Prepared::Approved(approved) => calls.execute(asked, &approved, events),
                 };
                 if shared.is_stopped() {
@@ -836,11 +835,8 @@ struct Approved<'a> {
 }
 
 impl<'a> Calls<'a> {
-    // A write, question, host callback or interactive tool always separates read groups.
+    // A write, a question or an interactive tool always separates read groups.
     fn group_len(&self, batch: &[AssembledToolCall]) -> usize {
-        if self.engine.hook.is_some() {
-            return 1;
-        }
         batch
             .iter()
             .take(4)
@@ -851,9 +847,17 @@ impl<'a> Calls<'a> {
             .max(1)
     }
 
-    fn parallel(&mut self, items: &[(CallKey, Prepared<'a>)], start: usize) -> Vec<Option<tools::ToolOutcome>> {
+    /// Run the approved reads of a group at the same time, each with the hooks of the engine around
+    /// it. `None`: the call was not approved, or new input took its place before it ran.
+    fn parallel(
+        &mut self,
+        group: &[AssembledToolCall],
+        items: &[(CallKey, Prepared<'a>)],
+        start: usize,
+    ) -> Vec<Option<Ran>> {
         let ToolContext { workspace, temp_dir, cancel, .. } = self.context;
-        let (shared, versions) = (self.shared, &self.engine.turn.versions);
+        let (engine, shared, session) = (self.engine, self.shared, self.thread_id);
+        let versions = &engine.turn.versions;
         std::thread::scope(|scope| {
             let jobs = items
                 .iter()
@@ -863,34 +867,46 @@ impl<'a> Calls<'a> {
                         if shared.interrupted() || shared.is_stopped() {
                             return None;
                         }
-                        let ctx =
+                        let context =
                             ToolContext { workspace, temp_dir, cancel, writer: Some(&|_, _| bail!("Read-only tool")) };
-                        Some(
-                            approved
-                                .tool
-                                .execute_with(&approved.args, &ctx, &mut |event| {
-                                    if let tools::ToolEvent::FileRead { path, digest } = event {
-                                        versions.observe(path, digest);
-                                    }
-                                    None
-                                })
-                                .0,
-                        )
+                        let Approved { tool, args, action } = approved;
+                        let call =
+                            super::hooks::HookCall { session, tool: tool.name(), args, action, context: &context };
+                        let mut notes = Vec::new();
+                        let (outcome, warning) = engine.run_approved(&call, &mut notes, || {
+                            let mut host = |event| {
+                                if let tools::ToolEvent::FileRead { path, digest } = event {
+                                    versions.observe(path, digest);
+                                }
+                                None
+                            };
+                            tool.execute_with(args, &context, &mut host).0
+                        });
+                        Some((outcome, warning, notes))
                     }))
                 })
                 .collect::<Vec<_>>();
             jobs.into_iter()
                 .enumerate()
                 .map(|(index, job)| {
-                    let result = job?.join().unwrap_or_else(|_| Some(tools::ToolOutcome::failed("Reader panicked")))?;
-                    let (key, approved) = &items[index];
-                    if let Prepared::Approved(call) = approved {
-                        self.record(call, key, start + index, &result);
+                    let failed = |_| Some((tools::ToolOutcome::failed("Reader panicked"), None, Vec::new()));
+                    let (outcome, warning, notes) = job?.join().unwrap_or_else(failed)?;
+                    let (key, item) = &items[index];
+                    if let Prepared::Approved(call) = item {
+                        self.record(call, key, start + index, &outcome);
                     }
-                    Some(result)
+                    self.hook_notes(&group[index], notes);
+                    Some(Ran { outcome, warning, skipped: false })
                 })
                 .collect()
         })
+    }
+
+    /// What the hooks said of `call`, for the model to read after the results of the batch.
+    fn hook_notes(&mut self, call: &AssembledToolCall, notes: Vec<String>) {
+        for note in notes {
+            self.feedback.push(format!("Hook feedback for {} ({}): {}", call.name, call.id, cut(&note, 4000)));
+        }
     }
 
     fn ask(&self, asked: Asked<'_>, parsed: serde_json::Result<Value>, events: Emit<'_>) -> Option<Ran> {
@@ -1096,9 +1112,7 @@ impl<'a> Calls<'a> {
                 events(Event::Diagnostics { id: call.id.clone(), path: path.clone(), text });
             }
         }
-        for note in feedback {
-            self.feedback.push(format!("Hook feedback for {} ({}): {}", call.name, call.id, cut(&note, 4000)));
-        }
+        self.hook_notes(call, feedback);
         if tool.saves() {
             self.saved(step, &result);
         }

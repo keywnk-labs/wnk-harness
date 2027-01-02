@@ -1665,11 +1665,30 @@ id="quick"
         let reads = (0..2)
             .map(|i| json!({"index":i,"id":i.to_string(),"function":{"name":"peek","arguments":i.to_string()}}))
             .collect::<Vec<_>>();
-        let (engine, _, req) = scripted(vec![
+        let (engine, server, req) = scripted(vec![
             answer(json!({"tool_calls":reads}), "tool_calls"),
             answer(json!({"content":"done"}), "stop"),
         ]);
-        let events = run(&engine.with_tools(vec![Box::new(Reader(AtomicUsize::new(0)))]), req, true);
+        // A hook is around each of the reads, and they still overlap.
+        struct Count(Arc<AtomicUsize>);
+        impl crate::turn::hooks::ToolHook for Count {
+            fn after(
+                &self,
+                call: &crate::turn::hooks::HookCall<'_>,
+                _: &ToolOutcome,
+            ) -> anyhow::Result<Option<String>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Some(format!("seen {}", call.args)))
+            }
+        }
+        let seen = Arc::new(AtomicUsize::new(0));
+        let engine = engine.with_tools(vec![Box::new(Reader(AtomicUsize::new(0)))]).with_hook(Count(seen.clone()));
+        let events = run(&engine, req, true);
+        assert_eq!(seen.load(Ordering::SeqCst), 2);
+        let sent = server.requests.lock().unwrap()[1]["messages"].to_string();
+        assert!(
+            sent.contains("Hook feedback for peek (0): seen 0") && sent.contains("Hook feedback for peek (1): seen 1")
+        );
         let results = events
             .iter()
             .filter_map(|e| match e {
