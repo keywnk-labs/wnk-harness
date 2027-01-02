@@ -42,6 +42,11 @@ impl std::fmt::Display for TaskStatus {
 
 /// An approved tool may need information from the host while it runs.
 pub enum ToolEvent {
+    /// Digest of the actual bytes read, including any lines outside the requested page.
+    FileRead {
+        path: PathBuf,
+        digest: [u8; 32],
+    },
     Output {
         stderr: bool,
         text: String,
@@ -132,8 +137,8 @@ pub trait AgentTool: Send + Sync {
     fn needs_approval(&self) -> bool {
         true
     }
-    /// Opt into parallel execution of independent text reads. The engine calls
-    /// `execute` directly, with no file writer or host input, for these calls.
+    /// Opt into parallel execution of independent text reads. Workers have no write access,
+    /// images, progress notifications or user input.
     fn parallel_read(&self) -> bool {
         false
     }

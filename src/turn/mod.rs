@@ -12,3 +12,4 @@ pub(crate) mod question;
 pub(crate) mod runner;
 mod subagent;
 pub mod threads;
+mod versions;

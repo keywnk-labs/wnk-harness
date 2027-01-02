@@ -1474,6 +1474,33 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stale_partial_read_protects_later_turn_and_rereading_allows_write() {
+        let read = tool("read", json!({"path":"note","limit":1}));
+        let write = tool("write", json!({"path":"note","content":"updated"}));
+        let done = answer(json!({"content":"done"}), "stop");
+        let (engine, server, mut req) =
+            scripted(vec![read.clone(), done.clone(), write.clone(), done.clone(), read, write, done]);
+        let file = req.workspace.as_ref().unwrap().join("note");
+        std::fs::write(&file, "a\nb").unwrap();
+        let first = run(&engine, req.clone(), true);
+        req.resume = first
+            .iter()
+            .find_map(|e| if let Event::Started { session, .. } = e { Some(session.clone()) } else { None });
+        std::fs::write(&file, "a\nc").unwrap();
+        let events = run(&engine, req.clone(), true);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e,Event::ToolResult{failed:true,output,..} if output.contains("Stale read"))),
+            "{events:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nc");
+        run(&engine, req, true);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "updated");
+        assert!(!server.requests.lock().unwrap().iter().any(|r| r.to_string().contains("_wnk_versions")));
+    }
+
+    #[test]
     fn independent_approved_reads_overlap_and_keep_call_order() {
         use crate::tools::{ToolContext, ToolOutcome, ToolPlan};
         use std::sync::atomic::{AtomicUsize, Ordering};

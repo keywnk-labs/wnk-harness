@@ -10,6 +10,7 @@
 //! `--home` (one folder for everything), or `--models` and `--threads` each.
 //! The CLI applies its permission mode to each tool approval.
 
+mod git;
 mod hooks;
 mod input;
 mod mcp;
@@ -394,6 +395,7 @@ impl Turn<'_> {
                 return Ok(Ended { failed: true, ..Ended::default() });
             }
         };
+        git::include(&mut request);
         let mut steering = Steering::new(keyboard);
         let connections = if mode.restricted() {
             Vec::new()

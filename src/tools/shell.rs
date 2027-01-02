@@ -117,7 +117,7 @@ impl StdShell {
     }
 }
 
-fn run_command(
+pub(crate) fn run_command(
     mut cmd: Command,
     ctx: &ToolContext<'_>,
     timeout: Duration,

@@ -55,6 +55,7 @@ pub(super) fn for_model(messages: &mut [Value]) {
     for message in messages.iter_mut().filter_map(Value::as_object_mut) {
         message.remove(TRUNCATED);
         message.remove(INPUT);
+        message.remove(super::versions::FIELD);
     }
 }
 

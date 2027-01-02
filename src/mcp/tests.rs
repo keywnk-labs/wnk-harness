@@ -672,7 +672,10 @@ fn url_elicitation_requires_explicit_completion() {
     let conn = open(&settings("url"), dir.path()).unwrap();
     let out = conn
         .call_with("echo", &json!({}), &Cancel::new(), &mut |event| match event {
-            ToolEvent::Output { .. } | ToolEvent::Progress { .. } | ToolEvent::Task { .. } => None,
+            ToolEvent::FileRead { .. }
+            | ToolEvent::Output { .. }
+            | ToolEvent::Progress { .. }
+            | ToolEvent::Task { .. } => None,
             ToolEvent::Input { question, options } => {
                 assert!(question.contains("https://example.com/approve"));
                 Some(options[0].clone())

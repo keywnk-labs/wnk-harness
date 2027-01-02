@@ -69,6 +69,26 @@ impl AgentTool for ReadTool {
     }
 
     fn execute(&self, args: &Value, ctx: &ToolContext<'_>) -> ToolOutcome {
+        self.read(args, ctx, &mut |_| None)
+    }
+
+    fn execute_with(
+        &self,
+        args: &Value,
+        ctx: &ToolContext<'_>,
+        host: &mut dyn FnMut(super::ToolEvent) -> Option<String>,
+    ) -> (ToolOutcome, Option<Vec<u8>>) {
+        (self.read(args, ctx, host), None)
+    }
+}
+
+impl ReadTool {
+    fn read(
+        &self,
+        args: &Value,
+        ctx: &ToolContext<'_>,
+        host: &mut dyn FnMut(super::ToolEvent) -> Option<String>,
+    ) -> ToolOutcome {
         let raw = str_arg(args, "path");
         if raw.trim().is_empty() {
             return ToolOutcome::failed("Error: `path` is required.");
@@ -86,6 +106,10 @@ impl AgentTool for ReadTool {
 
         let lines: Vec<&str> = text.lines().collect();
         let total = lines.len();
+        if total == 0 || offset <= total {
+            use sha2::Digest;
+            host(super::ToolEvent::FileRead { path, digest: sha2::Sha256::digest(text.as_bytes()).into() });
+        }
         if total == 0 {
             return ToolOutcome { output: "(empty file)".into(), failed: false };
         }
@@ -122,7 +146,7 @@ impl AgentTool for ReadTool {
 }
 
 /// The text of the file at `path`, or what the model is told instead.
-fn read_text(path: &Path) -> Result<String, String> {
+pub(super) fn read_text(path: &Path) -> Result<String, String> {
     let failed = |error: std::io::Error| format!("Error reading {}: {error}", path.display());
     let file = fs::File::open(path).map_err(failed)?;
     let size = file.metadata().map_err(failed)?.len();

@@ -42,6 +42,7 @@ const UI_OUTPUT_MAX: usize = 4_000;
 /// Shared handle between the running turn thread and [`TurnHandle`].
 pub(crate) struct Shared {
     pub(super) cancel: Cancel,
+    versions: super::versions::Versions,
     // None closes the handle atomically with the final check for more input.
     steering: Mutex<Option<Vec<Input>>>,
     replies: Mutex<Replies>,
@@ -87,6 +88,7 @@ impl Shared {
     pub(super) fn new() -> Self {
         Self {
             cancel: Cancel::new(),
+            versions: Default::default(),
             steering: Mutex::new(Some(Vec::new())),
             replies: Mutex::default(),
             changed: Condvar::new(),
@@ -287,6 +289,7 @@ pub(super) fn run_turn(
     let writer = threads.writer(thread_id)?;
     let mut messages = if request.resume.is_some() {
         let mut messages = writer.load()?;
+        shared.versions.restore(&messages);
         let repaired = threads::mend(&mut messages);
         if messages.first().is_none_or(|msg| msg["role"] != "system") {
             bail!("{}: missing system message", crate::CONVERSATION_LOST);
@@ -553,12 +556,16 @@ pub(super) fn run_turn(
                 let output = cut(&outcome.output, UI_OUTPUT_MAX);
                 events(Event::ToolResult { id: call.id.clone(), output, failed: outcome.failed, warning });
 
-                let tool_msg = json!({
+                let mut tool_msg = json!({
                     "role": "tool",
                     "tool_call_id": call.id,
                     "content": outcome.output,
                 });
+                if parent.is_none() {
+                    shared.versions.annotate(&mut tool_msg);
+                }
                 writer.append(&tool_msg)?;
+                threads::for_model(std::slice::from_mut(&mut tool_msg));
                 messages.push(tool_msg);
                 if stop {
                     let name = &call.name;
@@ -827,7 +834,17 @@ impl<'a> Calls<'a> {
                         }
                         let ctx =
                             ToolContext { workspace, temp_dir, cancel, writer: Some(&|_, _| bail!("Read-only tool")) };
-                        Some(approved.tool.execute(&approved.args, &ctx))
+                        Some(
+                            approved
+                                .tool
+                                .execute_with(&approved.args, &ctx, &mut |event| {
+                                    if let tools::ToolEvent::FileRead { path, digest } = event {
+                                        shared.versions.observe(path, digest);
+                                    }
+                                    None
+                                })
+                                .0,
+                        )
                     }))
                 })
                 .collect::<Vec<_>>();
@@ -975,11 +992,13 @@ impl<'a> Calls<'a> {
                 _ => false,
             };
             anyhow::ensure!(approved, "The approved path changed");
-            if path.starts_with(root) {
-                threads.write_file(parent.unwrap_or(thread_id), path, text)
-            } else {
-                Ok(std::fs::write(path, text)?)
-            }
+            self.shared.versions.write(path, text, || {
+                if path.starts_with(root) {
+                    threads.write_file(parent.unwrap_or(thread_id), path, text)
+                } else {
+                    Ok(std::fs::write(path, text)?)
+                }
+            })
         };
         let context = ToolContext { writer: Some(&write), ..self.context };
         let invocation =
@@ -988,6 +1007,10 @@ impl<'a> Calls<'a> {
         let (result, warning) = engine.run_approved(&invocation, || {
             let mut round = 0_u64;
             let mut host = |event| match event {
+                tools::ToolEvent::FileRead { path, digest } => {
+                    self.shared.versions.observe(path, digest);
+                    None
+                }
                 tools::ToolEvent::Output { stderr, text } => {
                     events(Event::ToolOutput { id: call.id.clone(), stderr, text });
                     None

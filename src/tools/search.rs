@@ -1,5 +1,7 @@
 //! Bounded, read-only project navigation without a command interpreter.
-use std::{fs, path::Path};
+#[cfg(test)]
+use std::fs;
+use std::path::Path;
 
 use globset::Glob;
 use ignore::WalkBuilder;
@@ -32,7 +34,7 @@ impl AgentTool for Browse {
         match self {
             Self::List => "List immediate files and folders. Hidden and ignored entries are skipped.",
             Self::Search => {
-                "Find files recursively by glob, or literal text in UTF-8 files with line numbers. Skips hidden, ignored and large files, and the text of key and credential files."
+                "Find files recursively by glob, or literal text / regex in UTF-8 files with line numbers. Skips hidden, ignored and large files, and the text of key and credential files."
             }
         }
     }
@@ -45,8 +47,12 @@ impl AgentTool for Browse {
         if matches!(self, Self::Search) {
             fields["glob"] =
                 json!({"type":"string", "description":"File pattern relative to path, e.g. *.rs or src/**/*.rs."});
-            fields["query"] =
-                json!({"type":"string","description":"Case-sensitive literal. Omit to list matching files."});
+            fields["query"] = json!({"type":"string","description":"Literal by default. Omit to list matching files."});
+            fields["regex"] =
+                json!({"type":"boolean","default":false,"description":"Use a Rust regular expression per line."});
+            fields["ignore_case"] = json!({"type":"boolean","default":false});
+            fields["context"] =
+                json!({"type":"integer","minimum":0,"maximum":20,"description":"Lines before and after a match."});
         }
         json!({"type":"object","properties":fields})
     }
@@ -81,6 +87,15 @@ impl Browse {
         anyhow::ensure!(root.is_dir(), "Not a directory: {}", root.display());
         let list = matches!(self, Self::List);
         let query = str_arg(args, "query");
+        let context = args["context"].as_u64().unwrap_or(0).min(20) as usize;
+        let ignore_case = args["ignore_case"] == true;
+        let re = if !list && !query.is_empty() && (args["regex"] == true || ignore_case) {
+            let pattern = if args["regex"] == true { query.into() } else { regex::escape(query) };
+            Some(regex::RegexBuilder::new(&pattern).case_insensitive(ignore_case).size_limit(2 * 1024 * 1024).build()?)
+        } else {
+            None
+        };
+        let matches = |line: &str| re.as_ref().map_or_else(|| line.contains(query), |regex| regex.is_match(line));
         let pattern = str_arg(args, "glob");
         let glob = (!list && !pattern.is_empty()).then(|| Glob::new(pattern)).transpose()?.map(|g| g.compile_matcher());
         let mut left = args["limit"].as_u64().unwrap_or(50).clamp(1, 200);
@@ -144,7 +159,7 @@ impl Browse {
                 skipped += 1;
                 continue;
             }
-            let Ok(text) = fs::read_to_string(path) else {
+            let Ok(text) = super::files::read_text(path) else {
                 skipped += 1;
                 continue;
             };
@@ -152,10 +167,36 @@ impl Browse {
                 skipped += 1;
                 continue;
             }
-            for (i, line) in text.lines().enumerate().filter(|(_, line)| line.contains(query)) {
-                output.push_str(&format!("{name}:{}: {}\n", i + 1, cut(line, 400)));
-                left -= 1;
-                if left == 0 || output.len() >= OUTPUT_CHAR_CAP {
+            let mut before = std::collections::VecDeque::new();
+            let mut after = 0;
+            for (i, line) in text.lines().enumerate() {
+                if ctx.cancel.is_cancelled() {
+                    anyhow::bail!("Stopped")
+                }
+                let hit = left > 0 && matches(line);
+                if hit {
+                    while let Some((n, previous)) = before.pop_front() {
+                        output.push_str(&format!("{name}-{n}- {}\n", cut(previous, 400)));
+                        if output.len() >= OUTPUT_CHAR_CAP {
+                            break;
+                        }
+                    }
+                    if output.len() >= OUTPUT_CHAR_CAP {
+                        break;
+                    }
+                    output.push_str(&format!("{name}:{}: {}\n", i + 1, cut(line, 400)));
+                    left -= 1;
+                    after = context;
+                } else if after > 0 {
+                    output.push_str(&format!("{name}-{}- {}\n", i + 1, cut(line, 400)));
+                    after -= 1;
+                } else if context > 0 {
+                    before.push_back((i + 1, line));
+                    if before.len() > context {
+                        before.pop_front();
+                    }
+                }
+                if left == 0 && after == 0 || output.len() >= OUTPUT_CHAR_CAP {
                     break;
                 }
             }
@@ -200,6 +241,12 @@ mod tests {
         let found = search(json!({"query":"needle","glob":"*.rs","limit":1}));
         assert!(found.output.starts_with("src/lib.rs:2: needle\n[Result limit"), "{found:?}");
         assert!(search(json!({"glob":"["})).failed);
+        let regex = search(json!({"glob":"*.rs","query":"^NEE.+","regex":true,"ignore_case":true,"context":1}));
+        assert_eq!(regex.output, "src/lib.rs-1- header\nsrc/lib.rs:2: needle\nsrc/lib.rs:3: needle");
+        assert!(search(json!({"query":"[","regex":true})).failed);
+        assert_eq!(search(json!({"query":"NEE.","ignore_case":true})).output, "No matches.");
+        let limited = search(json!({"glob":"*.rs","query":"NEEDLE","ignore_case":true,"context":1,"limit":1}));
+        assert!(limited.output.contains("src/lib.rs-3- needle"));
         let args = json!({"path":"src"});
         assert_eq!(Browse::List.describe(&args, &root).action, Action::Read(vec![resolve_path("src", &root)]));
         assert_eq!(search(args).output, "lib.rs");
