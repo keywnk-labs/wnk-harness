@@ -463,9 +463,8 @@ impl Kept {
     }
 }
 
-/// No console window of its own: a host with windows starts it.
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::util::CREATE_NO_WINDOW;
 
 #[cfg(windows)]
 fn shell_command(line: &str) -> Command {

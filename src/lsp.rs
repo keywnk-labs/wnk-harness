@@ -166,7 +166,7 @@ impl Session {
     async fn launch(server: &Server, root: &Path) -> anyhow::Result<Self> {
         let mut command = tokio::process::Command::new(&server.command);
         #[cfg(windows)]
-        command.creation_flags(0x08000000);
+        command.creation_flags(crate::util::CREATE_NO_WINDOW);
         let mut child = command
             .args(&server.args)
             .current_dir(root)

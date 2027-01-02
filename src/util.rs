@@ -5,6 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+/// For a program that is started with no console window of its own: a host with windows starts it.
+#[cfg(windows)]
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 /// What is called once, when something is cancelled.
 type Tell = Box<dyn FnOnce() + Send>;
 

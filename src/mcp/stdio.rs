@@ -43,7 +43,7 @@ pub(super) fn spawn(program: &Path, folder: &Path, args: &[String], env: &Variab
     }
     command.envs(env);
     #[cfg(windows)]
-    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    command.creation_flags(crate::util::CREATE_NO_WINDOW);
     // The SDK owns the job object (Windows) or process group (Unix), including any grandchildren.
     TokioChildProcess::builder(command)
         .stderr(Stdio::null())

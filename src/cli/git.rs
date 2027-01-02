@@ -32,7 +32,7 @@ fn status(workspace: &std::path::Path) -> Option<String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        git.creation_flags(0x08000000);
+        git.creation_flags(crate::util::CREATE_NO_WINDOW);
     }
     #[cfg(unix)]
     {
