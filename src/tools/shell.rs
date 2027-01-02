@@ -433,9 +433,9 @@ impl Kept {
         let mut text = String::from_utf8_lossy(&self.pending[..end]).into_owned();
         self.pending.drain(..end);
         self.sent += end;
+        // Said once: from here on nothing more is kept to be given, so this is not reached again.
         if self.sent == OUTPUT_LIMIT {
             text.push_str("\n[Live output limit reached]\n");
-            self.sent += 1;
         }
         text
     }
