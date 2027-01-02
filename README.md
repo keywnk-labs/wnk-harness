@@ -195,7 +195,7 @@ api_key = "${OPENAI_API_KEY}"
 id = "your-openai-id"
 ```
 
-Messages uses `x-api-key` and `anthropic-version`. Optional automatic caching adds
+Messages uses `x-api-key` and `anthropic-version`, and each of its models needs `max_tokens`. Optional automatic caching adds
 `cache_control` with type `ephemeral`. The provider decides whether the prefix qualifies.
 Responses sends `store = false` and replays the conversation locally. Both translate
 tool calls, results, images, streamed text and reported usage. Signed thinking and

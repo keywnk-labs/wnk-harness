@@ -316,6 +316,13 @@ impl ModelsBook {
                         "模型「{provider_id}/{id}」：context_window 至少需要 {MIN_CONTEXT_WINDOW}"
                     ));
                 }
+                // Messages takes no request without it, and no length is right for every model.
+                if provider.protocol == Protocol::Anthropic && model.max_tokens.is_none() {
+                    bail!(trf!(
+                        "model \"{provider_id}/{id}\": set max_tokens, which the anthropic protocol requires",
+                        "模型「{provider_id}/{id}」：anthropic 協定需要設定 max_tokens"
+                    ));
+                }
                 if model.max_tokens == Some(0) {
                     bail!(trf!(
                         "model \"{provider_id}/{id}\": max_tokens must be greater than 0",

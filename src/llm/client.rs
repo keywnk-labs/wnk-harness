@@ -170,8 +170,7 @@ pub fn build_chat_body<'a>(model: &ResolvedModel, messages: &'a [Value], tools: 
         .max_tokens
         .map(u64::from)
         .or_else(|| map.get("max_tokens")?.as_u64())
-        .or_else(|| map.get("max_output_tokens")?.as_u64())
-        .or((model.protocol == Protocol::Anthropic).then_some(4096));
+        .or_else(|| map.get("max_output_tokens")?.as_u64());
     if let Some(configured_max) = configured {
         let room = model.context_window.saturating_sub(held).saturating_sub(WINDOW_MARGIN);
         map.insert("max_tokens".into(), json!(configured_max.min(room.max(MIN_ANSWER))));
